@@ -16,13 +16,40 @@ import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { exportToCsv } from '../../lib/portalService';
 import { useAuth } from '../../context/AuthContext';
+import {
+  mergeExamAttempts,
+  mergeStudentsList,
+  mutateServerStudent,
+  useAdminServerCbtSync,
+} from '../../lib/cbtAdminSync';
 import type { Batch, ExamAttempt, StudentProfile } from '../../types/portal';
 
 export const StudentsView: React.FC = () => {
-  const { tenantContext } = useAuth();
-  const [students, setStudents] = useState<StudentProfile[]>([]);
+  const { tenantContext, isIsolatedTenant, firebaseUser } = useAuth();
+  const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
-  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
+
+  const { serverStudents, serverAttempts, refreshServerRecords } = useAdminServerCbtSync(
+    !isIsolatedTenant,
+    tenantContext?.organizationId
+  );
+
+  const students = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreStudents
+        : mergeStudentsList(firestoreStudents, serverStudents),
+    [isIsolatedTenant, firestoreStudents, serverStudents]
+  );
+
+  const attempts = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreAttempts
+        : mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+  );
 
   const [tab, setTab] = useState<'all' | 'quick-join' | 'batches'>('all');
   const [search, setSearch] = useState('');
@@ -51,8 +78,8 @@ export const StudentsView: React.FC = () => {
   useEffect(() => {
     const u1 = onSnapshot(
       collection(db, 'students'),
-      (snap) => setStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) }))),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'students')
+      (snap) => setFirestoreStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) }))),
+      () => {}
     );
     const u2 = onSnapshot(
       collection(db, 'batches'),
@@ -61,7 +88,7 @@ export const StudentsView: React.FC = () => {
     );
     const u3 = onSnapshot(
       collection(db, 'examAttempts'),
-      (snap) => setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
+      (snap) => setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
       () => {}
     );
     return () => {
@@ -156,7 +183,29 @@ export const StudentsView: React.FC = () => {
         updatedAt: now,
       };
       if (editing) {
-        await updateDoc(doc(db, 'students', editing.id), payload);
+        if (isIsolatedTenant) {
+          await updateDoc(doc(db, 'students', editing.id), payload);
+        } else {
+          let fsOk = false;
+          if (firebaseUser && !editing.id.startsWith('qj_')) {
+            try {
+              await updateDoc(doc(db, 'students', editing.id), payload);
+              fsOk = true;
+            } catch {
+              // ignore if Quick Join student exists only in server runtime store
+            }
+          }
+          const srvOk = await mutateServerStudent({
+            orgId: tenantContext?.organizationId,
+            action: 'update',
+            studentId: editing.id,
+            data: payload,
+          });
+          if (!fsOk && !srvOk) {
+            throw new Error('Unable to update student record.');
+          }
+          await refreshServerRecords();
+        }
       } else {
         await addDoc(collection(db, 'students'), {
           ...payload,
@@ -180,7 +229,28 @@ export const StudentsView: React.FC = () => {
 
   const handleDelete = async (s: StudentProfile) => {
     try {
-      await deleteDoc(doc(db, 'students', s.id));
+      if (isIsolatedTenant) {
+        await deleteDoc(doc(db, 'students', s.id));
+        return;
+      }
+      let fsOk = false;
+      if (firebaseUser && !s.id.startsWith('qj_')) {
+        try {
+          await deleteDoc(doc(db, 'students', s.id));
+          fsOk = true;
+        } catch {
+          // ignore if server-only record
+        }
+      }
+      const srvOk = await mutateServerStudent({
+        orgId: tenantContext?.organizationId,
+        action: 'delete',
+        studentId: s.id,
+      });
+      if (!fsOk && !srvOk) {
+        throw new Error('Unable to delete student record.');
+      }
+      await refreshServerRecords();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `students/${s.id}`);
     }
@@ -190,12 +260,35 @@ export const StudentsView: React.FC = () => {
     e.preventDefault();
     if (!assignStudent) return;
     const batchObj = batches.find((b) => b.id === selectedBatchId);
+    const updatePayload = {
+      batchId: batchObj ? batchObj.id : '',
+      batchName: batchObj ? batchObj.name : 'Unassigned',
+      updatedAt: new Date().toISOString(),
+    };
     try {
-      await updateDoc(doc(db, 'students', assignStudent.id), {
-        batchId: batchObj ? batchObj.id : '',
-        batchName: batchObj ? batchObj.name : 'Unassigned',
-        updatedAt: new Date().toISOString(),
-      });
+      if (isIsolatedTenant) {
+        await updateDoc(doc(db, 'students', assignStudent.id), updatePayload);
+      } else {
+        let fsOk = false;
+        if (firebaseUser && !assignStudent.id.startsWith('qj_')) {
+          try {
+            await updateDoc(doc(db, 'students', assignStudent.id), updatePayload);
+            fsOk = true;
+          } catch {
+            // ignore if server-only record
+          }
+        }
+        const srvOk = await mutateServerStudent({
+          orgId: tenantContext?.organizationId,
+          action: 'assignBatch',
+          studentId: assignStudent.id,
+          data: updatePayload,
+        });
+        if (!fsOk && !srvOk) {
+          throw new Error('Unable to assign student batch.');
+        }
+        await refreshServerRecords();
+      }
       setAssignStudent(null);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `students/${assignStudent.id}`);

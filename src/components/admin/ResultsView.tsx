@@ -16,14 +16,30 @@ import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { exportToCsv } from '../../lib/portalService';
 import { useAuth } from '../../context/AuthContext';
+import { mergeExamAttempts, publishServerAttempts, useAdminServerCbtSync } from '../../lib/cbtAdminSync';
 import { MathText } from '../MathText';
 import type { Exam, ExamAttempt } from '../../types/portal';
 
 export const ResultsView: React.FC = () => {
-  const { tenantContext } = useAuth();
-  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const { tenantContext, isIsolatedTenant, firebaseUser } = useAuth();
+  const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [firestoreLoaded, setFirestoreLoaded] = useState(false);
+
+  const { serverAttempts, serverLoaded, refreshServerRecords } = useAdminServerCbtSync(
+    !isIsolatedTenant,
+    tenantContext?.organizationId
+  );
+
+  const attempts = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreAttempts
+        : mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+  );
+
+  const loading = isIsolatedTenant ? !firestoreLoaded : !firestoreLoaded && !serverLoaded;
 
   const [selectedExamId, setSelectedExamId] = useState('ALL');
   const [classFilter, setClassFilter] = useState('ALL');
@@ -37,10 +53,10 @@ export const ResultsView: React.FC = () => {
     const u1 = onSnapshot(
       collection(db, 'examAttempts'),
       (snap) => {
-        setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) })));
-        setLoading(false);
+        setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) })));
+        setFirestoreLoaded(true);
       },
-      () => setLoading(false)
+      () => setFirestoreLoaded(true)
     );
     const u2 = onSnapshot(
       collection(db, 'exams'),
@@ -54,6 +70,17 @@ export const ResultsView: React.FC = () => {
       u2();
     };
   }, []);
+
+  const examFilterOptions = useMemo(() => {
+    const map = new Map<string, { id: string; code: string; title: string }>();
+    exams.forEach((ex) => map.set(ex.id, { id: ex.id, code: ex.code, title: ex.title }));
+    attempts.forEach((a) => {
+      if (a.examId && !map.has(a.examId)) {
+        map.set(a.examId, { id: a.examId, code: a.examCode || 'CBT', title: a.examTitle });
+      }
+    });
+    return Array.from(map.values());
+  }, [exams, attempts]);
 
   // Compute rank per exam among submitted/evaluated attempts
   const rankMap = useMemo(() => {
@@ -131,10 +158,34 @@ export const ResultsView: React.FC = () => {
     setTogglingId(att.id);
     try {
       const nextVal = !(att.resultsPublished ?? true);
-      await updateDoc(doc(db, 'examAttempts', att.id), {
-        resultsPublished: nextVal,
-        updatedAt: new Date().toISOString(),
-      });
+      if (isIsolatedTenant) {
+        await updateDoc(doc(db, 'examAttempts', att.id), {
+          resultsPublished: nextVal,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        let firestoreOk = false;
+        if (firebaseUser && !att.id.startsWith('att_') && !att.id.startsWith('qj_')) {
+          try {
+            await updateDoc(doc(db, 'examAttempts', att.id), {
+              resultsPublished: nextVal,
+              updatedAt: new Date().toISOString(),
+            });
+            firestoreOk = true;
+          } catch {
+            // Fallback/Quick Join records may exist only in the server runtime store
+          }
+        }
+        const serverOk = await publishServerAttempts({
+          orgId: tenantContext?.organizationId,
+          attempts: [att],
+          resultsPublished: nextVal,
+        });
+        if (!firestoreOk && !serverOk) {
+          throw new Error('Failed to update result visibility.');
+        }
+        await refreshServerRecords();
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `examAttempts/${att.id}`);
     } finally {
@@ -144,17 +195,42 @@ export const ResultsView: React.FC = () => {
 
   const handleBulkPublishExam = async (publish: boolean) => {
     const targets = filteredAttempts.filter((a) => a.status !== 'IN_PROGRESS');
-    for (const att of targets) {
-      try {
-        await updateDoc(doc(db, 'examAttempts', att.id), {
-          resultsPublished: publish,
-          updatedAt: new Date().toISOString(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `examAttempts/${att.id}`);
-        break;
+    if (targets.length === 0) return;
+
+    if (isIsolatedTenant) {
+      for (const att of targets) {
+        try {
+          await updateDoc(doc(db, 'examAttempts', att.id), {
+            resultsPublished: publish,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `examAttempts/${att.id}`);
+          break;
+        }
+      }
+      return;
+    }
+
+    if (firebaseUser) {
+      for (const att of targets) {
+        if (att.id.startsWith('att_') || att.id.startsWith('qj_')) continue;
+        try {
+          await updateDoc(doc(db, 'examAttempts', att.id), {
+            resultsPublished: publish,
+            updatedAt: new Date().toISOString(),
+          });
+        } catch {
+          // ignore server-only records
+        }
       }
     }
+    await publishServerAttempts({
+      orgId: tenantContext?.organizationId,
+      attempts: targets,
+      resultsPublished: publish,
+    });
+    await refreshServerRecords();
   };
 
   const handleExportCsv = () => {
@@ -307,7 +383,7 @@ export const ResultsView: React.FC = () => {
           className="px-3 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white"
         >
           <option value="ALL">All Examinations</option>
-          {exams.map((ex) => (
+          {examFilterOptions.map((ex) => (
             <option key={ex.id} value={ex.id}>
               {ex.code} · {ex.title}
             </option>

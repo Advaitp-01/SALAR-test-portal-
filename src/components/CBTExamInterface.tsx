@@ -104,8 +104,50 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       }
       setQuestions(list);
 
-      // Restore local progress if resuming
-      if (localProgressKey) {
+      // Reconcile existing Firestore / tenant attempt first when signed in
+      let loadedFromCloud = false;
+      if (!isPreviewMode && firebaseUser) {
+        try {
+          const attSnap = await getDocs(
+            query(
+              collection(db, 'examAttempts'),
+              where('studentUid', '==', firebaseUser.uid),
+              where('examId', '==', exam.id)
+            )
+          );
+          if (!active) return;
+          if (!attSnap.empty) {
+            const sortedDocs = [...attSnap.docs].sort((a, b) => {
+              const ad = a.data() as Partial<ExamAttempt>;
+              const bd = b.data() as Partial<ExamAttempt>;
+              const score = (st?: string) => (st === 'EVALUATED' ? 3 : st === 'SUBMITTED' ? 2 : 1);
+              const diff = score(bd.status) - score(ad.status);
+              if (diff !== 0) return diff;
+              return (bd.updatedAt || bd.submittedAt || '').localeCompare(ad.updatedAt || ad.submittedAt || '');
+            });
+            const docSnap = sortedDocs[0];
+            const data = { id: docSnap.id, ...(docSnap.data() as Omit<ExamAttempt, 'id'>) };
+            setAttemptId(docSnap.id);
+            setAttemptRecord(data);
+            setAnswers(data.answers || {});
+            loadedFromCloud = true;
+            if (data.status === 'SUBMITTED' || data.status === 'EVALUATED') {
+              setPhase('submitted');
+              setLoading(false);
+              return;
+            } else if (data.expiresAt) {
+              const rem = Math.max(0, Math.floor((new Date(data.expiresAt).getTime() - Date.now()) / 1000));
+              expiresAtRef.current = new Date(data.expiresAt).getTime();
+              setSecondsLeft(rem);
+            }
+          }
+        } catch {
+          // fallback to local progress if Firestore is unreachable
+        }
+      }
+
+      // Restore local progress if resuming (or if Quick Join / offline mode)
+      if (!loadedFromCloud && localProgressKey) {
         try {
           const raw = window.localStorage.getItem(localProgressKey);
           if (raw) {
@@ -131,35 +173,6 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
           }
         } catch {
           // ignore local storage errors
-        }
-      }
-
-      if (!isPreviewMode && firebaseUser) {
-        try {
-          const attSnap = await getDocs(
-            query(
-              collection(db, 'examAttempts'),
-              where('studentUid', '==', firebaseUser.uid),
-              where('examId', '==', exam.id)
-            )
-          );
-          if (!active) return;
-          if (!attSnap.empty) {
-            const docSnap = attSnap.docs[0];
-            const data = { id: docSnap.id, ...(docSnap.data() as Omit<ExamAttempt, 'id'>) };
-            setAttemptId(docSnap.id);
-            setAttemptRecord(data);
-            setAnswers(data.answers || {});
-            if (data.status === 'SUBMITTED' || data.status === 'EVALUATED') {
-              setPhase('submitted');
-            } else if (data.expiresAt) {
-              const rem = Math.max(0, Math.floor((new Date(data.expiresAt).getTime() - Date.now()) / 1000));
-              expiresAtRef.current = new Date(data.expiresAt).getTime();
-              setSecondsLeft(rem);
-            }
-          }
-        } catch {
-          // ignore if direct candidate mode without Firestore student session
         }
       }
       if (active) setLoading(false);
@@ -199,10 +212,36 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     [attemptId, isPreviewMode, firebaseUser, localProgressKey]
   );
 
+  const postAttemptToServer = useCallback(
+    async (attId: string, record: ExamAttempt): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/public/cbt/attempt', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            orgId: orgId || tenantContext?.organizationId || 'SALAR-ORG-00001',
+            slug: tenantContext?.portalSlug,
+            attemptId: attId,
+            attempt: record,
+          }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [orgId, tenantContext?.organizationId, tenantContext?.portalSlug]
+  );
+
   const handleSubmitExam = useCallback(
     async (forcedByTimer = false) => {
       if (submitting) return;
       setSubmitting(true);
+      setErrorMsg('');
       const graded = gradeExamAttempt(questions, answers);
       const now = new Date().toISOString();
 
@@ -229,15 +268,21 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       }
 
       const resolvedUid = directCandidate?.uid || firebaseUser?.uid || `cand_${Date.now()}`;
-      const resolvedName = directCandidate?.name || studentProfile?.name || firebaseUser?.displayName || 'Student';
-      const resolvedAttemptId = attemptId || `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const resolvedName =
+        (directCandidate?.name || studentProfile?.name || firebaseUser?.displayName || 'Student').trim() || 'Student';
+      const isLocalOnlyId = !attemptId || attemptId.startsWith('att_');
+      let resolvedAttemptId =
+        attemptId || `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const startedAtIso = attemptRecord?.startedAt || startedAtRef.current || now;
+      const rollNum = (directCandidate?.rollNumber || studentProfile?.rollNumber || '').slice(0, 40);
+      const clsLevel = (directCandidate?.classLevel || studentProfile?.classLevel || exam.classLevel || '').slice(0, 40);
 
-      const updatePayload = {
+      // Note: firestoreUpdatePayload intentionally omits totalMarks so student updates satisfy firestore.rules affectedKeys().hasOnly(...)
+      const firestoreUpdatePayload = {
         answers,
         questionResults: graded.questionResults,
         autoScore: graded.autoScore,
         finalScore: graded.autoScore,
-        totalMarks: graded.totalMarks,
         percentage: graded.percentage,
         accuracy: graded.accuracy,
         correctCount: graded.correctCount,
@@ -252,35 +297,79 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
         id: resolvedAttemptId,
         examId: exam.id,
         examTitle: exam.title,
-        examCode: exam.code,
+        examCode: (exam.code || '').slice(0, 40),
         studentUid: resolvedUid,
         studentId: studentProfile?.id || resolvedUid,
-        studentName: resolvedName,
-        rollNumber: directCandidate?.rollNumber || studentProfile?.rollNumber || '',
-        classLevel: directCandidate?.classLevel || studentProfile?.classLevel || exam.classLevel,
-        startedAt: attemptRecord?.startedAt || startedAtRef.current || now,
+        studentName: resolvedName.slice(0, 120),
+        rollNumber: rollNum,
+        classLevel: clsLevel,
+        startedAt: startedAtIso,
+        totalMarks: graded.totalMarks,
         resultsPublished: true,
-        ...updatePayload,
+        ...firestoreUpdatePayload,
       };
 
+      let dbSaved = false;
       try {
-        if (attemptId && firebaseUser) {
-          await updateDoc(doc(db, 'examAttempts', attemptId), updatePayload).catch(() => {});
+        if (firebaseUser) {
+          const tryCreateThenSubmit = async () => {
+            const newRef = doc(collection(db, 'examAttempts'));
+            const initPayload: Omit<ExamAttempt, 'id'> = {
+              examId: exam.id,
+              examTitle: exam.title.slice(0, 200),
+              examCode: (exam.code || '').slice(0, 40),
+              studentUid: firebaseUser.uid,
+              studentId: studentProfile?.id || firebaseUser.uid,
+              studentName: resolvedName.slice(0, 120),
+              rollNumber: rollNum,
+              classLevel: clsLevel,
+              startedAt: startedAtIso,
+              expiresAt: attemptRecord?.expiresAt || new Date().toISOString(),
+              status: 'IN_PROGRESS',
+              answers: {},
+              totalMarks: graded.totalMarks,
+              resultsPublished: true,
+              createdAt: now,
+              updatedAt: now,
+            };
+            await setDoc(newRef, initPayload);
+            await updateDoc(newRef, firestoreUpdatePayload);
+            resolvedAttemptId = newRef.id;
+            fullSubmittedRecord.id = newRef.id;
+            setAttemptId(newRef.id);
+          };
+
+          try {
+            if (!isLocalOnlyId && attemptId) {
+              try {
+                await updateDoc(doc(db, 'examAttempts', attemptId), firestoreUpdatePayload);
+                dbSaved = true;
+              } catch (updErr) {
+                const msg = updErr instanceof Error ? updErr.message.toLowerCase() : String(updErr).toLowerCase();
+                if (msg.includes('not-found') || msg.includes('no document') || msg.includes('not found')) {
+                  await tryCreateThenSubmit();
+                  dbSaved = true;
+                } else {
+                  console.error('Exam attempt DB submit error:', updErr);
+                }
+              }
+            } else {
+              await tryCreateThenSubmit();
+              dbSaved = true;
+            }
+          } catch (innerErr) {
+            console.error('Exam attempt DB create/submit error:', innerErr);
+          }
         }
-        // Always persist direct public attempt on server store as well
-        await fetch('/api/public/cbt/attempt', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-          body: JSON.stringify({
-            orgId: orgId || tenantContext?.organizationId || 'SALAR-ORG-00001',
-            attemptId: resolvedAttemptId,
-            attempt: fullSubmittedRecord,
-          }),
-        }).catch(() => {});
+
+        const serverSaved = await postAttemptToServer(resolvedAttemptId, fullSubmittedRecord);
+
+        if (!dbSaved && !serverSaved) {
+          if (!forcedByTimer) {
+            setErrorMsg('Unable to sync exam submission to server. Please check your connection and try again.');
+          }
+          return;
+        }
 
         if (localProgressKey) {
           try {
@@ -316,12 +405,12 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       exam,
       attemptId,
       attemptRecord?.startedAt,
+      attemptRecord?.expiresAt,
       firebaseUser,
       studentProfile,
       directCandidate,
-      orgId,
-      tenantContext?.organizationId,
       localProgressKey,
+      postAttemptToServer,
     ]
   );
 
@@ -370,8 +459,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
 
     if (!firebaseUser && directCandidate) {
       const localAttId = `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      setAttemptId(localAttId);
-      setAttemptRecord({
+      const directAttempt: ExamAttempt = {
         id: localAttId,
         examId: exam.id,
         examTitle: exam.title,
@@ -389,7 +477,10 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
         resultsPublished: true,
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
-      });
+      };
+      setAttemptId(localAttId);
+      setAttemptRecord(directAttempt);
+      void postAttemptToServer(localAttId, directAttempt);
       expiresAtRef.current = expires.getTime();
       setSecondsLeft(exam.durationMinutes * 60);
       setPhase('active');
@@ -399,13 +490,13 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     const newAttRef = doc(collection(db, 'examAttempts'));
     const payload: Omit<ExamAttempt, 'id'> = {
       examId: exam.id,
-      examTitle: exam.title,
-      examCode: exam.code,
+      examTitle: exam.title.slice(0, 200),
+      examCode: (exam.code || '').slice(0, 40),
       studentUid: firebaseUser!.uid,
       studentId: studentProfile?.id || firebaseUser!.uid,
-      studentName: studentProfile?.name || firebaseUser!.displayName || 'Student',
-      rollNumber: studentProfile?.rollNumber || '',
-      classLevel: studentProfile?.classLevel || exam.classLevel,
+      studentName: (studentProfile?.name || firebaseUser!.displayName || 'Student').slice(0, 120),
+      rollNumber: (studentProfile?.rollNumber || '').slice(0, 40),
+      classLevel: (studentProfile?.classLevel || exam.classLevel || '').slice(0, 40),
       startedAt: now.toISOString(),
       expiresAt: expires.toISOString(),
       status: 'IN_PROGRESS',
@@ -419,11 +510,24 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       await setDoc(newAttRef, payload);
       setAttemptId(newAttRef.id);
       setAttemptRecord({ id: newAttRef.id, ...payload });
+      void postAttemptToServer(newAttRef.id, { id: newAttRef.id, ...payload });
       expiresAtRef.current = expires.getTime();
       setSecondsLeft(exam.durationMinutes * 60);
       setPhase('active');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `examAttempts/${newAttRef.id}`);
+      // Fallback gracefully to server-tracked attempt if cloud write is blocked by browser extension
+      const fallbackAttId = `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const fallbackAttempt: ExamAttempt = { id: fallbackAttId, ...payload };
+      const ok = await postAttemptToServer(fallbackAttId, fallbackAttempt);
+      if (ok) {
+        setAttemptId(fallbackAttId);
+        setAttemptRecord(fallbackAttempt);
+        expiresAtRef.current = expires.getTime();
+        setSecondsLeft(exam.durationMinutes * 60);
+        setPhase('active');
+      } else {
+        handleFirestoreError(err, OperationType.CREATE, `examAttempts/${newAttRef.id}`);
+      }
     }
   };
 

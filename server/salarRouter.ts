@@ -5076,7 +5076,8 @@ export function createSalarRouter(): express.Router {
       return;
     }
     const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : undefined;
-    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    const slugParam = typeof req.body?.slug === 'string' ? req.body.slug : undefined;
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
     if (!resolved || resolved.blocked) {
       res.status(403).json({ error: 'Portal unavailable.' });
       return;
@@ -5091,15 +5092,305 @@ export function createSalarRouter(): express.Router {
       res.status(400).json({ error: 'Invalid attempt payload.' });
       return;
     }
+
     const store = ensureTenantStore(resolved.org);
     if (!store.collections['examAttempts']) store.collections['examAttempts'] = {};
+    const existing = store.collections['examAttempts'][attemptId];
+
+    const cleanAttempt: Record<string, unknown> = { ...attempt };
+    delete cleanAttempt.id;
+    const now = new Date().toISOString();
+
+    if (existing && existing.status === 'EVALUATED' && cleanAttempt.status !== 'EVALUATED') {
+      res.json({ ok: true, attemptId, preservedEvaluated: true });
+      return;
+    }
+    if (existing && existing.status === 'SUBMITTED' && cleanAttempt.status === 'IN_PROGRESS') {
+      res.json({ ok: true, attemptId, preservedSubmitted: true });
+      return;
+    }
+
     store.collections['examAttempts'][attemptId] = {
-      ...(store.collections['examAttempts'][attemptId] || {}),
-      ...attempt,
-      updatedAt: new Date().toISOString(),
+      ...(existing || {}),
+      ...cleanAttempt,
+      createdAt: (existing?.createdAt as string) || (cleanAttempt.createdAt as string) || now,
+      updatedAt: now,
     };
+
+    // Update student activity stats if student record exists in this store
+    if (cleanAttempt.status === 'SUBMITTED' || cleanAttempt.status === 'EVALUATED') {
+      const targetUid = String(cleanAttempt.studentUid || '');
+      const targetSid = String(cleanAttempt.studentId || targetUid);
+      const stuCol = store.collections['students'] || {};
+      const matchedEntry = Object.entries(stuCol).find(
+        ([sid, sdata]) => sid === targetSid || sid === targetUid || sdata.uid === targetUid
+      );
+      if (matchedEntry) {
+        const [sid, sdata] = matchedEntry;
+        const allForStudent = Object.values(store.collections['examAttempts']).filter(
+          (a) =>
+            (a.studentUid === targetUid || a.studentId === sid) &&
+            (a.status === 'SUBMITTED' || a.status === 'EVALUATED')
+        );
+        const avgPct =
+          allForStudent.length > 0
+            ? Math.round(
+                (allForStudent.reduce((sum, a) => sum + Number(a.percentage || 0), 0) / allForStudent.length) * 10
+              ) / 10
+            : 0;
+        store.collections['students'][sid] = {
+          ...sdata,
+          attemptsCount: allForStudent.length,
+          avgPercentage: avgPct,
+          updatedAt: now,
+        };
+      }
+    }
+
     writeTenantStore(resolved.org.tenantId, store);
     res.json({ ok: true, attemptId });
+  });
+
+  function isCbtAdminAuthorized(req: Request, org: Organization): boolean {
+    if (org.id === 'SALAR-ORG-00001') {
+      return verifyRootAdminBearerOrCookie(req);
+    }
+    return resolveTenantCaller(req, org).role === 'SUPER_ADMIN';
+  }
+
+  router.get('/public/cbt/admin/records', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const orgIdParam = typeof req.query.orgId === 'string' ? req.query.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (!isCbtAdminAuthorized(req, resolved.org)) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+    const store = ensureTenantStore(resolved.org);
+    const examAttempts = Object.entries(store.collections['examAttempts'] || {}).map(([id, data]) => ({
+      ...data,
+      id,
+    }));
+    const students = Object.entries(store.collections['students'] || {}).map(([id, data]) => ({
+      ...data,
+      id,
+    }));
+    const evaluationLogs = Object.entries(store.collections['evaluationLogs'] || {})
+      .map(([id, data]) => ({
+        ...data,
+        id,
+      }))
+      .sort((a, b) =>
+        String((b as { createdAt?: string }).createdAt || '').localeCompare(
+          String((a as { createdAt?: string }).createdAt || '')
+        )
+      );
+    res.json({
+      ok: true,
+      orgId: resolved.org.id,
+      examAttempts,
+      students,
+      evaluationLogs,
+    });
+  });
+
+  router.post('/public/cbt/admin/publish', (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (!isCbtAdminAuthorized(req, resolved.org)) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+    const resultsPublished = Boolean(req.body?.resultsPublished);
+    const items = Array.isArray(req.body?.attempts)
+      ? (req.body.attempts as Array<{ id?: string; stub?: Record<string, unknown> }>)
+      : [];
+    const attemptIds = Array.isArray(req.body?.attemptIds)
+      ? (req.body.attemptIds as string[])
+      : [];
+
+    const store = ensureTenantStore(resolved.org);
+    if (!store.collections['examAttempts']) store.collections['examAttempts'] = {};
+    const now = new Date().toISOString();
+    let updatedCount = 0;
+
+    for (const rawId of attemptIds) {
+      if (typeof rawId !== 'string' || !isValidDocId(rawId)) continue;
+      if (store.collections['examAttempts'][rawId]) {
+        store.collections['examAttempts'][rawId] = {
+          ...store.collections['examAttempts'][rawId],
+          resultsPublished,
+          updatedAt: now,
+        };
+        updatedCount += 1;
+      }
+    }
+
+    for (const item of items) {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
+      if (!isValidDocId(id)) continue;
+      const existing = store.collections['examAttempts'][id];
+      const stub = item.stub && typeof item.stub === 'object' ? { ...item.stub } : null;
+      if (stub) delete stub.id;
+      if (existing || stub) {
+        store.collections['examAttempts'][id] = {
+          ...(stub || {}),
+          ...(existing || {}),
+          resultsPublished,
+          updatedAt: now,
+        };
+        updatedCount += 1;
+      }
+    }
+
+    writeTenantStore(resolved.org.tenantId, store);
+    res.json({ ok: true, updatedCount });
+  });
+
+  router.post('/public/cbt/admin/evaluate', (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (!isCbtAdminAuthorized(req, resolved.org)) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const attemptId = typeof req.body?.attemptId === 'string' ? req.body.attemptId.trim() : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    const evaluatorEmail =
+      typeof req.body?.evaluatorEmail === 'string' && req.body.evaluatorEmail.trim()
+        ? req.body.evaluatorEmail.trim()
+        : 'admin@institute.local';
+    if (!isValidDocId(attemptId) || !reason) {
+      res.status(400).json({ error: 'Attempt ID and audit reason are required.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    if (!store.collections['examAttempts']) store.collections['examAttempts'] = {};
+    if (!store.collections['evaluationLogs']) store.collections['evaluationLogs'] = {};
+
+    const existing = store.collections['examAttempts'][attemptId];
+    const attemptStub =
+      req.body?.attemptStub && typeof req.body.attemptStub === 'object'
+        ? ({ ...(req.body.attemptStub as Record<string, unknown>) } as Record<string, unknown>)
+        : null;
+    if (attemptStub) delete attemptStub.id;
+
+    const baseAttempt = existing || attemptStub;
+    if (!baseAttempt) {
+      res.status(404).json({ error: 'Exam attempt record not found.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const prevScore = Number(baseAttempt.finalScore ?? baseAttempt.autoScore ?? 0);
+    const newScore = Number(req.body?.finalScore ?? prevScore);
+    const manualAdjustment = Number(req.body?.manualAdjustment ?? 0);
+    const percentage = Number(req.body?.percentage ?? baseAttempt.percentage ?? 0);
+    const questionResults = Array.isArray(req.body?.questionResults)
+      ? req.body.questionResults
+      : baseAttempt.questionResults || [];
+
+    store.collections['examAttempts'][attemptId] = {
+      ...baseAttempt,
+      questionResults,
+      manualAdjustment,
+      finalScore: newScore,
+      percentage,
+      status: 'EVALUATED',
+      updatedAt: now,
+    };
+
+    const logId = `ev_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const logRecord: Record<string, unknown> = {
+      attemptId,
+      examId: String(baseAttempt.examId || ''),
+      examTitle: String(baseAttempt.examTitle || ''),
+      studentName: String(baseAttempt.studentName || ''),
+      previousScore: prevScore,
+      newScore,
+      adjustmentDelta: Math.round((newScore - prevScore) * 100) / 100,
+      reason: reason.slice(0, 500),
+      evaluatorEmail: evaluatorEmail.slice(0, 254),
+      createdAt: now,
+    };
+    store.collections['evaluationLogs'][logId] = logRecord;
+
+    writeTenantStore(resolved.org.tenantId, store);
+    res.json({ ok: true, log: { id: logId, ...logRecord } });
+  });
+
+  router.post('/public/cbt/admin/student-action', (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (!isCbtAdminAuthorized(req, resolved.org)) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const studentId = typeof req.body?.studentId === 'string' ? req.body.studentId.trim() : '';
+    if (!isValidDocId(studentId)) {
+      res.status(400).json({ error: 'Invalid student ID.' });
+      return;
+    }
+    const store = ensureTenantStore(resolved.org);
+    if (!store.collections['students']) store.collections['students'] = {};
+
+    if (action === 'delete') {
+      delete store.collections['students'][studentId];
+      writeTenantStore(resolved.org.tenantId, store);
+      res.json({ ok: true });
+      return;
+    }
+
+    const data = req.body?.data && typeof req.body.data === 'object' ? (req.body.data as Record<string, unknown>) : {};
+    const cleanData = { ...data };
+    delete cleanData.id;
+    const now = new Date().toISOString();
+
+    if (action === 'update' || action === 'assignBatch') {
+      const existing = store.collections['students'][studentId] || {};
+      store.collections['students'][studentId] = {
+        ...existing,
+        ...cleanData,
+        updatedAt: now,
+      };
+      writeTenantStore(resolved.org.tenantId, store);
+      res.json({ ok: true });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unsupported student action.' });
   });
 
   return router;

@@ -4,16 +4,44 @@ import { CheckCircle2, ClipboardCheck, History, Search } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { useAuth } from '../../context/AuthContext';
+import {
+  evaluateServerAttempt,
+  mergeEvaluationLogs,
+  mergeExamAttempts,
+  useAdminServerCbtSync,
+} from '../../lib/cbtAdminSync';
 import { MathText } from '../MathText';
 import type { EvaluationLog, ExamAttempt, QuestionResultItem } from '../../types/portal';
 
 export const EvaluationView: React.FC = () => {
-  const { firebaseUser, tenantContext, settings } = useAuth();
-  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
-  const [logs, setLogs] = useState<EvaluationLog[]>([]);
+  const { firebaseUser, tenantContext, settings, isIsolatedTenant } = useAuth();
+  const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
+  const [firestoreLogs, setFirestoreLogs] = useState<EvaluationLog[]>([]);
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string>('');
   const [tab, setTab] = useState<'evaluate' | 'history'>('evaluate');
+
+  const { serverAttempts, serverLogs, refreshServerRecords } = useAdminServerCbtSync(
+    !isIsolatedTenant,
+    tenantContext?.organizationId
+  );
+
+  const attempts = useMemo(() => {
+    const merged = isIsolatedTenant
+      ? firestoreAttempts
+      : mergeExamAttempts(firestoreAttempts, serverAttempts);
+    return merged
+      .filter((a) => a.status !== 'IN_PROGRESS')
+      .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
+  }, [isIsolatedTenant, firestoreAttempts, serverAttempts]);
+
+  const logs = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreLogs
+        : mergeEvaluationLogs(firestoreLogs, serverLogs),
+    [isIsolatedTenant, firestoreLogs, serverLogs]
+  );
 
   // Editable per-question override marks & overall adjustment
   const [questionMarksDraft, setQuestionMarksDraft] = useState<Record<string, string>>({});
@@ -27,14 +55,7 @@ export const EvaluationView: React.FC = () => {
     const u1 = onSnapshot(
       collection(db, 'examAttempts'),
       (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))
-          .filter((a) => a.status !== 'IN_PROGRESS')
-          .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
-        setAttempts(list);
-        if (!selectedId && list.length > 0) {
-          setSelectedId(list[0].id);
-        }
+        setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) })));
       },
       () => {}
     );
@@ -42,7 +63,7 @@ export const EvaluationView: React.FC = () => {
     const u2 = onSnapshot(
       query(collection(db, 'evaluationLogs'), orderBy('createdAt', 'desc')),
       (snap) => {
-        setLogs(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EvaluationLog, 'id'>) })));
+        setFirestoreLogs(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EvaluationLog, 'id'>) })));
       },
       () => {}
     );
@@ -51,7 +72,13 @@ export const EvaluationView: React.FC = () => {
       u1();
       u2();
     };
-  }, [selectedId]);
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId && attempts.length > 0) {
+      setSelectedId(attempts[0].id);
+    }
+  }, [attempts, selectedId]);
 
   const filteredAttempts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -126,32 +153,90 @@ export const EvaluationView: React.FC = () => {
     const totalMarks = Number(selectedAttempt.totalMarks || 0);
     const percentage = totalMarks > 0 ? Math.round((newScore / totalMarks) * 1000) / 10 : 0;
 
+    const evaluatorEmail = firebaseUser?.email || tenantContext?.email || settings.email || 'admin@institute.local';
+    const manualAdjustment = Number(bonusDelta || 0);
+
     try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'examAttempts', selectedAttempt.id), {
-        questionResults: updatedResults,
-        manualAdjustment: Number(bonusDelta || 0),
-        finalScore: newScore,
-        percentage,
-        status: 'EVALUATED',
-        updatedAt: now,
-      });
+      if (isIsolatedTenant) {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'examAttempts', selectedAttempt.id), {
+          questionResults: updatedResults,
+          manualAdjustment,
+          finalScore: newScore,
+          percentage,
+          status: 'EVALUATED',
+          updatedAt: now,
+        });
 
-      const logRef = doc(collection(db, 'evaluationLogs'));
-      batch.set(logRef, {
-        attemptId: selectedAttempt.id,
-        examId: selectedAttempt.examId,
-        examTitle: selectedAttempt.examTitle,
-        studentName: selectedAttempt.studentName,
-        previousScore: prevScore,
-        newScore,
-        adjustmentDelta: delta,
-        reason: reason.trim(),
-        evaluatorEmail: firebaseUser?.email || tenantContext?.email || settings.email || 'admin@institute.local',
-        createdAt: now,
-      });
+        const logRef = doc(collection(db, 'evaluationLogs'));
+        batch.set(logRef, {
+          attemptId: selectedAttempt.id,
+          examId: selectedAttempt.examId,
+          examTitle: selectedAttempt.examTitle,
+          studentName: selectedAttempt.studentName,
+          previousScore: prevScore,
+          newScore,
+          adjustmentDelta: delta,
+          reason: reason.trim(),
+          evaluatorEmail,
+          createdAt: now,
+        });
 
-      await batch.commit();
+        await batch.commit();
+      } else {
+        let firestoreOk = false;
+        if (firebaseUser && !selectedAttempt.id.startsWith('att_') && !selectedAttempt.id.startsWith('qj_')) {
+          try {
+            const batch = writeBatch(db);
+            batch.update(doc(db, 'examAttempts', selectedAttempt.id), {
+              questionResults: updatedResults,
+              manualAdjustment,
+              finalScore: newScore,
+              percentage,
+              status: 'EVALUATED',
+              updatedAt: now,
+            });
+            const logRef = doc(collection(db, 'evaluationLogs'));
+            batch.set(logRef, {
+              attemptId: selectedAttempt.id,
+              examId: selectedAttempt.examId,
+              examTitle: selectedAttempt.examTitle,
+              studentName: selectedAttempt.studentName,
+              previousScore: prevScore,
+              newScore,
+              adjustmentDelta: delta,
+              reason: reason.trim(),
+              evaluatorEmail,
+              createdAt: now,
+            });
+            await batch.commit();
+            firestoreOk = true;
+          } catch {
+            // Quick Join attempts live in the server runtime store
+          }
+        }
+
+        const serverOk = await evaluateServerAttempt({
+          orgId: tenantContext?.organizationId,
+          attempt: selectedAttempt,
+          questionResults: updatedResults,
+          manualAdjustment,
+          finalScore: newScore,
+          percentage,
+          reason: reason.trim(),
+          evaluatorEmail,
+        });
+
+        if (!firestoreOk && !serverOk) {
+          setFeedback({
+            type: 'error',
+            text: 'Unable to save evaluation. Ensure you are signed in with Admin Passcode or authorized Google account.',
+          });
+          return;
+        }
+        await refreshServerRecords();
+      }
+
       setReason('');
       setFeedback({
         type: 'success',

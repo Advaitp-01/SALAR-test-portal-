@@ -22,6 +22,11 @@ import {
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { db } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
+import {
+  mergeExamAttempts,
+  mergeStudentsList,
+  useAdminServerCbtSync,
+} from '../../lib/cbtAdminSync';
 import { formatCurrencyINR, seedMathematicsDemoData } from '../../lib/portalService';
 import { ShareExamModal } from './ShareExamModal';
 import type { AdminModule, Course, Exam, ExamAttempt, PaymentRecord, StudentProfile } from '../../types/portal';
@@ -33,10 +38,10 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const { syncStatus, settings, tenantContext, isIsolatedTenant, firebaseUser, cloudAuthNeeded } = useAuth();
   const needsCloudAuth = !isIsolatedTenant && (!firebaseUser || cloudAuthNeeded);
-  const [students, setStudents] = useState<StudentProfile[]>([]);
+  const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [courses, setCourses] = useState<Course[]>([]);
-  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
 
   const [paused, setPaused] = useState(false);
@@ -47,13 +52,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const [seeding, setSeeding] = useState(false);
   const [seedMessage, setSeedMessage] = useState('');
 
+  const { serverStudents, serverAttempts, refreshServerRecords } = useAdminServerCbtSync(
+    !isIsolatedTenant,
+    tenantContext?.organizationId,
+    paused
+  );
+
+  const students = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreStudents
+        : mergeStudentsList(firestoreStudents, serverStudents),
+    [isIsolatedTenant, firestoreStudents, serverStudents]
+  );
+
+  const attempts = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreAttempts
+        : mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+  );
+
   useEffect(() => {
     if (paused) return;
 
     const u1 = onSnapshot(
       collection(db, 'students'),
       (snap) => {
-        setStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) })));
+        setFirestoreStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) })));
         setLastSync(new Date());
       },
       () => {}
@@ -76,7 +103,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     const u4 = onSnapshot(
       collection(db, 'examAttempts'),
       (snap) => {
-        setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) })));
+        setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) })));
       },
       () => {}
     );
@@ -102,6 +129,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     if (paused) {
       setPaused(false);
     }
+    void refreshServerRecords();
   };
 
   const liveExams = useMemo(() => exams.filter((e) => e.status === 'LIVE'), [exams]);

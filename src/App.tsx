@@ -481,11 +481,11 @@ const PortalShell: React.FC = () => {
   const directExamParam = searchParams?.get('exam') || '';
   const pendingExamCode = directCbtParam || directExamParam;
 
-  if (directCbtParam && !isOwnerRoute) {
+  if ((directCbtParam || directExamParam) && !isOwnerRoute) {
     return (
       <DirectCbtEntry
-        codeOrId={directCbtParam}
-        isIdLookup={false}
+        codeOrId={directCbtParam || directExamParam}
+        isIdLookup={!directCbtParam && Boolean(directExamParam)}
         orgId={tenantContext?.organizationId}
         portalSlug={tenantContext?.portalSlug}
         fallbackInstituteName={

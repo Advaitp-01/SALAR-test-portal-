@@ -52,6 +52,7 @@ import {
   uploadFileToServer,
 } from '../../lib/portalService';
 import { useAuth } from '../../context/AuthContext';
+import { mergeExamAttempts, useAdminServerCbtSync } from '../../lib/cbtAdminSync';
 import { CBTExamInterface } from '../CBTExamInterface';
 import { MathText } from '../MathText';
 import { ShareExamModal } from './ShareExamModal';
@@ -169,7 +170,20 @@ export const ExamsView: React.FC = () => {
   const [bankQuestions, setBankQuestions] = useState<Question[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [students, setStudents] = useState<StudentProfile[]>([]);
-  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
+
+  const { serverAttempts } = useAdminServerCbtSync(
+    !isIsolatedTenant,
+    tenantContext?.organizationId
+  );
+
+  const attempts = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreAttempts
+        : mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+  );
 
   // Filters
   const [search, setSearch] = useState('');
@@ -360,7 +374,7 @@ export const ExamsView: React.FC = () => {
     );
     const u5 = onSnapshot(
       collection(db, 'examAttempts'),
-      (snap) => setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
+      (snap) => setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
       () => {}
     );
     return () => {
@@ -975,6 +989,7 @@ export const ExamsView: React.FC = () => {
       }
       setQTargetExamQuestionsCount(nextCount);
       setQIsDirty(false);
+      void syncExamSnapshotQuietly(updatedExam);
       return updatedExam;
     } catch (err) {
       const msg = formatActionError(err, 'Failed to save question.');
@@ -1659,9 +1674,7 @@ export const ExamsView: React.FC = () => {
                             const next = ex.status === 'LIVE' ? 'DRAFT' : 'LIVE';
                             try {
                               await toggleExamStatus(ex.id, next);
-                              if (next === 'LIVE') {
-                                void syncExamSnapshotQuietly({ ...ex, status: next });
-                              }
+                              void syncExamSnapshotQuietly({ ...ex, status: next });
                               pushToast(`"${ex.title}" is now ${next}.`);
                             } catch (err) {
                               pushToast(formatActionError(err, 'Failed to change exam status.'), 'error');

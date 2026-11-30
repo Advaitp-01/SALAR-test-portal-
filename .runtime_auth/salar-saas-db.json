@@ -196,7 +196,7 @@
         "extra50ExamsMonthly": 399
       },
       "isActive": true,
-      "updatedAt": "2026-11-26T06:45:18.502Z"
+      "updatedAt": "2026-11-30T04:02:22.535Z"
     },
     {
       "id": "plan-pro",
@@ -340,6 +340,46 @@
   ],
   "licenseEvents": [
     {
+      "id": "le-1796011342600-0d56d8",
+      "timestamp": "2026-11-30T04:02:22.600Z",
+      "licenseId": "lic-fc482f47e4",
+      "licenseKey": "SALAR-TTV-2026-PRO-9B149503",
+      "fromStatus": "ACTIVE",
+      "toStatus": "REVOKED",
+      "actor": "owner-verify",
+      "reason": "Client organization Temp Trial Verification Academy (SALAR-ORG-00002) deleted by Platform Owner."
+    },
+    {
+      "id": "le-1796011342515-4b0505",
+      "timestamp": "2026-11-30T04:02:22.515Z",
+      "licenseId": "lic-fc482f47e4",
+      "licenseKey": "SALAR-TTV-2026-PRO-9B149503",
+      "fromStatus": "ACTIVE",
+      "toStatus": "ACTIVE",
+      "actor": "owner-verify",
+      "reason": "Updated validity dates (2026-11-30 to 2026-12-30, MONTHLY · PRO)"
+    },
+    {
+      "id": "le-1796011342509-d196cc",
+      "timestamp": "2026-11-30T04:02:22.509Z",
+      "licenseId": "lic-fc482f47e4",
+      "licenseKey": "SALAR-TTV-2026-PRO-9B149503",
+      "fromStatus": "ACTIVE",
+      "toStatus": "ACTIVE",
+      "actor": "owner-verify",
+      "reason": "Assigned 30-day trial (2026-11-30 to 2026-12-30)"
+    },
+    {
+      "id": "le-1796011342490-613064",
+      "timestamp": "2026-11-30T04:02:22.490Z",
+      "licenseId": "lic-fc482f47e4",
+      "licenseKey": "SALAR-TTV-2026-PRO-9B149503",
+      "fromStatus": "CREATED",
+      "toStatus": "ACTIVE",
+      "actor": "owner-verify",
+      "reason": "Issued & bound to Temp Trial Verification Academy (SALAR-ORG-00002) on ALLOC-002."
+    },
+    {
       "id": "le-001",
       "licenseId": "lic-001",
       "licenseKey": "SALAR-GC-2026-PRO-96C4ACA1",
@@ -389,7 +429,7 @@
       "reassignmentCount": 0,
       "lastHealthCheckAt": "2026-11-26T06:45:18.502Z",
       "createdAt": "2026-11-26T06:45:18.502Z",
-      "updatedAt": "2026-11-26T06:45:18.502Z"
+      "updatedAt": "2026-11-30T04:02:22.600Z"
     },
     {
       "id": "alloc-003",
@@ -587,6 +627,126 @@
   ],
   "auditLogs": [
     {
+      "id": "audit-1796011342601-d60bb4",
+      "timestamp": "2026-11-30T04:02:22.601Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "ORGANIZATION_DELETED",
+      "resourceType": "Organization",
+      "resourceId": "SALAR-ORG-00002",
+      "ip": "127.0.0.1",
+      "details": "Deleted client Temp Trial Verification Academy (SALAR-ORG-00002), database salar_tenant_002 (storeRemoved=true), freed allocation(s): ALLOC-002.",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342594-d56684",
+      "timestamp": "2026-11-30T04:02:22.594Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "SYSTEM_SETTINGS_UPDATED",
+      "resourceType": "SystemSettings",
+      "resourceId": "PLATFORM",
+      "ip": "127.0.0.1",
+      "details": "Updated platform governance, billing, RPO/RTO & rate-limit settings.",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342585-ade5d5",
+      "timestamp": "2026-11-30T04:02:22.585Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "PLATFORM_SNAPSHOT_EXPORTED",
+      "resourceType": "PersistenceBundle",
+      "resourceId": "PLATFORM",
+      "ip": "127.0.0.1",
+      "details": "Exported portable platform JSON snapshot (3 clients).",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342581-3c9f64",
+      "timestamp": "2026-11-30T04:02:22.581Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "DOMAIN_UNBOUND",
+      "resourceType": "TenantDomain",
+      "resourceId": "temp-trial-verification-academy.example.com",
+      "ip": "127.0.0.1",
+      "details": "Removed domain binding temp-trial-verification-academy.example.com.",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342577-5f9a38",
+      "timestamp": "2026-11-30T04:02:22.577Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "DOMAIN_ADDED",
+      "resourceType": "TenantDomain",
+      "resourceId": "temp-trial-verification-academy.example.com",
+      "ip": "127.0.0.1",
+      "details": "Added CUSTOM_DOMAIN temp-trial-verification-academy.example.com (inactive until verified) for Temp Trial Verification Academy.",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342545-69b128",
+      "timestamp": "2026-11-30T04:02:22.545Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "MANUAL_GATEWAY_CONFIG_UPDATED",
+      "resourceType": "SystemSettings",
+      "resourceId": "MANUAL_GATEWAY",
+      "ip": "127.0.0.1",
+      "details": "Updated Owner Manual Payment Gateway (ENABLED, UPI: unset).",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342535-468ffe",
+      "timestamp": "2026-11-30T04:02:22.535Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "PLAN_PRICING_UPDATED",
+      "resourceType": "LicensePlan",
+      "resourceId": "STARTER",
+      "ip": "127.0.0.1",
+      "details": "Updated STARTER limits (150 students, ₹1999/mo).",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342516-d543d8",
+      "timestamp": "2026-11-30T04:02:22.516Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "CLIENT_VALIDITY_UPDATED",
+      "resourceType": "Organization",
+      "resourceId": "SALAR-ORG-00002",
+      "ip": "127.0.0.1",
+      "details": "Temp Trial Verification Academy: Updated validity dates (2026-11-30 to 2026-12-30, MONTHLY · PRO)",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342509-e2f7a6",
+      "timestamp": "2026-11-30T04:02:22.509Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "CLIENT_TRIAL_ASSIGNED",
+      "resourceType": "Organization",
+      "resourceId": "SALAR-ORG-00002",
+      "ip": "127.0.0.1",
+      "details": "Temp Trial Verification Academy: Assigned 30-day trial (2026-11-30 to 2026-12-30)",
+      "status": "SUCCESS"
+    },
+    {
+      "id": "audit-1796011342490-6f1a1c",
+      "timestamp": "2026-11-30T04:02:22.490Z",
+      "actor": "owner-verify",
+      "actorType": "OWNER",
+      "action": "ORGANIZATION_CREATED",
+      "resourceType": "Organization",
+      "resourceId": "SALAR-ORG-00002",
+      "ip": "127.0.0.1",
+      "details": "Registered Temp Trial Verification Academy (/p/temp-trial-verification-academy), bound to ALLOC-002 with license SALAR-TTV-2026-PRO-9B149503.",
+      "status": "SUCCESS"
+    },
+    {
       "id": "audit-1795682804171-6bd951",
       "timestamp": "2026-11-26T08:46:44.171Z",
       "actor": "Advait",
@@ -660,13 +820,13 @@
       "requireReceiptUpload": false,
       "autoExtendOnApproval": true
     },
-    "updatedAt": "2026-11-26T06:45:18.502Z"
+    "updatedAt": "2026-11-30T04:02:22.593Z"
   },
   "archivedTenants": [],
   "counters": {
-    "orgSeq": 1,
+    "orgSeq": 2,
     "allocSeq": 3,
-    "invoiceSeq": 1,
-    "dbSeq": 1
+    "invoiceSeq": 3,
+    "dbSeq": 2
   }
 }

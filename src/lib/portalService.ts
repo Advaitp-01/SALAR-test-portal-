@@ -346,13 +346,16 @@ export function gradeExamAttempt(
     const entry = answers[q.id];
     const candidate = (entry?.response ?? '').trim();
     const official = (q.correctAnswer ?? '').trim();
+    const displayText =
+      (q.questionText || '').trim() ||
+      (q.questionImageUrl ? `${q.title || `Q${q.orderIndex + 1}`} (Image Question)` : q.title || `Q${q.orderIndex + 1}`);
 
     if (!candidate) {
       unattemptedCount += 1;
       return {
         questionId: q.id,
         title: q.title || `Q${q.orderIndex + 1}`,
-        questionText: q.questionText,
+        questionText: displayText,
         questionType: q.questionType,
         candidateAnswer: '',
         officialAnswer: official,
@@ -395,7 +398,7 @@ export function gradeExamAttempt(
       return {
         questionId: q.id,
         title: q.title || `Q${q.orderIndex + 1}`,
-        questionText: q.questionText,
+        questionText: displayText,
         questionType: q.questionType,
         candidateAnswer: candidate,
         officialAnswer: official,
@@ -410,7 +413,7 @@ export function gradeExamAttempt(
       return {
         questionId: q.id,
         title: q.title || `Q${q.orderIndex + 1}`,
-        questionText: q.questionText,
+        questionText: displayText,
         questionType: q.questionType,
         candidateAnswer: candidate,
         officialAnswer: official,

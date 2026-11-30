@@ -17,6 +17,7 @@ import { auth, db, googleAuthProvider, isAuthorizedAdminEmail, testFirestoreConn
 import { buildDefaultFrontendConfig } from '../lib/gurukulData';
 import { DEFAULT_INSTITUTE_SETTINGS } from '../lib/portalService';
 import { salarApi } from '../lib/salarApi';
+import { triggerAdminCbtRefresh } from '../lib/cbtAdminSync';
 import type { FrontendCustomizationConfig, InstituteSettings, StudentProfile, UserRole } from '../types/portal';
 import type { TenantContextResponse } from '../types/salar';
 
@@ -495,6 +496,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
+    const syncFirebaseAdminToServer = async (user: User) => {
+      try {
+        const existingBearer = window.sessionStorage.getItem(ROOT_ADMIN_BEARER_KEY) || '';
+        const idToken = await user.getIdToken();
+        if (!idToken) return;
+        const resp = await fetch('/api/auth/admin/firebase-bridge', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ idToken }),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { ok?: boolean; token?: string };
+          if (data?.token) {
+            try {
+              window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, data.token);
+            } catch {
+              // ignore
+            }
+            if (!existingBearer) {
+              setAdminGateToken(data.token);
+            }
+            triggerAdminCbtRefresh();
+          }
+        }
+      } catch {
+        // non-blocking bridge attempt
+      }
+    };
+
     if (!redirectCheckedRef.current) {
       redirectCheckedRef.current = true;
       getRedirectResult(auth)
@@ -529,6 +563,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setRole('SUPER_ADMIN');
             setCloudAuthNeeded(false);
             setCloudLinkError('');
+            if (isPrimary) {
+              void syncFirebaseAdminToServer(user);
+            }
           }
         })
         .catch((err) => {
@@ -568,6 +605,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setRole('SUPER_ADMIN');
           setCloudAuthNeeded(false);
           setCloudLinkError('');
+          if (isPrimary) {
+            void syncFirebaseAdminToServer(user);
+          }
         } else if (!adminGateToken) {
           setRole('STUDENT');
           await syncStudentDoc(user);
@@ -651,6 +691,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setRole('SUPER_ADMIN');
         setCloudAuthNeeded(false);
         setCloudLinkError('');
+        if (isPrimary) {
+          try {
+            const idToken = await user.getIdToken();
+            const resp = await fetch('/api/auth/admin/firebase-bridge', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+              body: JSON.stringify({ idToken }),
+            });
+            if (resp.ok) {
+              const data = (await resp.json()) as { token?: string };
+              if (data?.token) {
+                try {
+                  window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, data.token);
+                } catch {
+                  // ignore
+                }
+                setAdminGateToken(data.token);
+                triggerAdminCbtRefresh();
+              }
+            }
+          } catch {
+            // non-blocking
+          }
+        }
         return { role: 'SUPER_ADMIN' };
       }
 

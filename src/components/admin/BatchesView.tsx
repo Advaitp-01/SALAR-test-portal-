@@ -3,14 +3,43 @@ import { addDoc, collection, deleteDoc, doc, onSnapshot, updateDoc } from '../..
 import { BarChart3, Edit2, Layers, Plus, Trash2, Users, X } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
+import { useAuth } from '../../context/AuthContext';
+import {
+  mergeExamAttempts,
+  mergeStudentsList,
+  mutateServerStudent,
+  useAdminServerCbtSync,
+} from '../../lib/cbtAdminSync';
 import type { Batch, Exam, ExamAttempt, FacultyProfile, StudentProfile } from '../../types/portal';
 
 export const BatchesView: React.FC = () => {
+  const { tenantContext, isIsolatedTenant, firebaseUser } = useAuth();
   const [batches, setBatches] = useState<Batch[]>([]);
-  const [students, setStudents] = useState<StudentProfile[]>([]);
+  const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
-  const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
+  const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
   const [faculty, setFaculty] = useState<FacultyProfile[]>([]);
+
+  const { serverStudents, serverAttempts, refreshServerRecords } = useAdminServerCbtSync(
+    !isIsolatedTenant,
+    tenantContext?.organizationId
+  );
+
+  const students = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreStudents
+        : mergeStudentsList(firestoreStudents, serverStudents),
+    [isIsolatedTenant, firestoreStudents, serverStudents]
+  );
+
+  const attempts = useMemo(
+    () =>
+      isIsolatedTenant
+        ? firestoreAttempts
+        : mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+  );
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Batch | null>(null);
@@ -29,11 +58,11 @@ export const BatchesView: React.FC = () => {
     const u1 = onSnapshot(
       collection(db, 'batches'),
       (snap) => setBatches(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Batch, 'id'>) }))),
-      (err) => handleFirestoreError(err, OperationType.LIST, 'batches')
+      () => {}
     );
     const u2 = onSnapshot(
       collection(db, 'students'),
-      (snap) => setStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) }))),
+      (snap) => setFirestoreStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) }))),
       () => {}
     );
     const u3 = onSnapshot(
@@ -43,7 +72,7 @@ export const BatchesView: React.FC = () => {
     );
     const u4 = onSnapshot(
       collection(db, 'examAttempts'),
-      (snap) => setAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
+      (snap) => setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) }))),
       () => {}
     );
     const u5 = onSnapshot(
@@ -137,12 +166,35 @@ export const BatchesView: React.FC = () => {
 
   const toggleStudentInBatch = async (student: StudentProfile, batch: Batch) => {
     const isMember = student.batchId === batch.id;
+    const updatePayload = {
+      batchId: isMember ? '' : batch.id,
+      batchName: isMember ? 'Unassigned' : batch.name,
+      updatedAt: new Date().toISOString(),
+    };
     try {
-      await updateDoc(doc(db, 'students', student.id), {
-        batchId: isMember ? '' : batch.id,
-        batchName: isMember ? 'Unassigned' : batch.name,
-        updatedAt: new Date().toISOString(),
+      if (isIsolatedTenant) {
+        await updateDoc(doc(db, 'students', student.id), updatePayload);
+        return;
+      }
+      let fsOk = false;
+      if (firebaseUser && !student.id.startsWith('qj_')) {
+        try {
+          await updateDoc(doc(db, 'students', student.id), updatePayload);
+          fsOk = true;
+        } catch {
+          // ignore if server-only student
+        }
+      }
+      const srvOk = await mutateServerStudent({
+        orgId: tenantContext?.organizationId,
+        action: 'assignBatch',
+        studentId: student.id,
+        data: updatePayload,
       });
+      if (!fsOk && !srvOk) {
+        throw new Error('Failed to update batch assignment.');
+      }
+      await refreshServerRecords();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `students/${student.id}`);
     }
