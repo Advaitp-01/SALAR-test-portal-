@@ -31,24 +31,18 @@ export const StudentsView: React.FC = () => {
   const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
 
   const { serverStudents, serverAttempts, refreshServerRecords } = useAdminServerCbtSync(
-    !isIsolatedTenant,
+    true,
     tenantContext?.organizationId
   );
 
   const students = useMemo(
-    () =>
-      isIsolatedTenant
-        ? firestoreStudents
-        : mergeStudentsList(firestoreStudents, serverStudents),
-    [isIsolatedTenant, firestoreStudents, serverStudents]
+    () => mergeStudentsList(firestoreStudents, serverStudents),
+    [firestoreStudents, serverStudents]
   );
 
   const attempts = useMemo(
-    () =>
-      isIsolatedTenant
-        ? firestoreAttempts
-        : mergeExamAttempts(firestoreAttempts, serverAttempts),
-    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+    () => mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [firestoreAttempts, serverAttempts]
   );
 
   const [tab, setTab] = useState<'all' | 'quick-join' | 'batches'>('all');

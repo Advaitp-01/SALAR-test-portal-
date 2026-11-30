@@ -28,6 +28,13 @@ import type {
 } from '../types/portal';
 
 import {
+  detectAnswerTypeAndKey,
+  fileToResizedDataUrl,
+  normalizeMultiAnswerKey,
+  sanitizeNumericalInput,
+  type BulkQuestionMode,
+} from './bulkImageUtils';
+import {
   GURUKUL_COURSES_CATALOG,
   GURUKUL_DEFAULT_SETTINGS,
   GURUKUL_TEST_SERIES_CATALOG,
@@ -314,6 +321,147 @@ export async function extractMathQuestionsWithOCR(params: {
     throw new Error(data.error || 'OCR extraction failed');
   }
   return data.questions as Array<Partial<Question>>;
+}
+
+export interface DetectedBulkKeyResult {
+  index: number;
+  questionType: BulkQuestionMode;
+  answerKey: string;
+}
+
+function normalizeDetectedBulkEntry(rawType?: string, rawKey?: string): {
+  questionType: BulkQuestionMode;
+  answerKey: string;
+} {
+  const upperType = String(rawType || '').toUpperCase().trim();
+  const keyStr = String(rawKey || '').trim();
+  const inferred = keyStr ? detectAnswerTypeAndKey(keyStr) : null;
+
+  if (upperType === 'NUMERICAL' || upperType === 'INTEGER') {
+    if (inferred && inferred.questionType === 'NUMERICAL') {
+      return { questionType: 'NUMERICAL', answerKey: inferred.answerKey };
+    }
+    const sanitized = sanitizeNumericalInput(keyStr);
+    return {
+      questionType: 'NUMERICAL',
+      answerKey: /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(sanitized) ? sanitized : '',
+    };
+  }
+
+  if (upperType === 'MULTI_MCQ') {
+    const norm = normalizeMultiAnswerKey(keyStr);
+    return {
+      questionType: 'MULTI_MCQ',
+      answerKey: norm,
+    };
+  }
+
+  if (upperType === 'SINGLE_MCQ') {
+    if (inferred) {
+      return inferred;
+    }
+    const single = normalizeMultiAnswerKey(keyStr).split(',')[0] || '';
+    return {
+      questionType: 'SINGLE_MCQ',
+      answerKey: single,
+    };
+  }
+
+  if (inferred) return inferred;
+  return { questionType: 'SINGLE_MCQ', answerKey: '' };
+}
+
+export async function scanAnswerKeySheetWithAI(params: {
+  file?: File;
+  rawText?: string;
+  expectedCount?: number;
+}): Promise<DetectedBulkKeyResult[]> {
+  let fileBase64 = '';
+  let mimeType = 'image/png';
+  if (params.file) {
+    const resized = await fileToResizedDataUrl(params.file, 1800);
+    fileBase64 = resized.base64Data;
+    mimeType = resized.mimeType;
+  }
+
+  const resp = await fetch('/api/ocr/detect-bulk-keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'ANSWER_KEY_SHEET',
+      fileBase64,
+      mimeType,
+      rawText: params.rawText || '',
+      expectedCount: params.expectedCount || 50,
+    }),
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(data.error || 'Answer key sheet scan failed.');
+  }
+
+  const rawResults = Array.isArray(data.results) ? data.results : [];
+  return rawResults
+    .map((entry: { index?: number; questionType?: string; answerKey?: string }, i: number) => {
+      const normalized = normalizeDetectedBulkEntry(entry.questionType, entry.answerKey);
+      return {
+        index: Number(entry.index) > 0 ? Number(entry.index) : i + 1,
+        questionType: normalized.questionType,
+        answerKey: normalized.answerKey,
+      };
+    })
+    .filter((item: DetectedBulkKeyResult) => item.index > 0);
+}
+
+export async function detectBulkQuestionImagesWithAI(
+  items: Array<{ index: number; file: File }>,
+  onProgress?: (completed: number, total: number) => void
+): Promise<Map<number, { questionType: BulkQuestionMode; answerKey: string }>> {
+  const resultMap = new Map<number, { questionType: BulkQuestionMode; answerKey: string }>();
+  if (items.length === 0) return resultMap;
+
+  const BATCH_SIZE = 6;
+  let completed = 0;
+
+  for (let start = 0; start < items.length; start += BATCH_SIZE) {
+    const chunk = items.slice(start, start + BATCH_SIZE);
+    const encodedImages = await Promise.all(
+      chunk.map(async (entry) => {
+        const resized = await fileToResizedDataUrl(entry.file, 1400);
+        return {
+          index: entry.index,
+          fileBase64: resized.base64Data,
+          mimeType: resized.mimeType,
+        };
+      })
+    );
+
+    const resp = await fetch('/api/ocr/detect-bulk-keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'QUESTION_IMAGES',
+        images: encodedImages,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || 'AI detection failed for question images.');
+    }
+
+    const rawResults = Array.isArray(data.results) ? data.results : [];
+    for (const r of rawResults as Array<{ index?: number; questionType?: string; answerKey?: string }>) {
+      const idx = Number(r.index);
+      if (Number.isFinite(idx) && idx > 0) {
+        resultMap.set(idx, normalizeDetectedBulkEntry(r.questionType, r.answerKey));
+      }
+    }
+
+    completed += chunk.length;
+    onProgress?.(completed, items.length);
+  }
+
+  return resultMap;
 }
 
 /**

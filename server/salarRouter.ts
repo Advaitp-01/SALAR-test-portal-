@@ -6,6 +6,7 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { ADMIN_CRED_FILE, DATA_DIR, getBundledConfigPath, UPLOADS_DIR } from './runtimePaths.ts';
+import { verifyFirebaseAdminIdToken } from './firebaseAdminVerify.ts';
 import {
   addPeriodToIso,
   appendAuditLog,
@@ -4729,11 +4730,27 @@ export function createSalarRouter(): express.Router {
       res.json({ authenticated: false });
       return;
     }
+    const authHeader = req.headers.authorization;
+    const bearerTok = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieTok = cookies[tenantCookieName(resolved.org.id, 'admin')] || '';
+    const token =
+      bearerTok ||
+      cookieTok ||
+      signTenantSessionToken({
+        orgId: resolved.org.id,
+        tenantId: resolved.org.tenantId,
+        role: 'SUPER_ADMIN',
+        uid: caller.uid || `admin_${resolved.org.id}`,
+        email: caller.email || resolved.org.email,
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      });
     res.json({
       authenticated: true,
       role: 'SUPER_ADMIN',
       orgId: resolved.org.id,
       email: caller.email,
+      token,
       readOnly: resolved.readOnly,
       accessMode: resolved.accessMode,
     });
@@ -5407,7 +5424,7 @@ export function createSalarRouter(): express.Router {
     }
   }
 
-  router.post('/public/cbt/publish-snapshot', (req: Request, res: Response) => {
+  router.post('/public/cbt/publish-snapshot', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {
       res.status(403).json({ error: 'Forbidden.' });
       return;
@@ -5418,10 +5435,7 @@ export function createSalarRouter(): express.Router {
       res.status(403).json({ error: resolved?.blockReason || 'Organization unavailable or in Read-Only mode.' });
       return;
     }
-    const isAdminAuthorized =
-      resolved.org.id === 'SALAR-ORG-00001'
-        ? verifyRootAdminBearerOrCookie(req)
-        : resolveTenantCaller(req, resolved.org).role === 'SUPER_ADMIN';
+    const isAdminAuthorized = await isCbtAdminAuthorized(req, resolved.org);
     if (!isAdminAuthorized) {
       res.status(401).json({ error: 'Admin authorization required to sync public CBT snapshot.' });
       return;
@@ -5701,9 +5715,22 @@ export function createSalarRouter(): express.Router {
       updatedAt: now,
     };
 
-    // Update student activity stats if student record exists in this store
+    // Clean up any stale IN_PROGRESS duplicate for the same (examId, studentUid)
     if (cleanAttempt.status === 'SUBMITTED' || cleanAttempt.status === 'EVALUATED') {
+      const targetExamId = String(cleanAttempt.examId || '');
       const targetUid = String(cleanAttempt.studentUid || '');
+      for (const [otherId, otherRec] of Object.entries(store.collections['examAttempts'])) {
+        if (
+          otherId !== attemptId &&
+          otherRec &&
+          otherRec.status === 'IN_PROGRESS' &&
+          String(otherRec.examId || '') === targetExamId &&
+          String(otherRec.studentUid || '') === targetUid
+        ) {
+          delete store.collections['examAttempts'][otherId];
+        }
+      }
+
       const targetSid = String(cleanAttempt.studentId || targetUid);
       const stuCol = store.collections['students'] || {};
       const matchedEntry = Object.entries(stuCol).find(
@@ -5735,14 +5762,25 @@ export function createSalarRouter(): express.Router {
     res.json({ ok: true, attemptId });
   });
 
-  function isCbtAdminAuthorized(req: Request, org: Organization): boolean {
+  async function isCbtAdminAuthorized(req: Request, org: Organization): Promise<boolean> {
     if (org.id === 'SALAR-ORG-00001') {
-      return verifyRootAdminBearerOrCookie(req);
+      if (verifyRootAdminBearerOrCookie(req)) return true;
+      const fbHeader = req.headers['x-firebase-id-token'];
+      const fbToken = typeof fbHeader === 'string' ? fbHeader.trim() : '';
+      if (fbToken) {
+        try {
+          const verified = await verifyFirebaseAdminIdToken(fbToken);
+          if (verified) return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
     }
     return resolveTenantCaller(req, org).role === 'SUPER_ADMIN';
   }
 
-  router.get('/public/cbt/admin/records', (req: Request, res: Response) => {
+  router.get('/public/cbt/admin/records', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     const orgIdParam = typeof req.query.orgId === 'string' ? req.query.orgId : 'SALAR-ORG-00001';
     const resolved = resolveOrgForPublicCbt(orgIdParam);
@@ -5750,7 +5788,7 @@ export function createSalarRouter(): express.Router {
       res.status(404).json({ error: 'Organization not found.' });
       return;
     }
-    if (!isCbtAdminAuthorized(req, resolved.org)) {
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
       res.status(401).json({ error: 'Admin authorization required.' });
       return;
     }
@@ -5782,7 +5820,7 @@ export function createSalarRouter(): express.Router {
     });
   });
 
-  router.post('/public/cbt/admin/publish', (req: Request, res: Response) => {
+  router.post('/public/cbt/admin/publish', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {
       res.status(403).json({ error: 'Forbidden.' });
       return;
@@ -5797,7 +5835,7 @@ export function createSalarRouter(): express.Router {
       res.status(403).json({ error: resolved.blockReason || 'Portal is in Read-Only mode.' });
       return;
     }
-    if (!isCbtAdminAuthorized(req, resolved.org)) {
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
       res.status(401).json({ error: 'Admin authorization required.' });
       return;
     }
@@ -5847,7 +5885,7 @@ export function createSalarRouter(): express.Router {
     res.json({ ok: true, updatedCount });
   });
 
-  router.post('/public/cbt/admin/evaluate', (req: Request, res: Response) => {
+  router.post('/public/cbt/admin/evaluate', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {
       res.status(403).json({ error: 'Forbidden.' });
       return;
@@ -5862,7 +5900,7 @@ export function createSalarRouter(): express.Router {
       res.status(403).json({ error: resolved.blockReason || 'Portal is in Read-Only mode.' });
       return;
     }
-    if (!isCbtAdminAuthorized(req, resolved.org)) {
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
       res.status(401).json({ error: 'Admin authorization required.' });
       return;
     }
@@ -5933,7 +5971,7 @@ export function createSalarRouter(): express.Router {
     res.json({ ok: true, log: { id: logId, ...logRecord } });
   });
 
-  router.post('/public/cbt/admin/student-action', (req: Request, res: Response) => {
+  router.post('/public/cbt/admin/student-action', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {
       res.status(403).json({ error: 'Forbidden.' });
       return;
@@ -5948,7 +5986,7 @@ export function createSalarRouter(): express.Router {
       res.status(403).json({ error: resolved.blockReason || 'Portal is in Read-Only mode.' });
       return;
     }
-    if (!isCbtAdminAuthorized(req, resolved.org)) {
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
       res.status(401).json({ error: 'Admin authorization required.' });
       return;
     }
@@ -5987,6 +6025,176 @@ export function createSalarRouter(): express.Router {
     }
 
     res.status(400).json({ error: 'Unsupported student action.' });
+  });
+
+  // Publish & Retrieve Shareable Parent Scorecard Link
+  router.post('/public/cbt/admin/share-result', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (resolved.blocked || resolved.readOnly) {
+      res.status(403).json({ error: resolved.blockReason || 'Portal is in Read-Only mode.' });
+      return;
+    }
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const attempt =
+      req.body?.attempt && typeof req.body.attempt === 'object'
+        ? (req.body.attempt as Record<string, unknown>)
+        : null;
+    const attemptId = typeof attempt?.id === 'string' ? attempt.id.trim() : '';
+    if (!attempt || !attemptId || !attempt.examId || !attempt.studentName) {
+      res.status(400).json({ error: 'Valid student exam attempt is required.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    if (!store.collections['sharedResults']) store.collections['sharedResults'] = {};
+
+    // Reuse existing share record for the same attemptId if present
+    let shareId = '';
+    let existingRecord: Record<string, unknown> | null = null;
+    for (const [sid, sdoc] of Object.entries(store.collections['sharedResults'])) {
+      if (sdoc && String(sdoc.attemptId || '') === attemptId) {
+        shareId = sid;
+        existingRecord = sdoc;
+        break;
+      }
+    }
+
+    if (!shareId) {
+      shareId = `sr_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    }
+
+    const shareToken =
+      typeof existingRecord?.shareToken === 'string' && existingRecord.shareToken.length >= 12
+        ? existingRecord.shareToken
+        : crypto.randomBytes(12).toString('base64url');
+
+    const now = new Date().toISOString();
+    const settingsDoc = (store.collections['settings']?.['institute'] || {}) as Record<string, unknown>;
+    const instituteName =
+      typeof req.body?.instituteName === 'string' && req.body.instituteName.trim()
+        ? req.body.instituteName.trim().slice(0, 140)
+        : String(settingsDoc.instituteName || resolved.org.instituteName);
+
+    const rank = typeof req.body?.rank === 'number' && req.body.rank > 0 ? req.body.rank : undefined;
+    const totalCandidates =
+      typeof req.body?.totalCandidates === 'number' && req.body.totalCandidates > 0
+        ? req.body.totalCandidates
+        : undefined;
+    const examTarget = typeof req.body?.examTarget === 'string' ? req.body.examTarget.slice(0, 80) : '';
+    const examSubject = typeof req.body?.examSubject === 'string' ? req.body.examSubject.slice(0, 80) : '';
+
+    const cleanAttempt = { ...attempt };
+    delete cleanAttempt.id;
+
+    store.collections['sharedResults'][shareId] = {
+      attemptId,
+      shareToken,
+      orgId: resolved.org.id,
+      portalSlug: resolved.org.portalSlug,
+      instituteName,
+      rank: rank ?? null,
+      totalCandidates: totalCandidates ?? null,
+      examTarget,
+      examSubject,
+      attempt: { id: attemptId, ...cleanAttempt },
+      createdAt: String(existingRecord?.createdAt || now),
+      updatedAt: now,
+    };
+
+    writeTenantStore(resolved.org.tenantId, store);
+    res.json({
+      ok: true,
+      shareId,
+      shareToken,
+      orgId: resolved.org.id,
+      portalSlug: resolved.org.portalSlug,
+    });
+  });
+
+  router.get('/public/cbt/result', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const shareId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    const tokenParam = typeof req.query.t === 'string' ? req.query.t.trim() : '';
+    const orgIdParam = typeof req.query.orgId === 'string'
+      ? req.query.orgId
+      : typeof req.query.org === 'string'
+      ? req.query.org
+      : undefined;
+    const slugParam = typeof req.query.slug === 'string' ? req.query.slug : undefined;
+
+    if (!isValidDocId(shareId) || !tokenParam) {
+      res.status(400).json({ ok: false, error: 'Invalid or incomplete result link.' });
+      return;
+    }
+
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'Institute portal not found.' });
+      return;
+    }
+    if (resolved.blocked) {
+      res.status(403).json({ ok: false, error: resolved.blockReason || 'Portal access restricted.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const shared = store.collections['sharedResults']?.[shareId];
+    if (!shared || typeof shared.shareToken !== 'string') {
+      res.status(404).json({ ok: false, error: 'Shared result link not found or expired.' });
+      return;
+    }
+
+    const a = Buffer.from(tokenParam);
+    const b = Buffer.from(shared.shareToken);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(403).json({ ok: false, error: 'Invalid result verification token.' });
+      return;
+    }
+
+    const attemptSnapshot =
+      shared.attempt && typeof shared.attempt === 'object' ? (shared.attempt as Record<string, unknown>) : {};
+    const attemptId = String(shared.attemptId || attemptSnapshot.id || '');
+    const liveAttempt = attemptId ? store.collections['examAttempts']?.[attemptId] : undefined;
+    const mergedAttempt = liveAttempt ? { ...attemptSnapshot, ...liveAttempt, id: attemptId } : attemptSnapshot;
+
+    if (mergedAttempt.resultsPublished === false) {
+      res.status(403).json({ ok: false, error: 'This scorecard is currently hidden by the institute.' });
+      return;
+    }
+
+    const settingsDoc = (store.collections['settings']?.['institute'] || {}) as Record<string, unknown>;
+    res.json({
+      ok: true,
+      orgId: resolved.org.id,
+      portalSlug: resolved.org.portalSlug,
+      institute: {
+        instituteName: String(shared.instituteName || settingsDoc.instituteName || resolved.org.instituteName),
+        tagline: String(settingsDoc.tagline || ''),
+        logoUrl: String(settingsDoc.logoUrl || resolved.org.logoUrl || ''),
+        address: String(settingsDoc.address || resolved.org.address || ''),
+        phone: String(settingsDoc.phone || resolved.org.mobile || ''),
+        whatsapp: String(settingsDoc.whatsapp || resolved.org.mobile || ''),
+        email: String(settingsDoc.email || resolved.org.email || ''),
+      },
+      rank: typeof shared.rank === 'number' ? shared.rank : undefined,
+      totalCandidates: typeof shared.totalCandidates === 'number' ? shared.totalCandidates : undefined,
+      examTarget: String(shared.examTarget || ''),
+      examSubject: String(shared.examSubject || ''),
+      attempt: mergedAttempt,
+    });
   });
 
   return router;

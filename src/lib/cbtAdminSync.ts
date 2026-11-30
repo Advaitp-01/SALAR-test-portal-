@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { auth } from './firebase';
 import type { EvaluationLog, ExamAttempt, QuestionResultItem, StudentProfile } from '../types/portal';
 
 const DEFAULT_ROOT_ORG_ID = 'SALAR-ORG-00001';
@@ -13,6 +14,30 @@ function getAdminBearerForOrg(orgId: string): string {
   } catch {
     return '';
   }
+}
+
+async function buildAdminAuthHeaders(orgId: string, includeJson = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
+  };
+  const bearer = getAdminBearerForOrg(orgId);
+  if (bearer) {
+    headers.Authorization = `Bearer ${bearer}`;
+  }
+  if (!orgId || orgId === DEFAULT_ROOT_ORG_ID) {
+    try {
+      if (auth.currentUser) {
+        const fbToken = await auth.currentUser.getIdToken();
+        if (fbToken) {
+          headers['X-Firebase-Id-Token'] = fbToken;
+        }
+      }
+    } catch {
+      // non-fatal if Firebase ID token isn't available
+    }
+  }
+  return headers;
 }
 
 export function triggerAdminCbtRefresh(): void {
@@ -70,7 +95,26 @@ export function mergeExamAttempts(primary: ExamAttempt[], secondary: ExamAttempt
 
   primary.forEach(ingest);
   secondary.forEach(ingest);
-  return Array.from(map.values());
+
+  const allMerged = Array.from(map.values());
+  // Suppress phantom stale IN_PROGRESS stubs when a SUBMITTED/EVALUATED attempt exists for the same (examId, studentUid)
+  const completedLatestByPair = new Map<string, string>();
+  allMerged.forEach((a) => {
+    if (a.status === 'SUBMITTED' || a.status === 'EVALUATED') {
+      const key = `${a.examId}::${a.studentUid}`;
+      const ts = a.submittedAt || a.updatedAt || a.startedAt || '';
+      const prev = completedLatestByPair.get(key) || '';
+      if (ts >= prev) completedLatestByPair.set(key, ts);
+    }
+  });
+
+  return allMerged.filter((a) => {
+    if (a.status !== 'IN_PROGRESS') return true;
+    const key = `${a.examId}::${a.studentUid}`;
+    const completedTs = completedLatestByPair.get(key);
+    if (!completedTs) return true;
+    return (a.startedAt || '') > completedTs;
+  });
 }
 
 export function mergeStudentsList(primary: StudentProfile[], secondary: StudentProfile[]): StudentProfile[] {
@@ -122,35 +166,46 @@ export interface ServerCbtAdminRecords {
 
 export async function fetchServerCbtAdminRecords(
   orgId = DEFAULT_ROOT_ORG_ID
-): Promise<ServerCbtAdminRecords | null> {
-  const bearer = getAdminBearerForOrg(orgId);
+): Promise<{ records: ServerCbtAdminRecords | null; error?: string }> {
   try {
+    const headers = await buildAdminAuthHeaders(orgId, false);
     const res = await fetch(
       `/api/public/cbt/admin/records?orgId=${encodeURIComponent(orgId)}`,
       {
         credentials: 'include',
         cache: 'no-store',
-        headers: {
-          'X-Requested-With': 'XMLHttpRequest',
-          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-        },
+        headers,
       }
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let errMsg = `Server sync failed (${res.status})`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // ignore
+      }
+      return { records: null, error: errMsg };
+    }
     const data = (await res.json()) as {
       ok?: boolean;
       examAttempts?: ExamAttempt[];
       students?: StudentProfile[];
       evaluationLogs?: EvaluationLog[];
     };
-    if (!data?.ok) return null;
+    if (!data?.ok) return { records: null, error: 'Invalid server sync response.' };
     return {
-      examAttempts: Array.isArray(data.examAttempts) ? data.examAttempts : [],
-      students: Array.isArray(data.students) ? data.students : [],
-      evaluationLogs: Array.isArray(data.evaluationLogs) ? data.evaluationLogs : [],
+      records: {
+        examAttempts: Array.isArray(data.examAttempts) ? data.examAttempts : [],
+        students: Array.isArray(data.students) ? data.students : [],
+        evaluationLogs: Array.isArray(data.evaluationLogs) ? data.evaluationLogs : [],
+      },
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      records: null,
+      error: err instanceof Error ? err.message : 'Network error syncing server results.',
+    };
   }
 }
 
@@ -160,16 +215,12 @@ export async function publishServerAttempts(params: {
   resultsPublished: boolean;
 }): Promise<boolean> {
   const orgId = params.orgId || DEFAULT_ROOT_ORG_ID;
-  const bearer = getAdminBearerForOrg(orgId);
   try {
+    const headers = await buildAdminAuthHeaders(orgId, true);
     const res = await fetch('/api/public/cbt/admin/publish', {
       method: 'POST',
       credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
-        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-      },
+      headers,
       body: JSON.stringify({
         orgId,
         resultsPublished: params.resultsPublished,
@@ -196,16 +247,12 @@ export async function evaluateServerAttempt(params: {
   evaluatorEmail: string;
 }): Promise<boolean> {
   const orgId = params.orgId || DEFAULT_ROOT_ORG_ID;
-  const bearer = getAdminBearerForOrg(orgId);
   try {
+    const headers = await buildAdminAuthHeaders(orgId, true);
     const res = await fetch('/api/public/cbt/admin/evaluate', {
       method: 'POST',
       credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
-        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-      },
+      headers,
       body: JSON.stringify({
         orgId,
         attemptId: params.attempt.id,
@@ -234,16 +281,12 @@ export async function mutateServerStudent(params: {
   data?: Record<string, unknown>;
 }): Promise<boolean> {
   const orgId = params.orgId || DEFAULT_ROOT_ORG_ID;
-  const bearer = getAdminBearerForOrg(orgId);
   try {
+    const headers = await buildAdminAuthHeaders(orgId, true);
     const res = await fetch('/api/public/cbt/admin/student-action', {
       method: 'POST',
       credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
-        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-      },
+      headers,
       body: JSON.stringify({
         orgId,
         action: params.action,
@@ -260,6 +303,50 @@ export async function mutateServerStudent(params: {
   }
 }
 
+export async function shareServerResult(params: {
+  orgId?: string;
+  attempt: ExamAttempt;
+  instituteName?: string;
+  rank?: number;
+  totalCandidates?: number;
+  examTarget?: string;
+  examSubject?: string;
+}): Promise<{ shareId: string; shareToken: string; orgId: string; portalSlug?: string }> {
+  const orgId = params.orgId || DEFAULT_ROOT_ORG_ID;
+  const headers = await buildAdminAuthHeaders(orgId, true);
+  const res = await fetch('/api/public/cbt/admin/share-result', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      orgId,
+      attempt: params.attempt,
+      instituteName: params.instituteName,
+      rank: params.rank,
+      totalCandidates: params.totalCandidates,
+      examTarget: params.examTarget,
+      examSubject: params.examSubject,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    shareId?: string;
+    shareToken?: string;
+    orgId?: string;
+    portalSlug?: string;
+  };
+  if (!res.ok || !data.ok || !data.shareId || !data.shareToken) {
+    throw new Error(data.error || `Unable to generate shareable result link (${res.status})`);
+  }
+  return {
+    shareId: data.shareId,
+    shareToken: data.shareToken,
+    orgId: data.orgId || orgId,
+    portalSlug: data.portalSlug,
+  };
+}
+
 export function useAdminServerCbtSync(
   enabled: boolean,
   orgId = DEFAULT_ROOT_ORG_ID,
@@ -269,14 +356,18 @@ export function useAdminServerCbtSync(
   const [serverStudents, setServerStudents] = useState<StudentProfile[]>([]);
   const [serverLogs, setServerLogs] = useState<EvaluationLog[]>([]);
   const [serverLoaded, setServerLoaded] = useState(!enabled);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const refreshServerRecords = useCallback(async () => {
     if (!enabled) return;
-    const records = await fetchServerCbtAdminRecords(orgId);
+    const { records, error } = await fetchServerCbtAdminRecords(orgId);
     if (records) {
       setServerAttempts(records.examAttempts);
       setServerStudents(records.students);
       setServerLogs(records.evaluationLogs);
+      setServerError(null);
+    } else if (error) {
+      setServerError(error);
     }
     setServerLoaded(true);
   }, [enabled, orgId]);
@@ -289,12 +380,15 @@ export function useAdminServerCbtSync(
 
     let active = true;
     const run = async () => {
-      const records = await fetchServerCbtAdminRecords(orgId);
+      const { records, error } = await fetchServerCbtAdminRecords(orgId);
       if (!active) return;
       if (records) {
         setServerAttempts(records.examAttempts);
         setServerStudents(records.students);
         setServerLogs(records.evaluationLogs);
+        setServerError(null);
+      } else if (error) {
+        setServerError(error);
       }
       setServerLoaded(true);
     };
@@ -325,6 +419,7 @@ export function useAdminServerCbtSync(
     serverStudents,
     serverLogs,
     serverLoaded,
+    serverError,
     refreshServerRecords,
   };
 }

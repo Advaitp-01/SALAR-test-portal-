@@ -53,25 +53,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const [seedMessage, setSeedMessage] = useState('');
 
   const { serverStudents, serverAttempts, refreshServerRecords } = useAdminServerCbtSync(
-    !isIsolatedTenant,
+    true,
     tenantContext?.organizationId,
     paused
   );
 
   const students = useMemo(
-    () =>
-      isIsolatedTenant
-        ? firestoreStudents
-        : mergeStudentsList(firestoreStudents, serverStudents),
-    [isIsolatedTenant, firestoreStudents, serverStudents]
+    () => mergeStudentsList(firestoreStudents, serverStudents),
+    [firestoreStudents, serverStudents]
   );
 
   const attempts = useMemo(
-    () =>
-      isIsolatedTenant
-        ? firestoreAttempts
-        : mergeExamAttempts(firestoreAttempts, serverAttempts),
-    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+    () => mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [firestoreAttempts, serverAttempts]
   );
 
   useEffect(() => {

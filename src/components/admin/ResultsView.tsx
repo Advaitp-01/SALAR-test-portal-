@@ -1,13 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { collection, doc, onSnapshot, updateDoc } from '../../lib/tenantDb';
 import {
+  AlertCircle,
   Award,
   BarChart3,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Eye,
   EyeOff,
+  FileText,
+  Link2,
+  MessageCircle,
+  RefreshCw,
   Search,
+  Share2,
   Trophy,
   X,
 } from 'lucide-react';
@@ -15,39 +23,71 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { exportToCsv } from '../../lib/portalService';
+import { generateStudentResultPdf } from '../../lib/resultPdf';
 import { useAuth } from '../../context/AuthContext';
-import { mergeExamAttempts, publishServerAttempts, useAdminServerCbtSync } from '../../lib/cbtAdminSync';
+import {
+  mergeExamAttempts,
+  mergeStudentsList,
+  publishServerAttempts,
+  shareServerResult,
+  useAdminServerCbtSync,
+} from '../../lib/cbtAdminSync';
 import { MathText } from '../MathText';
-import type { Exam, ExamAttempt } from '../../types/portal';
+import type { Exam, ExamAttempt, StudentProfile } from '../../types/portal';
+
+function normalizeWhatsappDigits(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return `91${digits}`;
+  if (digits.length === 11 && digits.startsWith('0')) return `91${digits.slice(1)}`;
+  return digits;
+}
 
 export const ResultsView: React.FC = () => {
-  const { tenantContext, isIsolatedTenant, firebaseUser } = useAuth();
+  const { tenantContext, isIsolatedTenant, firebaseUser, settings } = useAuth();
   const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
+  const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [firestoreLoaded, setFirestoreLoaded] = useState(false);
 
-  const { serverAttempts, serverLoaded, refreshServerRecords } = useAdminServerCbtSync(
-    !isIsolatedTenant,
-    tenantContext?.organizationId
-  );
+  const {
+    serverAttempts,
+    serverStudents,
+    serverLoaded,
+    serverError,
+    refreshServerRecords,
+  } = useAdminServerCbtSync(true, tenantContext?.organizationId);
 
   const attempts = useMemo(
-    () =>
-      isIsolatedTenant
-        ? firestoreAttempts
-        : mergeExamAttempts(firestoreAttempts, serverAttempts),
-    [isIsolatedTenant, firestoreAttempts, serverAttempts]
+    () => mergeExamAttempts(firestoreAttempts, serverAttempts),
+    [firestoreAttempts, serverAttempts]
   );
 
-  const loading = isIsolatedTenant ? !firestoreLoaded : !firestoreLoaded && !serverLoaded;
+  const students = useMemo(
+    () => mergeStudentsList(firestoreStudents, serverStudents),
+    [firestoreStudents, serverStudents]
+  );
+
+  const loading = !firestoreLoaded && !serverLoaded;
 
   const [selectedExamId, setSelectedExamId] = useState('ALL');
   const [classFilter, setClassFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'SUBMITTED' | 'EVALUATED' | 'IN_PROGRESS'>('ALL');
   const [search, setSearch] = useState('');
+  const [syncingNow, setSyncingNow] = useState(false);
 
   const [detailAttempt, setDetailAttempt] = useState<ExamAttempt | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+
+  // Share Result with Parent (PDF + WhatsApp Link) Modal state
+  const [shareAttempt, setShareAttempt] = useState<ExamAttempt | null>(null);
+  const [sharePhone, setSharePhone] = useState('');
+  const [includePdfQuestions, setIncludePdfQuestions] = useState(true);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareError, setShareError] = useState('');
+  const [shareUrl, setShareUrl] = useState('');
+  const [copiedShare, setCopiedShare] = useState(false);
+  const [pdfNotice, setPdfNotice] = useState('');
 
   useEffect(() => {
     const u1 = onSnapshot(
@@ -65,11 +105,25 @@ export const ResultsView: React.FC = () => {
       },
       () => {}
     );
+    const u3 = onSnapshot(
+      collection(db, 'students'),
+      (snap) => {
+        setFirestoreStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) })));
+      },
+      () => {}
+    );
     return () => {
       u1();
       u2();
+      u3();
     };
   }, []);
+
+  const examMap = useMemo(() => {
+    const m = new Map<string, Exam>();
+    exams.forEach((ex) => m.set(ex.id, ex));
+    return m;
+  }, [exams]);
 
   const examFilterOptions = useMemo(() => {
     const map = new Map<string, { id: string; code: string; title: string }>();
@@ -82,9 +136,10 @@ export const ResultsView: React.FC = () => {
     return Array.from(map.values());
   }, [exams, attempts]);
 
-  // Compute rank per exam among submitted/evaluated attempts
-  const rankMap = useMemo(() => {
+  // Compute rank & cohort count per exam among submitted/evaluated attempts
+  const { rankMap, cohortCountMap } = useMemo(() => {
     const map = new Map<string, number>();
+    const counts = new Map<string, number>();
     const byExam = new Map<string, ExamAttempt[]>();
     attempts.forEach((a) => {
       if (a.status === 'IN_PROGRESS') return;
@@ -92,7 +147,8 @@ export const ResultsView: React.FC = () => {
       list.push(a);
       byExam.set(a.examId, list);
     });
-    byExam.forEach((list) => {
+    byExam.forEach((list, exId) => {
+      counts.set(exId, list.length);
       const sorted = [...list].sort(
         (a, b) => (b.finalScore ?? b.autoScore ?? 0) - (a.finalScore ?? a.autoScore ?? 0)
       );
@@ -100,8 +156,21 @@ export const ResultsView: React.FC = () => {
         map.set(att.id, idx + 1);
       });
     });
-    return map;
+    return { rankMap: map, cohortCountMap: counts };
   }, [attempts]);
+
+  const resolveStudentPhone = (att: ExamAttempt): string => {
+    const withMobile = att as ExamAttempt & { studentMobile?: string };
+    if (withMobile.studentMobile) return withMobile.studentMobile;
+    const match = students.find(
+      (s) =>
+        s.id === att.studentId ||
+        s.id === att.studentUid ||
+        (s.uid && s.uid === att.studentUid) ||
+        (att.rollNumber && s.rollNumber && s.rollNumber === att.rollNumber)
+    );
+    return match?.whatsapp || match?.mobile || '';
+  };
 
   const filteredAttempts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -132,7 +201,6 @@ export const ResultsView: React.FC = () => {
     return { total: filteredAttempts.length, completed: completed.length, avgPct, topScore };
   }, [filteredAttempts]);
 
-  // Score distribution histogram buckets
   const distributionData = useMemo(() => {
     const buckets = [
       { range: '0-20%', count: 0 },
@@ -153,6 +221,15 @@ export const ResultsView: React.FC = () => {
       });
     return buckets;
   }, [filteredAttempts]);
+
+  const handleManualSync = async () => {
+    setSyncingNow(true);
+    try {
+      await refreshServerRecords();
+    } finally {
+      setSyncingNow(false);
+    }
+  };
 
   const togglePublishResult = async (att: ExamAttempt) => {
     setTogglingId(att.id);
@@ -233,6 +310,116 @@ export const ResultsView: React.FC = () => {
     await refreshServerRecords();
   };
 
+  const handleDownloadPdf = (att: ExamAttempt, includeQs = true) => {
+    const ex = examMap.get(att.examId);
+    const { filename } = generateStudentResultPdf({
+      attempt: att,
+      instituteName: settings.instituteName || tenantContext?.instituteName || 'Examination Portal',
+      rank: rankMap.get(att.id),
+      totalCandidates: cohortCountMap.get(att.examId),
+      examTarget: ex?.examTag || ex?.target,
+      examSubject: ex?.subject,
+      includeQuestions: includeQs,
+    });
+    setPdfNotice(`Saved ${filename}`);
+    window.setTimeout(() => setPdfNotice(''), 3500);
+  };
+
+  const buildShareLink = (res: { shareId: string; shareToken: string; orgId: string; portalSlug?: string }) => {
+    const origin = window.location.origin;
+    if (res.portalSlug && res.orgId !== 'SALAR-ORG-00001') {
+      return `${origin}/p/${encodeURIComponent(res.portalSlug)}?result=${encodeURIComponent(
+        res.shareId
+      )}&t=${encodeURIComponent(res.shareToken)}`;
+    }
+    return `${origin}/?result=${encodeURIComponent(res.shareId)}&t=${encodeURIComponent(
+      res.shareToken
+    )}&org=${encodeURIComponent(res.orgId)}`;
+  };
+
+  const generateParentShareLink = async (att: ExamAttempt) => {
+    setShareLoading(true);
+    setShareError('');
+    try {
+      const ex = examMap.get(att.examId);
+      const res = await shareServerResult({
+        orgId: tenantContext?.organizationId,
+        attempt: att,
+        instituteName: settings.instituteName || tenantContext?.instituteName,
+        rank: rankMap.get(att.id),
+        totalCandidates: cohortCountMap.get(att.examId),
+        examTarget: ex?.examTag || ex?.target,
+        examSubject: ex?.subject,
+      });
+      setShareUrl(buildShareLink(res));
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Unable to generate verified parent result link.');
+    } finally {
+      setShareLoading(false);
+    }
+  };
+
+  const openShareModal = (att: ExamAttempt) => {
+    setShareAttempt(att);
+    setSharePhone(resolveStudentPhone(att));
+    setIncludePdfQuestions(true);
+    setShareUrl('');
+    setShareError('');
+    setCopiedShare(false);
+    setPdfNotice('');
+    void generateParentShareLink(att);
+  };
+
+  const whatsappMessageText = useMemo(() => {
+    if (!shareAttempt) return '';
+    const inst = settings.instituteName || tenantContext?.instituteName || 'Examination Portal';
+    const score = shareAttempt.finalScore ?? shareAttempt.autoScore ?? 0;
+    const total = shareAttempt.totalMarks || 0;
+    const pct = shareAttempt.percentage ?? 0;
+    const acc = shareAttempt.accuracy ?? 0;
+    const rank = rankMap.get(shareAttempt.id);
+    const totalCand = cohortCountMap.get(shareAttempt.examId);
+    const lines = [
+      `*${inst} — Official Exam Result Card*`,
+      '',
+      `Dear Parent,`,
+      `Please find the CBT examination performance report for *${shareAttempt.studentName}*${
+        shareAttempt.rollNumber ? ` (Roll No: ${shareAttempt.rollNumber})` : ''
+      }:`,
+      '',
+      `• *Exam:* ${shareAttempt.examTitle} (${shareAttempt.examCode || 'CBT'})`,
+      `• *Score:* ${score} / ${total} (${pct}%)`,
+      rank ? `• *Exam Rank:* #${rank}${totalCand ? ` of ${totalCand}` : ''}` : '',
+      `• *Accuracy:* ${acc}% (${shareAttempt.correctCount ?? 0} Correct / ${
+        shareAttempt.incorrectCount ?? 0
+      } Incorrect / ${shareAttempt.unattemptedCount ?? 0} Skipped)`,
+      '',
+      shareUrl
+        ? `*View Scorecard & Download Official PDF:*\n${shareUrl}`
+        : `Result PDF Scorecard attached by ${inst}.`,
+      '',
+      `Regards,\n${inst}`,
+    ].filter((l, i, arr) => !(l === '' && (i === 0 || arr[i - 1] === '')));
+
+    return lines.join('\n');
+  }, [shareAttempt, settings.instituteName, tenantContext?.instituteName, rankMap, cohortCountMap, shareUrl]);
+
+  const whatsappHref = useMemo(() => {
+    const encoded = encodeURIComponent(whatsappMessageText);
+    const digits = normalizeWhatsappDigits(sharePhone);
+    return digits ? `https://wa.me/${digits}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
+  }, [whatsappMessageText, sharePhone]);
+
+  const handleCopyShareMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(whatsappMessageText);
+      setCopiedShare(true);
+      window.setTimeout(() => setCopiedShare(false), 2500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   const handleExportCsv = () => {
     const fileSlug = (tenantContext?.portalSlug || 'institute').replace(/[^a-z0-9-_]/gi, '-').toLowerCase();
     exportToCsv(
@@ -283,10 +470,19 @@ export const ResultsView: React.FC = () => {
         <div>
           <h1 className="font-display text-2xl font-bold text-[#0F172A]">Results &amp; Recording</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            CBT exam submissions, rank lists, scorecards, and result publication controls
+            CBT exam submissions, rank lists, Official PDF scorecards, and Parent WhatsApp sharing
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleManualSync}
+            disabled={syncingNow}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-700 rounded-lg disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#0032A0] ${syncingNow ? 'animate-spin' : ''}`} />
+            {syncingNow ? 'Syncing...' : 'Sync Results'}
+          </button>
           <button
             type="button"
             onClick={() => handleBulkPublishExam(true)}
@@ -309,10 +505,33 @@ export const ResultsView: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg"
           >
             <Download className="w-3.5 h-3.5" />
-            Export Results CSV
+            Export CSV
           </button>
         </div>
       </div>
+
+      {serverError && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900">
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+            Server submission sync notice: {serverError}
+          </span>
+          <button
+            type="button"
+            onClick={handleManualSync}
+            className="px-3 py-1 bg-white border border-amber-300 rounded-lg font-semibold text-amber-900 hover:bg-amber-100"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
+
+      {pdfNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 text-xs text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          {pdfNotice}
+        </div>
+      )}
 
       {/* Summary KPIs + Distribution Chart */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
@@ -445,6 +664,7 @@ export const ResultsView: React.FC = () => {
                   const rank = rankMap.get(att.id);
                   const published = att.resultsPublished ?? true;
                   const finalScore = att.finalScore ?? att.autoScore ?? 0;
+                  const isCompleted = att.status !== 'IN_PROGRESS';
                   return (
                     <tr key={att.id} className="hover:bg-slate-50/80">
                       <td className="px-4 py-3 font-mono font-bold text-[#0032A0] tabular-nums">
@@ -488,7 +708,7 @@ export const ResultsView: React.FC = () => {
                       <td className="px-4 py-3">
                         <button
                           type="button"
-                          disabled={togglingId === att.id || att.status === 'IN_PROGRESS'}
+                          disabled={togglingId === att.id || !isCompleted}
                           onClick={() => togglePublishResult(att)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-mono font-semibold border disabled:opacity-40 ${
                             published
@@ -501,13 +721,37 @@ export const ResultsView: React.FC = () => {
                         </button>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setDetailAttempt(att)}
-                          className="px-3 py-1.5 text-xs font-semibold text-[#0032A0] border border-[#E2E8F0] hover:bg-blue-50 rounded-lg"
-                        >
-                          View Paper
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {isCompleted && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadPdf(att)}
+                                title="Download Official Result PDF"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 border border-[#E2E8F0] hover:bg-slate-100 rounded-lg"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-[#0032A0]" />
+                                PDF
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openShareModal(att)}
+                                title="Share Result PDF & WhatsApp Link with Parent"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg"
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                                Share Parent
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setDetailAttempt(att)}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-[#0032A0] border border-[#E2E8F0] hover:bg-blue-50 rounded-lg"
+                          >
+                            View Paper
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -522,7 +766,7 @@ export const ResultsView: React.FC = () => {
       {detailAttempt && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="font-display font-bold text-base text-[#0F172A]">
                   {detailAttempt.studentName} — {detailAttempt.examTitle}
@@ -532,13 +776,35 @@ export const ResultsView: React.FC = () => {
                   {detailAttempt.percentage ?? 0}%) · Accuracy: {detailAttempt.accuracy ?? 0}%
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setDetailAttempt(null)}
-                className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {detailAttempt.status !== 'IN_PROGRESS' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadPdf(detailAttempt)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-slate-700"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#0032A0]" />
+                      Download PDF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openShareModal(detailAttempt)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      Share Parent
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDetailAttempt(null)}
+                  className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-3">
@@ -587,6 +853,149 @@ export const ResultsView: React.FC = () => {
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Share Result with Parent (PDF + WhatsApp Link) Modal */}
+      {shareAttempt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl w-full max-w-xl overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">
+                  Share Result with Parent (PDF &amp; WhatsApp)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {shareAttempt.studentName} · {shareAttempt.examTitle} (
+                  {shareAttempt.finalScore ?? shareAttempt.autoScore ?? 0}/{shareAttempt.totalMarks})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShareAttempt(null)}
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Parent WhatsApp Number */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Parent / Student WhatsApp Number
+                </label>
+                <input
+                  type="tel"
+                  value={sharePhone}
+                  onChange={(e) => setSharePhone(e.target.value)}
+                  placeholder="Enter 10-digit WhatsApp number (e.g. 9876543210)"
+                  className="w-full px-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {sharePhone
+                    ? 'Direct WhatsApp chat link will open for this number.'
+                    : 'No mobile number saved for this student — enter a number or open WhatsApp to pick a contact.'}
+                </p>
+              </div>
+
+              {/* Verified Parent Link */}
+              <div className="bg-slate-50 border border-[#E2E8F0] rounded-xl p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F172A]">
+                    <Link2 className="w-3.5 h-3.5 text-[#0032A0]" />
+                    Parent Scorecard &amp; PDF Link
+                  </span>
+                  {shareLoading ? (
+                    <span className="text-[11px] font-mono text-[#0032A0]">Generating verified link...</span>
+                  ) : shareError ? (
+                    <button
+                      type="button"
+                      onClick={() => void generateParentShareLink(shareAttempt)}
+                      className="text-[11px] font-semibold text-[#0032A0] hover:underline"
+                    >
+                      Retry Link
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-mono text-emerald-700 font-semibold">READY</span>
+                  )}
+                </div>
+                {shareError ? (
+                  <p className="text-xs text-red-600">{shareError}</p>
+                ) : (
+                  <input
+                    type="text"
+                    readOnly
+                    value={shareUrl || 'Preparing verified parent result link...'}
+                    className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-[#E2E8F0] rounded-lg text-slate-700"
+                  />
+                )}
+              </div>
+
+              {/* WhatsApp Message Preview */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-xs font-semibold text-slate-700">WhatsApp Message &amp; Scorecard Link</span>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includePdfQuestions}
+                      onChange={(e) => setIncludePdfQuestions(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    Include Q-by-Q table in PDF
+                  </label>
+                </div>
+                <textarea
+                  readOnly
+                  rows={7}
+                  value={whatsappMessageText}
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-[#E2E8F0] rounded-lg text-slate-700 resize-none"
+                />
+              </div>
+
+              {/* Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadPdf(shareAttempt, includePdfQuestions)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-700 rounded-lg"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#0032A0]" />
+                    Download PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyShareMessage}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-[#E2E8F0] bg-white hover:bg-slate-50 text-slate-700 rounded-lg"
+                  >
+                    {copiedShare ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5 text-slate-600" />
+                        Copy Text &amp; Link
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <a
+                  href={whatsappHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-sm"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  Send on WhatsApp
+                </a>
+              </div>
             </div>
           </div>
         </div>

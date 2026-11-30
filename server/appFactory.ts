@@ -9,6 +9,7 @@ import { createSalarRouter, telemetryMiddleware } from './salarRouter.ts';
 import { SERVER_KEYS } from './salarStore.ts';
 import { checkOrgAccessGuard, logClientLoginActivity } from './saasService.ts';
 import { ADMIN_CRED_FILE, ROOT_DIR, UPLOADS_DIR } from './runtimePaths.ts';
+import { verifyFirebaseAdminIdToken } from './firebaseAdminVerify.ts';
 import {
   cloudPersistenceMiddleware,
   loadUploadedFileFromCloud,
@@ -220,93 +221,6 @@ const EXT_TO_MIME: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
 };
-
-const AUTHORIZED_PRIMARY_ADMIN_EMAIL = 'gurukulclassestech@gmail.com';
-const FIREBASE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-let cachedFirebaseCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
-
-function getFirebaseProjectId(): string {
-  const envId = process.env.FIREBASE_PROJECT_ID?.trim() || process.env.VITE_FIREBASE_PROJECT_ID?.trim();
-  if (envId) return envId;
-  try {
-    const cfgPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
-      if (parsed?.projectId) return parsed.projectId.trim();
-    }
-  } catch {
-    // ignore
-  }
-  return 'gen-lang-client-0223706214';
-}
-
-async function fetchFirebasePublicCerts(): Promise<Record<string, string>> {
-  if (cachedFirebaseCerts && Date.now() < cachedFirebaseCerts.expiresAt) {
-    return cachedFirebaseCerts.certs;
-  }
-  const resp = await fetch(FIREBASE_CERTS_URL);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch Firebase public keys (${resp.status})`);
-  }
-  const certs = (await resp.json()) as Record<string, string>;
-  const cc = resp.headers.get('cache-control') || '';
-  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
-  const ttlSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
-  cachedFirebaseCerts = { certs, expiresAt: Date.now() + ttlSec * 1000 };
-  return certs;
-}
-
-async function verifyFirebaseAdminIdToken(
-  idToken: string
-): Promise<{ uid: string; email: string } | null> {
-  const parts = idToken.split('.');
-  if (parts.length !== 3) return null;
-  const [headerB64, payloadB64, sigB64] = parts;
-  let header: { alg?: string; kid?: string };
-  let payload: {
-    aud?: string;
-    iss?: string;
-    sub?: string;
-    exp?: number;
-    iat?: number;
-    email?: string;
-    email_verified?: boolean;
-  };
-  try {
-    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8'));
-    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
-  } catch {
-    return null;
-  }
-
-  if (header.alg !== 'RS256' || !header.kid) return null;
-  const projectId = getFirebaseProjectId();
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (
-    payload.aud !== projectId ||
-    payload.iss !== `https://securetoken.google.com/${projectId}` ||
-    !payload.sub ||
-    typeof payload.exp !== 'number' ||
-    payload.exp <= nowSec - 60 ||
-    payload.email_verified !== true ||
-    typeof payload.email !== 'string' ||
-    payload.email.trim().toLowerCase() !== AUTHORIZED_PRIMARY_ADMIN_EMAIL
-  ) {
-    return null;
-  }
-
-  const certs = await fetchFirebasePublicCerts();
-  const certPem = certs[header.kid];
-  if (!certPem) return null;
-
-  const verifier = crypto.createVerify('RSA-SHA256');
-  verifier.update(`${headerB64}.${payloadB64}`);
-  verifier.end();
-  const isValid = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
-  if (!isValid) return null;
-  return { uid: payload.sub, email: payload.email.trim().toLowerCase() };
-}
 
 export function createApiApp(): Express {
   const app = express();
@@ -833,6 +747,155 @@ CRITICAL RULES:
     } catch (err: unknown) {
       console.error('OCR extraction error:', err);
       const message = err instanceof Error ? err.message : 'Mathematical OCR extraction failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Bulk Image Question Type & Answer Key Detector (Single MCQ, Multiple MCQ, Numerical)
+  app.post('/api/ocr/detect-bulk-keys', async (req: Request, res: Response) => {
+    try {
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured. Please add your Gemini API key in environment secrets.',
+        });
+        return;
+      }
+
+      const mode = req.body?.mode === 'ANSWER_KEY_SHEET' ? 'ANSWER_KEY_SHEET' : 'QUESTION_IMAGES';
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      if (mode === 'ANSWER_KEY_SHEET') {
+        const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64 : '';
+        const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'image/png';
+        const rawText = typeof req.body?.rawText === 'string' ? req.body.rawText : '';
+        const expectedCount = Math.max(1, Math.min(200, Number(req.body?.expectedCount) || 50));
+
+        if (!fileBase64 && !rawText.trim()) {
+          res.status(400).json({ error: 'Provide an answer key sheet image or text to scan.' });
+          return;
+        }
+
+        const parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> = [];
+        if (fileBase64) {
+          const cleanData = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
+          parts.push({ inlineData: { mimeType, data: cleanData } });
+        }
+        parts.push({
+          text: rawText.trim()
+            ? `Extract the question number, question type, and answer key for up to ${expectedCount} questions from this answer key source:\n\n${rawText}`
+            : `Read every question number (1..${expectedCount}) and its answer key from this Answer Key Sheet image. Classify each entry cleanly into SINGLE_MCQ, MULTI_MCQ, or NUMERICAL.`,
+        });
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: { parts },
+          config: {
+            systemInstruction: `You are an Answer Key OCR Parser for IIT-JEE, MHT-CET, and NEET exams.
+For each entry in the answer key sheet:
+1. "index": 1-based question number (integer 1, 2, 3...).
+2. "questionType":
+   - "SINGLE_MCQ" if the answer is a single option letter (A, B, C, or D; treat 1/2/3/4 option numbers ONLY if clearly MCQ options, otherwise numbers are NUMERICAL).
+   - "MULTI_MCQ" if the answer has multiple option letters (e.g. "A,C", "A, B, D", "AC", "B+D"). Normalize to uppercase comma-separated sorted letters like "A,C".
+   - "NUMERICAL" if the answer is a numerical/integer/decimal value (e.g. "42", "-3.5", "0.25", "120").
+3. "answerKey": Exact normalized key ("A", "A,C", or "42.5").`,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  index: { type: Type.INTEGER },
+                  questionType: { type: Type.STRING, description: 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL' },
+                  answerKey: { type: Type.STRING },
+                },
+              },
+            },
+          },
+        });
+
+        const rawJson = (response.text ?? '[]').trim();
+        const parsed = JSON.parse(rawJson);
+        res.json({ results: Array.isArray(parsed) ? parsed : [] });
+        return;
+      }
+
+      // QUESTION_IMAGES mode: inspect batch of question images
+      const images = Array.isArray(req.body?.images)
+        ? (req.body.images as Array<{ index?: number; fileBase64?: string; mimeType?: string }>)
+        : [];
+      if (images.length === 0 || images.length > 10) {
+        res.status(400).json({ error: 'Provide between 1 and 10 question images per batch.' });
+        return;
+      }
+
+      const parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> = [];
+      const indexHints: number[] = [];
+      for (const item of images) {
+        if (!item.fileBase64) continue;
+        const cleanData = item.fileBase64.includes(',') ? item.fileBase64.split(',')[1] : item.fileBase64;
+        const qIndex = Number(item.index) || indexHints.length;
+        indexHints.push(qIndex);
+        parts.push({ text: `Question slot #${qIndex}:` });
+        parts.push({
+          inlineData: {
+            mimeType: typeof item.mimeType === 'string' ? item.mimeType : 'image/jpeg',
+            data: cleanData,
+          },
+        });
+      }
+
+      if (indexHints.length === 0) {
+        res.status(400).json({ error: 'No valid image payloads provided.' });
+        return;
+      }
+
+      parts.push({
+        text: `Analyze each numbered question image (${indexHints.join(', ')}). Classify its questionType ("SINGLE_MCQ", "MULTI_MCQ", or "NUMERICAL") and detect its answerKey if printed/marked or solvable. Return one JSON object per question slot.`,
+      });
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: { parts },
+        config: {
+          systemInstruction: `You classify PCMB (Physics, Chemistry, Mathematics, Biology) exam question images for JEE Main, JEE Advanced, NEET, and MHT-CET.
+For each "Question slot #N":
+1. "index": exact integer N from the slot label.
+2. "questionType":
+   - "NUMERICAL" if it has NO A/B/C/D options, asks for a numerical/integer value, "fill in the blank", or says "Integer/Numerical Type".
+   - "MULTI_MCQ" if it says "one or more than one correct", "multiple correct", or has multiple marked answers.
+   - "SINGLE_MCQ" if it is a standard single-choice A/B/C/D MCQ.
+3. "answerKey":
+   - First check if an answer key, tick mark, bolded option, or "Ans:" is visible on the image.
+   - If not printed, carefully solve the PCMB question to provide the verified answer key ("A" for SINGLE_MCQ, "A,C" for MULTI_MCQ, or numeric value like "42" / "-3.5" for NUMERICAL). If genuinely unreadable or ambiguous, return "".`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                index: { type: Type.INTEGER },
+                questionType: { type: Type.STRING, description: 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL' },
+                answerKey: { type: Type.STRING },
+              },
+            },
+          },
+        },
+      });
+
+      const rawJson = (response.text ?? '[]').trim();
+      const parsed = JSON.parse(rawJson);
+      res.json({ results: Array.isArray(parsed) ? parsed : [] });
+    } catch (err: unknown) {
+      console.error('Bulk key/type detection error:', err);
+      const message = err instanceof Error ? err.message : 'Bulk answer key & type detection failed.';
       res.status(500).json({ error: message });
     }
   });

@@ -16,6 +16,7 @@ import {
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreError';
 import { gradeExamAttempt } from '../lib/portalService';
+import { triggerAdminCbtRefresh } from '../lib/cbtAdminSync';
 import { useAuth } from '../context/AuthContext';
 import { MathText } from './MathText';
 import { ExamScorecardView } from './ExamScorecardView';
@@ -213,28 +214,50 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
   );
 
   const postAttemptToServer = useCallback(
-    async (attId: string, record: ExamAttempt): Promise<boolean> => {
-      try {
-        const res = await fetch('/api/public/cbt/attempt', {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-          },
-          body: JSON.stringify({
-            orgId: orgId || tenantContext?.organizationId || 'SALAR-ORG-00001',
-            slug: tenantContext?.portalSlug,
-            attemptId: attId,
-            attempt: record,
-          }),
-        });
-        return res.ok;
-      } catch {
-        return false;
+    async (attId: string, record: ExamAttempt, maxTries = 3): Promise<boolean> => {
+      const mobileHint = (
+        directCandidate?.mobile ||
+        studentProfile?.whatsapp ||
+        studentProfile?.mobile ||
+        ''
+      )
+        .trim()
+        .slice(0, 20);
+      const payloadRecord = mobileHint ? { ...record, studentMobile: mobileHint } : record;
+      for (let attemptIdx = 0; attemptIdx < maxTries; attemptIdx += 1) {
+        try {
+          const res = await fetch('/api/public/cbt/attempt', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({
+              orgId: orgId || tenantContext?.organizationId || 'SALAR-ORG-00001',
+              slug: tenantContext?.portalSlug,
+              attemptId: attId,
+              attempt: payloadRecord,
+            }),
+          });
+          if (res.ok) return true;
+        } catch {
+          // retry on transient network error
+        }
+        if (attemptIdx < maxTries - 1) {
+          await new Promise((r) => window.setTimeout(r, attemptIdx === 0 ? 400 : 950));
+        }
       }
+      return false;
     },
-    [orgId, tenantContext?.organizationId, tenantContext?.portalSlug]
+    [
+      orgId,
+      tenantContext?.organizationId,
+      tenantContext?.portalSlug,
+      directCandidate?.mobile,
+      studentProfile?.whatsapp,
+      studentProfile?.mobile,
+    ]
   );
 
   const handleSubmitExam = useCallback(
@@ -362,7 +385,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
           }
         }
 
-        const serverSaved = await postAttemptToServer(resolvedAttemptId, fullSubmittedRecord);
+        const serverSaved = await postAttemptToServer(resolvedAttemptId, fullSubmittedRecord, 3);
 
         if (!dbSaved && !serverSaved) {
           if (!forcedByTimer) {
@@ -370,6 +393,8 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
           }
           return;
         }
+
+        triggerAdminCbtRefresh();
 
         if (localProgressKey) {
           try {

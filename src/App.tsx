@@ -11,6 +11,7 @@ import { salarApi } from './lib/salarApi';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPortal } from './components/PublicPortal';
 import { DirectCbtEntry } from './components/DirectCbtEntry';
+import { PublicParentResultView } from './components/PublicParentResultView';
 import { AdminGateModal } from './components/AdminGateModal';
 import { CBTExamInterface } from './components/CBTExamInterface';
 import { AdminLayout } from './components/admin/AdminLayout';
@@ -166,6 +167,13 @@ const PortalShell: React.FC = () => {
 
   const paySlugMatch = pathname.match(/^\/p\/([^/]+)\/pay$/i);
   const isPayRoute = pathname === '/pay' || Boolean(paySlugMatch);
+  const resultSearchParams = new URLSearchParams(window.location.search);
+  const sharedResultId = resultSearchParams.get('result')?.trim() || '';
+  const sharedResultToken = resultSearchParams.get('t')?.trim() || '';
+  const sharedOrgParam = resultSearchParams.get('org')?.trim() || resultSearchParams.get('orgId')?.trim() || '';
+  const slugRouteMatch = pathname.match(/^\/p\/([^/]+)/i);
+  const activeSlugParam = slugRouteMatch?.[1] ? decodeURIComponent(slugRouteMatch[1]) : undefined;
+  const isSharedResultRoute = !isOwnerRoute && !isPayRoute && Boolean(sharedResultId && sharedResultToken);
 
   // Dynamically reflect active Client Institute or Owner Console in browser tab title, meta tags & favicon
   useEffect(() => {
@@ -336,6 +344,20 @@ const PortalShell: React.FC = () => {
           </div>
         </div>
       </div>
+    );
+  }
+
+  // Public Parent / Student Result Share Link (?result=...&t=...)
+  if (isSharedResultRoute) {
+    const portalHome = tenantContext?.portalPath || (activeSlugParam ? `/p/${activeSlugParam}` : '/');
+    return (
+      <PublicParentResultView
+        shareId={sharedResultId}
+        shareToken={sharedResultToken}
+        orgId={sharedOrgParam || tenantContext?.organizationId}
+        portalSlug={activeSlugParam || tenantContext?.portalSlug}
+        onOpenPortal={() => navigateTo(portalHome)}
+      />
     );
   }
 

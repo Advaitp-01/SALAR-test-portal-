@@ -945,10 +945,15 @@ export const salarApi = {
       `/api/tenant/${encodeURIComponent(orgId)}/auth/admin/status`
     ),
 
-  getTenantAdminSession: (orgId: string) =>
-    apiRequest<{ authenticated: boolean; role?: string; orgId?: string; email?: string }>(
+  getTenantAdminSession: async (orgId: string) => {
+    const res = await apiRequest<{ authenticated: boolean; role?: string; orgId?: string; email?: string; token?: string }>(
       `/api/tenant/${encodeURIComponent(orgId)}/auth/admin/session`
-    ),
+    );
+    if (res.authenticated && res.token) {
+      setTenantBearer(orgId, 'admin', res.token);
+    }
+    return res;
+  },
 
   claimTenantAdmin: async (orgId: string, passcode: string, email?: string) => {
     const res = await apiRequest<{ ok: boolean; token: string; role: string }>(

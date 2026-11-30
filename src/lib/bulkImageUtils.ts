@@ -1,9 +1,18 @@
+export type BulkQuestionMode = 'SINGLE_MCQ' | 'MULTI_MCQ' | 'NUMERICAL';
+
 export interface BulkImageDraft {
   id: string;
   file: File;
   fileName: string;
   previewUrl: string;
-  answerKey: 'A' | 'B' | 'C' | 'D';
+  questionType: BulkQuestionMode;
+  answerKey: string;
+  detectedBy?: 'DEFAULT' | 'PASTE' | 'AI';
+}
+
+export interface ParsedBulkAnswerEntry {
+  questionType: BulkQuestionMode;
+  answerKey: string;
 }
 
 export function sortImageFilesNaturally(files: File[]): File[] {
@@ -18,41 +27,273 @@ export function isValidImageFile(file: File): boolean {
 }
 
 /**
- * Parses quick answer keys pasted in any common format:
- * - Comma / space / newline separated: "A, B, C, D, A"
- * - Compact string: "ABCDA"
- * - Indexed pairs: "1.A 2.B 3.C", "1:A, 2:B", "Q1-A Q2-D", "1) B"
+ * Normalizes a multi-option string (e.g. "c, a", "AC", "A+C") into canonical sorted "A,C" format.
+ */
+export function normalizeMultiAnswerKey(raw: string): string {
+  const order = ['A', 'B', 'C', 'D'];
+  const picked = new Set<string>();
+  for (const ch of raw.toUpperCase()) {
+    if (order.includes(ch)) picked.add(ch);
+  }
+  return order.filter((ch) => picked.has(ch)).join(',');
+}
+
+/**
+ * Toggles an option letter in a MULTI_MCQ comma-separated answer key.
+ */
+export function toggleMultiAnswerOption(current: string, letter: 'A' | 'B' | 'C' | 'D'): string {
+  const order = ['A', 'B', 'C', 'D'];
+  const picked = new Set(
+    current
+      .toUpperCase()
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => order.includes(s))
+  );
+  if (picked.has(letter)) {
+    picked.delete(letter);
+  } else {
+    picked.add(letter);
+  }
+  return order.filter((ch) => picked.has(ch)).join(',');
+}
+
+/**
+ * Sanitizes a numerical answer key (allows optional leading +/- and single decimal point).
+ */
+export function sanitizeNumericalInput(raw: string): string {
+  const cleaned = raw.replace(/[^\d.+\-]/g, '');
+  const signMatch = cleaned.match(/^[+\-]?/);
+  const sign = signMatch ? signMatch[0] : '';
+  const body = cleaned.slice(sign.length).replace(/[+\-]/g, '');
+  const dotIdx = body.indexOf('.');
+  if (dotIdx === -1) return `${sign}${body}`;
+  return `${sign}${body.slice(0, dotIdx + 1)}${body.slice(dotIdx + 1).replace(/\./g, '')}`;
+}
+
+/**
+ * Automatically detects whether a single answer key token is:
+ * - NUMERICAL (e.g. "42", "-3.14", "0.5", "+12")
+ * - MULTI_MCQ (e.g. "A,C", "AC", "A+B+D", "B/D")
+ * - SINGLE_MCQ (e.g. "A", "B", "C", "D")
+ */
+export function detectAnswerTypeAndKey(rawValue: string): ParsedBulkAnswerEntry | null {
+  let cleaned = rawValue.trim();
+  if (!cleaned) return null;
+
+  // Strip surrounding brackets/parens and common trailing delimiters
+  cleaned = cleaned.replace(/^[\[(]+|[\]),;\s]+$/g, '').trim();
+  if (!cleaned) return null;
+
+  // 1. Numerical check (integers, decimals, signed values)
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) {
+    const normalizedNum = cleaned.startsWith('+') ? cleaned.slice(1) : cleaned;
+    return {
+      questionType: 'NUMERICAL',
+      answerKey: normalizedNum.startsWith('.') ? `0${normalizedNum}` : normalizedNum,
+    };
+  }
+
+  // 2. Option letter(s) check (A-D with optional separators , + / & space)
+  const strippedSeparators = cleaned.replace(/[,+/&\s]+/g, '');
+  if (/^[A-Da-d]{1,4}$/.test(strippedSeparators)) {
+    const normalized = normalizeMultiAnswerKey(strippedSeparators);
+    const parts = normalized.split(',').filter(Boolean);
+    if (parts.length === 1) {
+      return {
+        questionType: 'SINGLE_MCQ',
+        answerKey: parts[0],
+      };
+    }
+    if (parts.length >= 2) {
+      return {
+        questionType: 'MULTI_MCQ',
+        answerKey: parts.join(','),
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Parses quick answer keys pasted in mixed Single / Multiple / Numerical formats:
+ * - Indexed pairs: "1. A, 2. A,C, 3. 42, 4. -3.5" or "Q1: A  Q2: B+D  Q3: 12.5"
+ * - Multi-line / semicolon / pipe lists: "A\nA,C\n42\n-3.5" or "A; A,C; 42"
+ * - Comma / space sequential lists: "A, AC, 42, B+D" or "A AC 42"
+ * - Compact single-MCQ string: "ABCDA" (for multiple images)
  */
 export function parseQuickAnswerKeys(
   raw: string,
   count: number
-): Map<number, 'A' | 'B' | 'C' | 'D'> {
-  const result = new Map<number, 'A' | 'B' | 'C' | 'D'>();
+): Map<number, ParsedBulkAnswerEntry> {
+  const result = new Map<number, ParsedBulkAnswerEntry>();
   const trimmed = raw.trim();
   if (!trimmed || count <= 0) return result;
 
-  // Match indexed formats first (e.g. "1.A", "1:B", "Q2-C", "3) D", "1 A")
-  const indexedMatches = Array.from(
-    trimmed.matchAll(/(?:^|[\s,;])(?:q|qu|question)?\s*(\d{1,3})\s*[.:)\-\s]\s*([A-Da-d])(?=$|[\s,;])/gi)
-  );
-  if (indexedMatches.length > 0) {
-    indexedMatches.forEach((m) => {
-      const idx = Number(m[1]) - 1;
-      const letter = m[2].toUpperCase() as 'A' | 'B' | 'C' | 'D';
-      if (idx >= 0 && idx < count) {
-        result.set(idx, letter);
+  // 1. Indexed markers: "1. A", "2) A,C", "3: 42", "Q4- -3.5", "Q5 AC"
+  const markerRegex =
+    /(?:^|[\s,;|])(?:(?:q|qu|ques|question)\s*(\d{1,3})\s*(?:[.:)\-=]|\s+)|(\d{1,3})\s*[.:)\-=])\s*/gi;
+  const markers: Array<{ idxNum: number; valueStart: number; markerStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = markerRegex.exec(trimmed)) !== null) {
+    const numStr = match[1] || match[2];
+    const idxNum = Number(numStr) - 1;
+    markers.push({
+      idxNum,
+      markerStart: match.index,
+      valueStart: match.index + match[0].length,
+    });
+  }
+
+  if (markers.length > 0) {
+    for (let i = 0; i < markers.length; i += 1) {
+      const curr = markers[i];
+      const nextStart = i + 1 < markers.length ? markers[i + 1].markerStart : trimmed.length;
+      const rawSlice = trimmed.slice(curr.valueStart, nextStart).replace(/[,;|\s]+$/g, '').trim();
+      const parsed = detectAnswerTypeAndKey(rawSlice);
+      if (parsed && curr.idxNum >= 0 && curr.idxNum < count) {
+        result.set(curr.idxNum, parsed);
       }
+    }
+    if (result.size > 0) return result;
+  }
+
+  // 2. Multi-line, semicolon, or pipe separated (preserves commas inside "A,C")
+  if (/[\n;|]/.test(trimmed)) {
+    const chunks = trimmed
+      .split(/[\n;|]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    chunks.slice(0, count).forEach((chunk, idx) => {
+      const parsed = detectAnswerTypeAndKey(chunk);
+      if (parsed) result.set(idx, parsed);
     });
     if (result.size > 0) return result;
   }
 
-  // Fallback: sequential list of A/B/C/D tokens ("A,B,C,D" or "ABCD" or "A B C D")
-  const tokens = trimmed.match(/[A-Da-d]/g);
-  if (tokens && tokens.length > 0) {
-    tokens.slice(0, count).forEach((ch, idx) => {
-      result.set(idx, ch.toUpperCase() as 'A' | 'B' | 'C' | 'D');
+  // 3. Comma-separated sequential tokens ("A, AC, 42, -3.5, B+D")
+  if (trimmed.includes(',')) {
+    const chunks = trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    chunks.slice(0, count).forEach((chunk, idx) => {
+      const parsed = detectAnswerTypeAndKey(chunk);
+      if (parsed) result.set(idx, parsed);
     });
+    if (result.size > 0) return result;
   }
 
+  // 4. Whitespace-separated sequential tokens ("A AC 42 -3.5")
+  if (/\s/.test(trimmed)) {
+    const chunks = trimmed.split(/\s+/).filter(Boolean);
+    chunks.slice(0, count).forEach((chunk, idx) => {
+      const parsed = detectAnswerTypeAndKey(chunk);
+      if (parsed) result.set(idx, parsed);
+    });
+    if (result.size > 0) return result;
+  }
+
+  // 5. Compact string ("ABCD" when multiple questions, or single token like "AC" / "42")
+  if (count > 1 && /^[A-Da-d]{2,}$/.test(trimmed)) {
+    trimmed
+      .split('')
+      .slice(0, count)
+      .forEach((ch, idx) => {
+        result.set(idx, { questionType: 'SINGLE_MCQ', answerKey: ch.toUpperCase() });
+      });
+    return result;
+  }
+
+  const singleParsed = detectAnswerTypeAndKey(trimmed);
+  if (singleParsed) {
+    result.set(0, singleParsed);
+  }
   return result;
+}
+
+export function summarizeBulkDrafts(items: BulkImageDraft[]): {
+  singleCount: number;
+  multiCount: number;
+  numericalCount: number;
+} {
+  let singleCount = 0;
+  let multiCount = 0;
+  let numericalCount = 0;
+  for (const item of items) {
+    if (item.questionType === 'MULTI_MCQ') multiCount += 1;
+    else if (item.questionType === 'NUMERICAL') numericalCount += 1;
+    else singleCount += 1;
+  }
+  return { singleCount, multiCount, numericalCount };
+}
+
+/**
+ * Validates that every bulk item has a valid answer key matching its questionType before cloud upload.
+ */
+export function validateBulkDrafts(items: BulkImageDraft[]): string | null {
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const num = i + 1;
+    if (item.questionType === 'SINGLE_MCQ') {
+      if (!['A', 'B', 'C', 'D'].includes(item.answerKey.trim().toUpperCase())) {
+        return `Please choose a single answer option (A–D) for Q${num} (${item.fileName}).`;
+      }
+    } else if (item.questionType === 'MULTI_MCQ') {
+      const norm = normalizeMultiAnswerKey(item.answerKey);
+      if (!norm) {
+        return `Please select at least 1 option (e.g. A,C) for Multiple Choice Q${num} (${item.fileName}).`;
+      }
+    } else if (item.questionType === 'NUMERICAL') {
+      const val = item.answerKey.trim();
+      if (!val || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(val)) {
+        return `Please enter a valid numerical answer (e.g. 42 or -3.5) for Q${num} (${item.fileName}).`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resizes an image file to a clean JPEG/PNG base64 data payload for fast AI OCR key/type detection.
+ */
+export function fileToResizedDataUrl(file: File, maxDim = 1500): Promise<{ base64Data: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Unable to read ${file.name}`));
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        reject(new Error(`Empty file ${file.name}`));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => {
+        resolve({ base64Data: dataUrl, mimeType: file.type || 'image/png' });
+      };
+      img.onload = () => {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h || (w <= maxDim && h <= maxDim)) {
+          resolve({ base64Data: dataUrl, mimeType: file.type || 'image/png' });
+          return;
+        }
+        const scale = Math.min(maxDim / w, maxDim / h);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ base64Data: dataUrl, mimeType: file.type || 'image/png' });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const outUrl = canvas.toDataURL('image/jpeg', 0.86);
+        resolve({ base64Data: outUrl, mimeType: 'image/jpeg' });
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
 }

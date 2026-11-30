@@ -22,25 +22,20 @@ export const EvaluationView: React.FC = () => {
   const [tab, setTab] = useState<'evaluate' | 'history'>('evaluate');
 
   const { serverAttempts, serverLogs, refreshServerRecords } = useAdminServerCbtSync(
-    !isIsolatedTenant,
+    true,
     tenantContext?.organizationId
   );
 
   const attempts = useMemo(() => {
-    const merged = isIsolatedTenant
-      ? firestoreAttempts
-      : mergeExamAttempts(firestoreAttempts, serverAttempts);
+    const merged = mergeExamAttempts(firestoreAttempts, serverAttempts);
     return merged
       .filter((a) => a.status !== 'IN_PROGRESS')
       .sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || ''));
-  }, [isIsolatedTenant, firestoreAttempts, serverAttempts]);
+  }, [firestoreAttempts, serverAttempts]);
 
   const logs = useMemo(
-    () =>
-      isIsolatedTenant
-        ? firestoreLogs
-        : mergeEvaluationLogs(firestoreLogs, serverLogs),
-    [isIsolatedTenant, firestoreLogs, serverLogs]
+    () => mergeEvaluationLogs(firestoreLogs, serverLogs),
+    [firestoreLogs, serverLogs]
   );
 
   // Editable per-question override marks & overall adjustment

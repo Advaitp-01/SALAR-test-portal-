@@ -394,12 +394,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!active) return;
         if (data?.authenticated) {
           const tok = data.token || storedRootBearer || 'cookie-session';
+          if (data.token && data.token !== 'cookie-session') {
+            try {
+              if (!isIsolatedTenant) {
+                window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, data.token);
+              } else if (activeOrgId) {
+                window.sessionStorage.setItem(`salar_tenant_bearer_${activeOrgId}_admin`, data.token);
+              }
+            } catch {
+              // ignore
+            }
+          }
           adminGateTokenRef.current = tok;
           setAdminGateToken(tok);
           setRole('SUPER_ADMIN');
           if (!isIsolatedTenant) {
             setAdminGateLocked(false);
           }
+          triggerAdminCbtRefresh();
         } else if (!isIsolatedTenant && storedRootBearer) {
           try {
             window.sessionStorage.removeItem(ROOT_ADMIN_BEARER_KEY);

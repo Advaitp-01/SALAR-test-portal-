@@ -30,6 +30,7 @@ import {
   ScanText,
   Search,
   Share2,
+  Sparkles,
   Trash2,
   Upload,
   Users,
@@ -38,16 +39,24 @@ import {
 import { db } from '../../lib/firebase';
 import {
   isValidImageFile,
+  normalizeMultiAnswerKey,
   parseQuickAnswerKeys,
+  sanitizeNumericalInput,
   sortImageFilesNaturally,
+  summarizeBulkDrafts,
+  toggleMultiAnswerOption,
+  validateBulkDrafts,
   type BulkImageDraft,
+  type BulkQuestionMode,
 } from '../../lib/bulkImageUtils';
 import {
   cloneExamIsolated,
   deleteExamCompletely,
+  detectBulkQuestionImagesWithAI,
   extractMathQuestionsWithOCR,
   importBankQuestionsIntoExam,
   publishPublicCbtSnapshot,
+  scanAnswerKeySheetWithAI,
   toggleExamStatus,
   uploadFileToServer,
 } from '../../lib/portalService';
@@ -271,14 +280,17 @@ export const ExamsView: React.FC = () => {
   const [qSaving, setQSaving] = useState(false);
   const [qError, setQError] = useState('');
   const [qModalMode, setQModalMode] = useState<'single' | 'bulk'>('single');
+  const [bulkDefaultMode, setBulkDefaultMode] = useState<BulkQuestionMode>('SINGLE_MCQ');
   const [bulkImages, setBulkImages] = useState<BulkImageDraft[]>([]);
   const [bulkKeyPaste, setBulkKeyPaste] = useState('');
   const [bulkDragOver, setBulkDragOver] = useState(false);
+  const [bulkDetecting, setBulkDetecting] = useState(false);
   const [bulkStatusText, setBulkStatusText] = useState('');
   const [linkingCloud, setLinkingCloud] = useState(false);
   const qUploadInputRef = useRef<HTMLInputElement | null>(null);
   const qReplaceInputRef = useRef<HTMLInputElement | null>(null);
   const bulkUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const bulkKeySheetInputRef = useRef<HTMLInputElement | null>(null);
 
   // Analytics, Share Modal & CBT Preview
   const [analyticsExam, setAnalyticsExam] = useState<Exam | null>(null);
@@ -597,7 +609,9 @@ export const ExamsView: React.FC = () => {
     });
     setBulkKeyPaste('');
     setBulkStatusText('');
+    setBulkDetecting(false);
     if (bulkUploadInputRef.current) bulkUploadInputRef.current.value = '';
+    if (bulkKeySheetInputRef.current) bulkKeySheetInputRef.current.value = '';
   }, []);
 
   const closeQuestionModal = useCallback(() => {
@@ -1072,12 +1086,16 @@ export const ExamsView: React.FC = () => {
       return;
     }
     setQError('');
+    const defaultAnswer =
+      bulkDefaultMode === 'NUMERICAL' ? '' : bulkDefaultMode === 'MULTI_MCQ' ? 'A,B' : 'A';
     const newDrafts: BulkImageDraft[] = valid.map((file, idx) => ({
       id: `blk_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
       file,
       fileName: file.name,
       previewUrl: URL.createObjectURL(file),
-      answerKey: 'A',
+      questionType: bulkDefaultMode,
+      answerKey: defaultAnswer,
+      detectedBy: 'DEFAULT',
     }));
     setBulkImages((prev) => {
       const combined = [...prev, ...newDrafts];
@@ -1099,9 +1117,64 @@ export const ExamsView: React.FC = () => {
     });
   };
 
-  const handleSetBulkItemAnswer = (id: string, answerKey: 'A' | 'B' | 'C' | 'D') => {
+  const convertBulkDraftToMode = (item: BulkImageDraft, nextMode: BulkQuestionMode): BulkImageDraft => {
+    if (item.questionType === nextMode) return item;
+    let nextKey = item.answerKey;
+    if (nextMode === 'NUMERICAL') {
+      nextKey = /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(item.answerKey.trim()) ? item.answerKey.trim() : '';
+    } else if (nextMode === 'MULTI_MCQ') {
+      const norm = normalizeMultiAnswerKey(item.answerKey);
+      nextKey = norm || 'A,B';
+    } else {
+      const single = normalizeMultiAnswerKey(item.answerKey).split(',')[0];
+      nextKey = single || 'A';
+    }
+    return {
+      ...item,
+      questionType: nextMode,
+      answerKey: nextKey,
+    };
+  };
+
+  const handleSetBulkItemMode = (id: string, nextMode: BulkQuestionMode) => {
+    setQError('');
     setBulkImages((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, answerKey } : item))
+      prev.map((item) => (item.id === id ? convertBulkDraftToMode(item, nextMode) : item))
+    );
+  };
+
+  const handleSetAllBulkMode = (nextMode: BulkQuestionMode) => {
+    setBulkDefaultMode(nextMode);
+    if (bulkImages.length > 0) {
+      setQError('');
+      setBulkImages((prev) => prev.map((item) => convertBulkDraftToMode(item, nextMode)));
+    }
+  };
+
+  const handleSetBulkItemAnswer = (id: string, rawValue: string) => {
+    setQError('');
+    setBulkImages((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        if (item.questionType === 'NUMERICAL') {
+          return { ...item, answerKey: sanitizeNumericalInput(rawValue) };
+        }
+        if (item.questionType === 'MULTI_MCQ') {
+          return { ...item, answerKey: normalizeMultiAnswerKey(rawValue) };
+        }
+        return { ...item, answerKey: rawValue.toUpperCase() };
+      })
+    );
+  };
+
+  const handleToggleBulkMultiOption = (id: string, letter: 'A' | 'B' | 'C' | 'D') => {
+    setQError('');
+    setBulkImages((prev) =>
+      prev.map((item) =>
+        item.id === id
+          ? { ...item, answerKey: toggleMultiAnswerOption(item.answerKey, letter) }
+          : item
+      )
     );
   };
 
@@ -1109,17 +1182,125 @@ export const ExamsView: React.FC = () => {
     if (bulkImages.length === 0) return;
     const parsed = parseQuickAnswerKeys(bulkKeyPaste, bulkImages.length);
     if (parsed.size === 0) {
-      setQError('Could not recognize answer keys. Try formats like "A,B,C,D" or "1.A 2.B 3.C".');
+      setQError(
+        'Could not detect keys. Try "1.A  2.A,C  3.42  4.-3.5" or "A; A,C; 42" or "A, B, C, D".'
+      );
       return;
     }
     setQError('');
+    let single = 0;
+    let multi = 0;
+    let numerical = 0;
     setBulkImages((prev) =>
-      prev.map((item, idx) => ({
-        ...item,
-        answerKey: parsed.get(idx) || item.answerKey,
-      }))
+      prev.map((item, idx) => {
+        const entry = parsed.get(idx);
+        if (!entry) return item;
+        if (entry.questionType === 'MULTI_MCQ') multi += 1;
+        else if (entry.questionType === 'NUMERICAL') numerical += 1;
+        else single += 1;
+        return {
+          ...item,
+          questionType: entry.questionType,
+          answerKey: entry.answerKey,
+          detectedBy: 'PASTE',
+        };
+      })
     );
-    pushToast(`Applied ${parsed.size} answer key(s) cleanly!`);
+    const parts: string[] = [];
+    if (single) parts.push(`${single} Single`);
+    if (multi) parts.push(`${multi} Multiple`);
+    if (numerical) parts.push(`${numerical} Numerical`);
+    pushToast(`Auto-detected & applied ${parsed.size} keys (${parts.join(', ')})!`);
+  };
+
+  const handleScanAnswerKeySheet = async (file: File) => {
+    if (bulkImages.length === 0) {
+      setQError('Upload your question images first, then scan the Answer Key sheet.');
+      return;
+    }
+    setQError('');
+    setBulkDetecting(true);
+    setBulkStatusText('Scanning Answer Key Sheet with AI (Single / Multi / Numerical)...');
+    try {
+      const detected = await scanAnswerKeySheetWithAI({
+        file,
+        expectedCount: bulkImages.length,
+      });
+      if (detected.length === 0) {
+        setQError('No answer keys could be read from that image. Try a clearer crop or Quick Paste.');
+        return;
+      }
+      const byIndex = new Map(detected.map((d) => [d.index - 1, d]));
+      let matched = 0;
+      setBulkImages((prev) =>
+        prev.map((item, idx) => {
+          const hit = byIndex.get(idx);
+          if (!hit) return item;
+          matched += 1;
+          return {
+            ...item,
+            questionType: hit.questionType,
+            answerKey:
+              hit.answerKey ||
+              (hit.questionType === 'NUMERICAL' ? '' : hit.questionType === 'MULTI_MCQ' ? 'A,B' : 'A'),
+            detectedBy: 'AI',
+          };
+        })
+      );
+      pushToast(`AI scanned ${matched} answer key(s) from your sheet!`);
+    } catch (err) {
+      const msg = formatActionError(err, 'Answer Key sheet scan failed.');
+      setQError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setBulkDetecting(false);
+      setBulkStatusText('');
+    }
+  };
+
+  const handleAiDetectBulkImages = async () => {
+    if (bulkImages.length === 0) return;
+    setQError('');
+    setBulkDetecting(true);
+    setBulkStatusText(`Detecting types & keys for ${bulkImages.length} image(s)...`);
+    try {
+      const payload = bulkImages.map((item, idx) => ({
+        index: idx + 1,
+        file: item.file,
+      }));
+      const detectedMap = await detectBulkQuestionImagesWithAI(payload, (done, total) => {
+        setBulkStatusText(`AI analyzing question images ${done}/${total}...`);
+      });
+
+      let updatedCount = 0;
+      setBulkImages((prev) =>
+        prev.map((item, idx) => {
+          const hit = detectedMap.get(idx + 1);
+          if (!hit) return item;
+          updatedCount += 1;
+          let resolvedKey = hit.answerKey;
+          if (!resolvedKey) {
+            if (hit.questionType === 'NUMERICAL') resolvedKey = '';
+            else if (hit.questionType === 'MULTI_MCQ') resolvedKey = 'A,B';
+            else resolvedKey = 'A';
+          }
+          return {
+            ...item,
+            questionType: hit.questionType,
+            answerKey: resolvedKey,
+            detectedBy: 'AI',
+          };
+        })
+      );
+      pushToast(`AI detected types & keys for ${updatedCount}/${bulkImages.length} question image(s)!`);
+    } catch (err) {
+      const msg = formatActionError(err, 'AI detection failed for question images.');
+      setQError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setBulkDetecting(false);
+      setBulkStatusText('');
+    }
   };
 
   const handleCommitBulkImages = async (shareAfter: boolean) => {
@@ -1130,6 +1311,11 @@ export const ExamsView: React.FC = () => {
     }
     if (bulkImages.length === 0) {
       setQError('Please drop or select at least 1 question image first.');
+      return;
+    }
+    const validationErr = validateBulkDrafts(bulkImages);
+    if (validationErr) {
+      setQError(validationErr);
       return;
     }
 
@@ -1181,6 +1367,11 @@ export const ExamsView: React.FC = () => {
           const orderIdx = startIndex + i;
           const displayNum = currentDocs.length + i + 1;
           const qRef = doc(collection(db, 'exams', targetExam.id, 'questions'));
+          const isNumerical = item.questionType === 'NUMERICAL';
+          const normalizedKey =
+            item.questionType === 'MULTI_MCQ'
+              ? normalizeMultiAnswerKey(item.answerKey)
+              : item.answerKey.trim().toUpperCase();
           batch.set(qRef, {
             examId: targetExam.id,
             examStatus: targetExam.status,
@@ -1189,14 +1380,16 @@ export const ExamsView: React.FC = () => {
             subject: qSubject,
             questionText: '',
             questionImageUrl: uploadedUrls[i],
-            questionType: 'IMAGE_BASED',
-            options: [
-              { id: 'A', text: '' },
-              { id: 'B', text: '' },
-              { id: 'C', text: '' },
-              { id: 'D', text: '' },
-            ],
-            correctAnswer: item.answerKey,
+            questionType: item.questionType,
+            options: isNumerical
+              ? []
+              : [
+                  { id: 'A', text: '' },
+                  { id: 'B', text: '' },
+                  { id: 'C', text: '' },
+                  { id: 'D', text: '' },
+                ],
+            correctAnswer: normalizedKey,
             explanation: '',
             positiveMarks: pos,
             negativeMarks: neg,
@@ -2572,6 +2765,40 @@ export const ExamsView: React.FC = () => {
 
               {qModalMode === 'bulk' && !qEditingId ? (
                 <div className="space-y-4">
+                  {/* Default Type Selector for New Uploads / Quick Convert */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-[#E2E8F0] rounded-xl px-3.5 py-2.5">
+                    <div>
+                      <p className="text-[11px] font-bold text-[#0F172A]">
+                        Default Answer Type {bulkImages.length > 0 ? '(or click to switch all)' : ''}
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        Single MCQ, Multiple Choice (e.g. A,C), or Numerical (e.g. 42, -3.5) — mix freely per question!
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(
+                        [
+                          { mode: 'SINGLE_MCQ', label: 'Single' },
+                          { mode: 'MULTI_MCQ', label: 'Multiple' },
+                          { mode: 'NUMERICAL', label: 'Numerical' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          onClick={() => handleSetAllBulkMode(opt.mode)}
+                          className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors ${
+                            bulkDefaultMode === opt.mode
+                              ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                              : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {/* Green Dashed Multi-Image Dropzone */}
                   <div
                     onDragOver={(e) => {
@@ -2611,82 +2838,203 @@ export const ExamsView: React.FC = () => {
                       Drop or Click to Select 10–100 Question Images at Once
                     </p>
                     <p className="text-[11px] font-medium text-[#059669] mt-1">
-                      Auto-sorted in numeric order (1.png, 2.png, ... 50.png) · Instant batch attach + Cloud Sync
+                      Auto-sorted in numeric order (1.png, 2.png, ... 50.png) · Single / Multiple / Numerical Answer Keys
                     </p>
                   </div>
 
-                  {/* Quick Answer Key Paste + Scrollable Prepared List */}
-                  {bulkImages.length > 0 && (
-                    <div className="space-y-3">
-                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
-                        <div className="relative flex-1 min-w-[200px]">
-                          <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                          <input
-                            type="text"
-                            value={bulkKeyPaste}
-                            onChange={(e) => setBulkKeyPaste(e.target.value)}
-                            placeholder="Quick Answer Key Paste: A,B,C,D,A... or 1.A 2.B 3.C"
-                            className="w-full pl-8 pr-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#0032A0]"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleApplyBulkAnswerKeys}
-                          className="px-4 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg shrink-0"
-                        >
-                          Apply Keys
-                        </button>
-                      </div>
+                  {/* Smart Answer Key Paste + AI Detection + Scrollable Prepared List */}
+                  {bulkImages.length > 0 && (() => {
+                    const summary = summarizeBulkDrafts(bulkImages);
+                    return (
+                      <div className="space-y-3">
+                        {/* AI Smart Tools + Summary Counts */}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                              Single: {summary.singleCount}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-blue-50 text-[#0032A0] border border-blue-200 font-semibold">
+                              Multi: {summary.multiCount}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                              Numerical: {summary.numericalCount}
+                            </span>
+                          </div>
 
-                      <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
-                        {bulkImages.map((item, idx) => (
-                          <div
-                            key={item.id}
-                            className="flex items-center gap-3 p-2.5 bg-white border border-[#E2E8F0] rounded-lg"
-                          >
-                            <span className="text-xs font-mono font-bold text-[#0032A0] w-8 shrink-0">
-                              Q{idx + 1}
-                            </span>
-                            <img
-                              src={item.previewUrl}
-                              alt={item.fileName}
-                              className="w-11 h-9 object-contain bg-slate-50 border border-[#E2E8F0] rounded shrink-0"
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              ref={bulkKeySheetInputRef}
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const sheet = e.target.files?.[0];
+                                e.currentTarget.value = '';
+                                if (sheet) void handleScanAnswerKeySheet(sheet);
+                              }}
                             />
-                            <span className="text-xs font-mono text-slate-700 truncate flex-1 min-w-0">
-                              {item.fileName}
-                            </span>
-                            <div className="flex items-center gap-1 shrink-0">
-                              {(['A', 'B', 'C', 'D'] as const).map((letter) => {
-                                const active = item.answerKey === letter;
-                                return (
-                                  <button
-                                    key={letter}
-                                    type="button"
-                                    onClick={() => handleSetBulkItemAnswer(item.id, letter)}
-                                    className={`w-7 h-7 text-xs font-mono font-bold rounded border transition-colors ${
-                                      active
-                                        ? 'bg-[#059669] text-white border-[#059669]'
-                                        : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-50'
-                                    }`}
-                                  >
-                                    {letter}
-                                  </button>
-                                );
-                              })}
-                            </div>
                             <button
                               type="button"
-                              onClick={() => handleRemoveBulkImage(item.id)}
-                              className="p-1.5 text-red-500 hover:bg-red-50 rounded shrink-0"
-                              aria-label={`Remove ${item.fileName}`}
+                              disabled={bulkDetecting || qSaving}
+                              onClick={() => bulkKeySheetInputRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 rounded-lg disabled:opacity-50"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <ScanText className="w-3.5 h-3.5 text-[#0032A0]" />
+                              Scan Answer Key Sheet
+                            </button>
+                            <button
+                              type="button"
+                              disabled={bulkDetecting || qSaving}
+                              onClick={() => void handleAiDetectBulkImages()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold bg-blue-50 hover:bg-blue-100 text-[#0032A0] border border-blue-200 rounded-lg disabled:opacity-50"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" />
+                              {bulkDetecting ? 'Detecting...' : 'AI Detect Types & Keys'}
                             </button>
                           </div>
-                        ))}
+                        </div>
+
+                        {/* Quick Paste Smart Auto-Detector */}
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                          <div className="relative flex-1 min-w-[200px]">
+                            <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={bulkKeyPaste}
+                              onChange={(e) => setBulkKeyPaste(e.target.value)}
+                              placeholder="Smart Paste: 1.A  2.A,C  3.42  4.-3.5  (auto-detects Single / Multi / Numerical)"
+                              className="w-full pl-8 pr-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#0032A0]"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleApplyBulkAnswerKeys}
+                            className="px-4 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg shrink-0"
+                          >
+                            Auto-Detect &amp; Apply
+                          </button>
+                        </div>
+
+                        <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                          {bulkImages.map((item, idx) => (
+                            <div
+                              key={item.id}
+                              className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 p-2.5 bg-white border border-[#E2E8F0] rounded-lg"
+                            >
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                <span className="text-xs font-mono font-bold text-[#0032A0] w-7 shrink-0">
+                                  Q{idx + 1}
+                                </span>
+                                <img
+                                  src={item.previewUrl}
+                                  alt={item.fileName}
+                                  className="w-11 h-9 object-contain bg-slate-50 border border-[#E2E8F0] rounded shrink-0"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-xs font-mono text-slate-700 truncate">
+                                    {item.fileName}
+                                  </p>
+                                  {item.detectedBy && item.detectedBy !== 'DEFAULT' && (
+                                    <span className="inline-block text-[9px] font-mono uppercase tracking-wider px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 mt-0.5">
+                                      {item.detectedBy === 'AI' ? 'AI Detected' : 'Key Parsed'}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Per-row Mode Toggle: Single / Multi / Num */}
+                              <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden shrink-0">
+                                {(
+                                  [
+                                    { mode: 'SINGLE_MCQ', short: 'Single' },
+                                    { mode: 'MULTI_MCQ', short: 'Multi' },
+                                    { mode: 'NUMERICAL', short: 'Num' },
+                                  ] as const
+                                ).map((m) => (
+                                  <button
+                                    key={m.mode}
+                                    type="button"
+                                    onClick={() => handleSetBulkItemMode(item.id, m.mode)}
+                                    className={`px-2 py-1 text-[10px] font-semibold transition-colors ${
+                                      item.questionType === m.mode
+                                        ? 'bg-[#0F172A] text-white'
+                                        : 'bg-white text-slate-500 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {m.short}
+                                  </button>
+                                ))}
+                              </div>
+
+                              {/* Dynamic Answer Key Editor */}
+                              {item.questionType === 'NUMERICAL' ? (
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  value={item.answerKey}
+                                  onChange={(e) => handleSetBulkItemAnswer(item.id, e.target.value)}
+                                  placeholder="e.g. 42 or -3.5"
+                                  className="w-28 px-2.5 py-1.5 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded-md focus:outline-none focus:border-[#0032A0] shrink-0"
+                                />
+                              ) : item.questionType === 'MULTI_MCQ' ? (
+                                <div className="flex items-center gap-1 shrink-0" title="Select all correct options">
+                                  {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                    const picked = item.answerKey
+                                      .split(',')
+                                      .map((s) => s.trim())
+                                      .includes(letter);
+                                    return (
+                                      <button
+                                        key={letter}
+                                        type="button"
+                                        onClick={() => handleToggleBulkMultiOption(item.id, letter)}
+                                        className={`w-7 h-7 text-xs font-mono font-bold rounded border transition-colors ${
+                                          picked
+                                            ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                            : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-50'
+                                        }`}
+                                      >
+                                        {letter}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                    const active = item.answerKey === letter;
+                                    return (
+                                      <button
+                                        key={letter}
+                                        type="button"
+                                        onClick={() => handleSetBulkItemAnswer(item.id, letter)}
+                                        className={`w-7 h-7 text-xs font-mono font-bold rounded border transition-colors ${
+                                          active
+                                            ? 'bg-[#059669] text-white border-[#059669]'
+                                            : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-50'
+                                        }`}
+                                      >
+                                        {letter}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveBulkImage(item.id)}
+                                className="p-1.5 text-red-500 hover:bg-red-50 rounded shrink-0"
+                                aria-label={`Remove ${item.fileName}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {bulkStatusText && (
                     <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-lg text-xs font-mono text-[#0032A0]">

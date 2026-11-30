@@ -46,6 +46,7 @@ const ALLOWED_ROOT_COLLECTIONS = new Set([
   'testSeries',
   'payments',
   'enrollments',
+  'sharedResults',
 ]);
 
 export function isAllowedTenantCollectionPath(colPath: string): boolean {
