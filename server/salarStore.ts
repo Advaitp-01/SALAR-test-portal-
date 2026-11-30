@@ -986,7 +986,10 @@ export function readSalarDb(): SalarDatabaseSchema {
       parsed.systemSettings.activePaymentGateway = 'MANUAL';
       changed = true;
     }
-    parsed.systemSettings.manualGateway.enabled = true;
+    if (typeof parsed.systemSettings.manualGateway.enabled !== 'boolean') {
+      parsed.systemSettings.manualGateway.enabled = true;
+      changed = true;
+    }
     if (!parsed.counters) {
       parsed.counters = { orgSeq: 1, allocSeq: 3, invoiceSeq: 1, dbSeq: 1, receiptSeq: 1 };
       changed = true;

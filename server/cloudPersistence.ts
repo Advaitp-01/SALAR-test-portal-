@@ -21,6 +21,9 @@ const KV_PREFIX = 'salar:v1:';
 const BLOB_PATHNAME = 'salar-state/platform-bundle.json';
 
 let localSyncedRev = '';
+let lastSyncedBundleRev = '';
+let lastRemoteExportedAtMs = 0;
+let lastLocalMutationMs = 0;
 let lastSyncedAt: string | null = null;
 let lastError: string | null = null;
 
@@ -118,6 +121,7 @@ export function markCloudDirty(
   kind: 'saas_db' | 'keys' | 'admin_gate' | 'tenant',
   tenantId?: string
 ): void {
+  lastLocalMutationMs = Date.now();
   if (kind === 'saas_db') saasDbDirty = true;
   else if (kind === 'keys') keysDirty = true;
   else if (kind === 'admin_gate') adminGateDirty = true;
@@ -129,6 +133,7 @@ export function markCloudDirty(
 
 export function markCloudDeleteTenant(tenantId: string): void {
   if (!tenantId) return;
+  lastLocalMutationMs = Date.now();
   dirtyTenants.delete(tenantId);
   deletedTenants.add(tenantId);
 }
@@ -361,7 +366,7 @@ export function exportFullPlatformBundle(): PlatformExportBundle {
   return {
     format: 'SALAR-PLATFORM-SNAPSHOT-V1',
     exportedAt: new Date().toISOString(),
-    rev: localSyncedRev || `${Date.now()}`,
+    rev: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
     saasDb: readUtf8IfExists(SAAS_DB_PATH),
     keys: readUtf8IfExists(KEYS_PATH),
     adminGate: readUtf8IfExists(ADMIN_CRED_FILE),
@@ -425,6 +430,11 @@ async function listBlobEntries(cfg: BlobConfig): Promise<Array<{ url: string; pa
   return Array.isArray(data.blobs) ? data.blobs : [];
 }
 
+function appendCacheBuster(rawUrl: string, stamp: string): string {
+  const sep = rawUrl.includes('?') ? '&' : '?';
+  return `${rawUrl}${sep}_v=${encodeURIComponent(stamp)}`;
+}
+
 async function hydrateFromBlob(cfg: BlobConfig): Promise<void> {
   const blobs = await listBlobEntries(cfg);
   const sorted = blobs
@@ -442,19 +452,26 @@ async function hydrateFromBlob(cfg: BlobConfig): Promise<void> {
     return;
   }
 
-  const fileResp = await fetch(latest.url, {
-    headers: { authorization: `Bearer ${cfg.token}` },
+  const bustedUrl = appendCacheBuster(latest.url, latest.uploadedAt || String(Date.now()));
+  let fileResp = await fetch(bustedUrl, {
+    headers: { authorization: `Bearer ${cfg.token}`, 'cache-control': 'no-cache', pragma: 'no-cache' },
     cache: 'no-store',
   });
   if (!fileResp.ok) {
-    // Public blob stores may reject unexpected Bearer header; retry without header if needed
-    const retryResp = await fetch(latest.url, { cache: 'no-store' });
-    if (!retryResp.ok) {
-      throw new Error(`Blob fetch HTTP ${retryResp.status}`);
-    }
-    const bundle = (await retryResp.json()) as PlatformExportBundle;
-    applyHydratedBlobBundle(bundle, remoteMarker);
-    return;
+    // Public blob stores may reject Bearer header or signed query params; retry cleanly
+    fileResp = await fetch(bustedUrl, {
+      headers: { 'cache-control': 'no-cache', pragma: 'no-cache' },
+      cache: 'no-store',
+    });
+  }
+  if (!fileResp.ok) {
+    fileResp = await fetch(latest.url, {
+      headers: { 'cache-control': 'no-cache', pragma: 'no-cache' },
+      cache: 'no-store',
+    });
+  }
+  if (!fileResp.ok) {
+    throw new Error(`Blob fetch HTTP ${fileResp.status}`);
   }
   const bundle = (await fileResp.json()) as PlatformExportBundle;
   applyHydratedBlobBundle(bundle, remoteMarker);
@@ -462,6 +479,22 @@ async function hydrateFromBlob(cfg: BlobConfig): Promise<void> {
 
 function applyHydratedBlobBundle(bundle: PlatformExportBundle, remoteMarker: string): void {
   if (!bundle || bundle.format !== 'SALAR-PLATFORM-SNAPSHOT-V1') return;
+
+  // Never overwrite local disk with our own just-flushed bundle or an older cached CDN snapshot
+  if (bundle.rev && bundle.rev === lastSyncedBundleRev && fs.existsSync(SAAS_DB_PATH)) {
+    localSyncedRev = remoteMarker;
+    return;
+  }
+  const incomingExportMs = Date.parse(bundle.exportedAt || '');
+  if (Number.isFinite(incomingExportMs) && fs.existsSync(SAAS_DB_PATH)) {
+    if (lastRemoteExportedAtMs > 0 && incomingExportMs < lastRemoteExportedAtMs) {
+      return;
+    }
+    if (lastLocalMutationMs > 0 && incomingExportMs < lastLocalMutationMs - 1500) {
+      return;
+    }
+  }
+
   if (bundle.keys && !keysDirty) {
     atomicWriteUtf8(KEYS_PATH, bundle.keys);
     onKeysReloaded?.();
@@ -487,6 +520,10 @@ function applyHydratedBlobBundle(bundle: PlatformExportBundle, remoteMarker: str
     }
   }
   localSyncedRev = remoteMarker;
+  if (bundle.rev) lastSyncedBundleRev = bundle.rev;
+  if (Number.isFinite(incomingExportMs)) {
+    lastRemoteExportedAtMs = Math.max(lastRemoteExportedAtMs, incomingExportMs);
+  }
   lastSyncedAt = new Date().toISOString();
   lastError = null;
 }
@@ -512,8 +549,10 @@ async function flushBundleToBlob(cfg: BlobConfig): Promise<void> {
     const txt = await resp.text().catch(() => '');
     throw new Error(`Blob put HTTP ${resp.status}: ${txt.slice(0, 200)}`);
   }
-  const uploaded = (await resp.json()) as { url?: string };
-  localSyncedRev = `${new Date().toISOString()}|${uploaded.url || ''}`;
+  const uploaded = (await resp.json()) as { url?: string; uploadedAt?: string };
+  lastSyncedBundleRev = bundle.rev;
+  lastRemoteExportedAtMs = Math.max(lastRemoteExportedAtMs, Date.parse(bundle.exportedAt) || Date.now());
+  localSyncedRev = `${uploaded.uploadedAt || bundle.exportedAt}|${uploaded.url || ''}`;
   lastSyncedAt = new Date().toISOString();
   lastError = null;
   clearDirtyFlags();
@@ -687,17 +726,21 @@ export async function loadUploadedFileFromCloud(
       );
       if (!listResp.ok) return null;
       const listData = (await listResp.json()) as {
-        blobs?: Array<{ url: string; pathname: string }>;
+        blobs?: Array<{ url: string; pathname: string; uploadedAt?: string }>;
       };
       const match = Array.isArray(listData.blobs)
         ? listData.blobs.find((b) => b.pathname === targetPathname)
         : undefined;
       if (!match?.url) return null;
 
-      let fileResp = await fetch(match.url, {
-        headers: { authorization: `Bearer ${remote.token}` },
+      const bustedFileUrl = appendCacheBuster(match.url, match.uploadedAt || String(Date.now()));
+      let fileResp = await fetch(bustedFileUrl, {
+        headers: { authorization: `Bearer ${remote.token}`, 'cache-control': 'no-cache' },
         cache: 'no-store',
       });
+      if (!fileResp.ok) {
+        fileResp = await fetch(bustedFileUrl, { headers: { 'cache-control': 'no-cache' }, cache: 'no-store' });
+      }
       if (!fileResp.ok) {
         fileResp = await fetch(match.url, { cache: 'no-store' });
       }

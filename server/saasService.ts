@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { flushCloudWrites } from './cloudPersistence.ts';
 import {
   addPeriodToIso,
   appendAuditLog,
@@ -1706,6 +1707,21 @@ export function manageSubscriptionTx(
   return { organization: org, subscription: synced.sub, license: synced.lic, invoice: createdInvoice };
 }
 
+export function findPrimaryLicense(
+  db: SalarDatabaseSchema,
+  org: Organization
+): LicenseRecord | undefined {
+  if (org.licenseId) {
+    const exact = db.licenses.find((l) => l.id === org.licenseId);
+    if (exact) return exact;
+  }
+  return (
+    db.licenses.find(
+      (l) => l.organizationId === org.id && l.status !== 'RELEASED' && l.status !== 'REVOKED'
+    ) || db.licenses.find((l) => l.organizationId === org.id)
+  );
+}
+
 /**
  * Records a Client Portal admin or student login attempt (non-blocking helper).
  */
@@ -1721,6 +1737,7 @@ export async function logClientLoginActivity(
       });
       if (db.clientLoginLogs.length > 500) db.clientLoginLogs.length = 500;
     });
+    await flushCloudWrites();
   } catch {
     // non-fatal activity log failure
   }

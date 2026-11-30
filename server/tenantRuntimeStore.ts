@@ -601,6 +601,71 @@ export function ensureTenantStore(org: Organization): TenantRuntimeDatabase {
   return initial;
 }
 
+export function syncOrganizationToTenantSettings(
+  org: Organization,
+  prevOrg?: Partial<Pick<Organization, 'instituteName' | 'email' | 'mobile' | 'website' | 'logoUrl' | 'address' | 'city' | 'state' | 'country'>>
+): void {
+  if (!org || org.id === 'SALAR-ORG-00001') return;
+  const store = ensureTenantStore(org);
+  if (!store.collections.settings) store.collections.settings = {};
+  const curr = (store.collections.settings.institute || createInitialTenantSettings(org)) as Record<string, unknown>;
+  const now = new Date().toISOString();
+
+  const nextAddressParts = [org.address, org.city, org.state, org.country].filter(Boolean).join(', ');
+  const prevAddressParts = prevOrg
+    ? [prevOrg.address, prevOrg.city, prevOrg.state, prevOrg.country].filter(Boolean).join(', ')
+    : '';
+  const currAddress = typeof curr.address === 'string' ? curr.address : '';
+  const shouldUpdateAddress =
+    Boolean(nextAddressParts) &&
+    (!currAddress || currAddress === 'Institute Campus' || (prevAddressParts && currAddress === prevAddressParts));
+
+  const prevName = prevOrg?.instituteName || '';
+  const currHeroTitle = typeof curr.heroTitle === 'string' ? curr.heroTitle : '';
+  const shouldUpdateHeroTitle =
+    !currHeroTitle || (prevName && currHeroTitle === `${prevName} — PCMB Examination & Learning Portal`);
+
+  const portalConfig =
+    curr.portalConfig && typeof curr.portalConfig === 'object' && !Array.isArray(curr.portalConfig)
+      ? { ...(curr.portalConfig as Record<string, unknown>) }
+      : {};
+  const currUpiName = typeof portalConfig.upiPayeeName === 'string' ? portalConfig.upiPayeeName : '';
+  if (!currUpiName || (prevName && currUpiName === prevName)) {
+    portalConfig.upiPayeeName = org.instituteName;
+  }
+  if (portalConfig.frontend && typeof portalConfig.frontend === 'object' && !Array.isArray(portalConfig.frontend)) {
+    const fe = { ...(portalConfig.frontend as Record<string, unknown>) };
+    const currEst = typeof fe.establishedLine === 'string' ? fe.establishedLine : '';
+    if (!currEst || currEst.endsWith('· Powered by SALAR Tech')) {
+      fe.establishedLine = `${org.city || 'India'} · Powered by SALAR Tech`;
+    }
+    portalConfig.frontend = fe;
+  }
+
+  const nextSettings: Record<string, unknown> = {
+    ...curr,
+    instituteName: org.instituteName,
+    storageTag: org.tenantId,
+    email: org.email || '',
+    phone: org.mobile || '',
+    whatsapp: org.mobile || '',
+    website: org.website || '',
+    address: shouldUpdateAddress ? nextAddressParts : currAddress || nextAddressParts || 'Institute Campus',
+    logoUrl:
+      org.logoUrl !== undefined && (org.logoUrl !== '' || (prevOrg?.logoUrl && curr.logoUrl === prevOrg.logoUrl))
+        ? org.logoUrl
+        : typeof curr.logoUrl === 'string'
+        ? curr.logoUrl
+        : '',
+    heroTitle: shouldUpdateHeroTitle ? `${org.instituteName} — PCMB Examination & Learning Portal` : currHeroTitle,
+    portalConfig,
+    updatedAt: now,
+  };
+
+  store.collections.settings.institute = nextSettings;
+  writeTenantStore(org.tenantId, store);
+}
+
 export function getTenantRuntimeMetrics(tenantId: string): {
   studentCount: number;
   examCount: number;
