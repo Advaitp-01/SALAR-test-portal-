@@ -245,7 +245,7 @@ const PortalShell: React.FC = () => {
   // Client Manual Payment Submission Route (/pay?org=... or /p/:slug/pay)
   if (isPayRoute) {
     const backPath = paySlugMatch ? `/p/${paySlugMatch[1]}` : tenantContext?.portalPath || '/';
-    return <ClientManualPayView onBackToPortal={() => navigateTo(backPath)} />;
+    return <ClientManualPayView onBackToPortal={(portalPath) => navigateTo(paySlugMatch ? `/p/${paySlugMatch[1]}` : portalPath || backPath)} />;
   }
 
   // -------------------------------------------------------------------------

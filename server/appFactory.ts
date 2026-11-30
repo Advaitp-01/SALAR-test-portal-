@@ -273,9 +273,16 @@ export function createApiApp(): Express {
       res.status(409).json({ error: 'Admin passcode has already been claimed.' });
       return;
     }
+    const guard = checkOrgAccessGuard('SALAR-ORG-00001');
+    const allowedEmail = (guard?.org.email || 'gurukulclassestech@gmail.com').trim().toLowerCase();
+    const emailInput = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (emailInput && emailInput !== allowedEmail && emailInput !== 'gurukulclassestech@gmail.com') {
+      res.status(401).json({ error: `Unauthorized administrator email. Use ${allowedEmail}.` });
+      return;
+    }
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
     if (passcode.length < 6 || passcode.length > 128) {
-      res.status(400).json({ error: 'Passcode must be between 6 and 128 characters.' });
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
       return;
     }
     const existingRaw = readAdminGateFileRaw();
@@ -290,7 +297,7 @@ export function createApiApp(): Express {
     markCloudDirty('admin_gate');
     const token = signSessionToken({
       role: 'SUPER_ADMIN',
-      sub: 'admin-gate',
+      sub: `admin-gate:${emailInput || allowedEmail}`,
       exp: Date.now() + ADMIN_SESSION_TTL_MS,
     });
     setAdminSessionCookie(req, res, token);
@@ -318,14 +325,30 @@ export function createApiApp(): Express {
       res.status(403).json({ error: guard.evalResult.blockReason || 'Portal access is currently suspended.' });
       return;
     }
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-    if (!passcode) {
-      res.status(400).json({ error: 'Passcode is required.' });
-      return;
-    }
-
     const reqIp = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim() || '127.0.0.1';
     const reqUa = String(req.headers['user-agent'] || '').slice(0, 160);
+    const allowedEmail = (guard?.org.email || 'gurukulclassestech@gmail.com').trim().toLowerCase();
+    const emailInput = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (emailInput && emailInput !== allowedEmail && emailInput !== 'gurukulclassestech@gmail.com') {
+      void logClientLoginActivity({
+        organizationId: 'SALAR-ORG-00001',
+        tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
+        userEmail: emailInput,
+        userName: guard?.org.contactPerson || 'Prof. Giri Sir',
+        role: 'CLIENT_SUPER_ADMIN',
+        ip: reqIp,
+        userAgent: reqUa,
+        status: 'FAILED',
+        reason: 'Unauthorized administrator email',
+      });
+      res.status(401).json({ error: 'Invalid administrator email or password.' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!passcode) {
+      res.status(400).json({ error: 'Password is required.' });
+      return;
+    }
 
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
     if (envPasscode && envPasscode.length > 0) {
@@ -335,27 +358,27 @@ export function createApiApp(): Express {
         void logClientLoginActivity({
           organizationId: 'SALAR-ORG-00001',
           tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
-          userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+          userEmail: emailInput || allowedEmail,
           userName: guard?.org.contactPerson || 'Prof. Giri Sir',
           role: 'CLIENT_SUPER_ADMIN',
           ip: reqIp,
           userAgent: reqUa,
           status: 'FAILED',
-          reason: 'Invalid administrator passcode',
+          reason: 'Invalid administrator password',
         });
-        res.status(401).json({ error: 'Invalid administrator passcode.' });
+        res.status(401).json({ error: 'Invalid administrator email or password.' });
         return;
       }
       const token = signSessionToken({
         role: 'SUPER_ADMIN',
-        sub: 'admin-gate',
+        sub: `admin-gate:${emailInput || allowedEmail}`,
         exp: Date.now() + ADMIN_SESSION_TTL_MS,
       });
       setAdminSessionCookie(req, res, token);
       void logClientLoginActivity({
         organizationId: 'SALAR-ORG-00001',
         tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
-        userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+        userEmail: emailInput || allowedEmail,
         userName: guard?.org.contactPerson || 'Prof. Giri Sir',
         role: 'CLIENT_SUPER_ADMIN',
         ip: reqIp,
@@ -368,7 +391,7 @@ export function createApiApp(): Express {
 
     const claimed = readClaimedAdminCred();
     if (!claimed) {
-      res.status(400).json({ error: 'No admin passcode configured yet. Claim your initial admin passcode first.' });
+      res.status(400).json({ error: 'No admin password configured yet. Set your initial admin password first.' });
       return;
     }
 
@@ -376,28 +399,28 @@ export function createApiApp(): Express {
       void logClientLoginActivity({
         organizationId: 'SALAR-ORG-00001',
         tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
-        userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+        userEmail: emailInput || allowedEmail,
         userName: guard?.org.contactPerson || 'Prof. Giri Sir',
         role: 'CLIENT_SUPER_ADMIN',
         ip: reqIp,
         userAgent: reqUa,
         status: 'FAILED',
-        reason: 'Invalid administrator passcode',
+        reason: 'Invalid administrator password',
       });
-      res.status(401).json({ error: 'Invalid administrator passcode.' });
+      res.status(401).json({ error: 'Invalid administrator email or password.' });
       return;
     }
 
     const token = signSessionToken({
       role: 'SUPER_ADMIN',
-      sub: 'admin-gate',
+      sub: `admin-gate:${emailInput || allowedEmail}`,
       exp: Date.now() + ADMIN_SESSION_TTL_MS,
     });
     setAdminSessionCookie(req, res, token);
     void logClientLoginActivity({
       organizationId: 'SALAR-ORG-00001',
       tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
-      userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+      userEmail: emailInput || allowedEmail,
       userName: guard?.org.contactPerson || 'Prof. Giri Sir',
       role: 'CLIENT_SUPER_ADMIN',
       ip: reqIp,

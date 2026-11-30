@@ -325,6 +325,8 @@ export interface SubscriptionInvoice {
   dueDate: string;
   paidAt?: string;
   status: 'PAID' | 'PARTIAL' | 'PENDING' | 'OVERDUE' | 'VOID' | 'REFUNDED';
+  planCode?: PlanCode;
+  billingCycle?: BillingCycle;
   description: string;
   createdAt: string;
 }

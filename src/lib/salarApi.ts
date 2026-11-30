@@ -176,9 +176,21 @@ export const salarApi = {
     return apiRequest<PublicManualPaymentInfo>(`/api/public/manual-payment-info${qs ? `?${qs}` : ''}`);
   },
 
+  createUpgradeCheckoutInvoice: (payload: {
+    organizationId: string;
+    planCode: PlanCode;
+    billingCycle: BillingCycle;
+  }) =>
+    apiRequest<{ invoice: SubscriptionInvoice; plan: LicensePlan; reused: boolean }>('/api/public/upgrade-invoice', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   submitClientManualPayment: (payload: {
     organizationId: string;
-    invoiceId: string;
+    invoiceId?: string;
+    planCode?: PlanCode;
+    billingCycle?: BillingCycle;
     paymentMode: ManualPaymentMode;
     utrOrReference: string;
     payerName?: string;
@@ -304,6 +316,8 @@ export const salarApi = {
     expirationDate?: string;
     trialDays?: number;
     customDays?: number;
+    accessPolicy?: ClientAccessPolicy;
+    graceDays?: number;
   }) =>
     apiRequest<{
       organization: Organization;

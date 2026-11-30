@@ -31,7 +31,9 @@ import {
   writeSalarDb,
 } from './salarStore.ts';
 import {
+  appendTrialHistory,
   buildPaymentReceipt,
+  createClientUpgradeInvoiceTx,
   createSupportTicketTx,
   DomainHttpError,
   evaluateOrganizationAccess,
@@ -78,6 +80,7 @@ import type {
   ManualPaymentMode,
   Organization,
   PlanCode,
+  PortalAllocation,
   PortalBindingRecord,
   SaasPaymentRecord,
   SalarDatabaseSchema,
@@ -638,24 +641,72 @@ export function createSalarRouter(): express.Router {
     );
     const recentPayments = db.payments.filter((p) => p.organizationId === org!.id).slice(0, 25);
     const lic = db.licenses.find((l) => l.id === org!.licenseId || l.organizationId === org!.id);
-    const billingCycle = lic?.billingCycle || org.billingCycle;
+    const sub = db.subscriptions.find((s) => s.organizationId === org!.id);
+    const billingCycle = lic?.billingCycle || sub?.billingCycle || org.billingCycle;
     const evalRes = evaluateOrganizationAccess(db, org);
+    const portalPath = org.portalPath || (org.id === 'SALAR-ORG-00001' ? '/' : `/p/${org.portalSlug}`);
 
     res.json({
       enabled: Boolean(db.systemSettings.manualGateway?.enabled),
       organizationId: org.id,
       instituteName: org.instituteName,
+      portalPath,
       billingCycle,
       isTrial: billingCycle === 'TRIAL',
       planCode: org.planCode,
-      expirationDate: lic?.expirationDate || '',
+      expirationDate: lic?.expirationDate || sub?.currentPeriodEnd || '',
       accessMode: evalRes.accessMode,
       accessPolicy: evalRes.accessPolicy,
+      defaultGstPercent: db.systemSettings.defaultGstPercent || 18,
+      licensePlans: db.licensePlans.filter((p) => p.isActive !== false),
       manualGateway: db.systemSettings.manualGateway,
       pendingInvoices,
       allInvoices,
       recentPayments,
     });
+  });
+
+  // Public self-service GST upgrade invoice generation (prices ALWAYS computed server-side)
+  router.post('/public/upgrade-invoice', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+      return;
+    }
+    const b = req.body || {};
+    try {
+      const result = await runSalarTransaction((db) => {
+        if (!db.systemSettings.manualGateway?.enabled) {
+          throw new DomainHttpError(403, 'Manual Payment Gateway is currently disabled by Platform Owner.');
+        }
+        const orgParam =
+          typeof b.organizationId === 'string' && b.organizationId.trim()
+            ? b.organizationId.trim()
+            : typeof req.query.org === 'string'
+            ? req.query.org.trim()
+            : '';
+        const slugParam = typeof req.query.slug === 'string' ? req.query.slug.trim().toLowerCase() : '';
+        const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '')
+          .toString()
+          .split(',')[0]
+          .split(':')[0]
+          .trim()
+          .toLowerCase();
+        const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
+        const org = resolved.org || (!orgParam && !slugParam ? db.organizations[0] : undefined);
+        if (!org) throw new DomainHttpError(404, 'Organization not found.');
+
+        return createClientUpgradeInvoiceTx(db, {
+          organizationId: org.id,
+          planCode: String(b.planCode || 'PRO').toUpperCase() as PlanCode,
+          billingCycle: String(b.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle,
+          actor: org.email || org.id,
+          ip: getClientIp(req),
+        });
+      });
+      res.status(result.reused ? 200 : 201).json(result);
+    } catch (err) {
+      handleDomainError(res, err);
+    }
   });
 
   router.get('/public/portal-billing', (req: Request, res: Response) => {
@@ -808,9 +859,23 @@ export function createSalarRouter(): express.Router {
         }
         const org = db.organizations.find((o) => o.id === String(b.organizationId || '').trim());
         if (!org) throw new DomainHttpError(404, 'Organization not found.');
-        const inv = db.subscriptionInvoices.find(
-          (i) => i.id === String(b.invoiceId || '').trim() && i.organizationId === org.id
-        );
+
+        let targetInvoiceId = String(b.invoiceId || '').trim();
+        let inv = targetInvoiceId
+          ? db.subscriptionInvoices.find((i) => i.id === targetInvoiceId && i.organizationId === org.id)
+          : undefined;
+
+        if (!inv && b.planCode && b.billingCycle) {
+          const upgrade = createClientUpgradeInvoiceTx(db, {
+            organizationId: org.id,
+            planCode: String(b.planCode).toUpperCase() as PlanCode,
+            billingCycle: String(b.billingCycle).toUpperCase() as BillingCycle,
+            actor: org.email || org.id,
+            ip: getClientIp(req),
+          });
+          inv = upgrade.invoice;
+          targetInvoiceId = inv.id;
+        }
         if (!inv) throw new DomainHttpError(404, 'Invoice not found for this organization.');
 
         return recordPaymentTx(db, {
@@ -1149,8 +1214,9 @@ export function createSalarRouter(): express.Router {
         .reduce((acc, p) => acc + (Number(p.amount) || 0), 0) * 100
     ) / 100;
     const trialClients = db.organizations.filter((o) => {
-      const lic = db.licenses.find((l) => l.id === o.licenseId);
-      return (lic?.billingCycle || o.billingCycle) === 'TRIAL';
+      const lic = db.licenses.find((l) => l.id === o.licenseId || l.organizationId === o.id);
+      const sub = db.subscriptions.find((s) => s.organizationId === o.id);
+      return (lic?.billingCycle || sub?.billingCycle || o.billingCycle) === 'TRIAL';
     });
     const expiredTrialsCount = trialClients.filter((o) => {
       const lic = db.licenses.find((l) => l.id === o.licenseId);
@@ -1276,344 +1342,410 @@ export function createSalarRouter(): express.Router {
     return { startIso, expIso };
   }
 
-  router.post('/owner/organizations', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const body = req.body || {};
-    const instituteName = String(body.instituteName || '').trim();
-    const contactPerson = String(body.contactPerson || '').trim();
-    const email = String(body.email || '').trim();
-    const mobile = String(body.mobile || '').trim();
-    const planCode = (String(body.planCode || 'PRO').toUpperCase() as PlanCode);
-    const billingCycle = (String(body.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle);
-    const deploymentType = (String(body.deploymentType || 'SHARED_MULTI_TENANT') as DeploymentType);
-    const allocationId = typeof body.portalAllocationId === 'string' ? body.portalAllocationId.trim() : '';
+  router.post('/owner/organizations', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const instituteName = String(body.instituteName || '').trim();
+      const contactPerson = String(body.contactPerson || '').trim();
+      const email = String(body.email || '').trim();
+      const mobile = String(body.mobile || '').trim();
+      const planCode = (String(body.planCode || 'PRO').toUpperCase() as PlanCode);
+      const billingCycle = (String(body.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle);
+      const deploymentType = (String(body.deploymentType || 'SHARED_MULTI_TENANT') as DeploymentType);
+      const allocationId = typeof body.portalAllocationId === 'string' ? body.portalAllocationId.trim() : '';
 
-    if (!instituteName || !email) {
-      res.status(400).json({ error: 'Institute Name and Email are required.' });
-      return;
-    }
+      if (!instituteName || !email) {
+        res.status(400).json({ error: 'Institute Name and Email are required.' });
+        return;
+      }
 
-    const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
-    const allocation = allocationId
-      ? db.portalAllocations.find((a) => a.id === allocationId)
-      : db.portalAllocations.find((a) => a.status === 'AVAILABLE' && a.deploymentType === deploymentType) ||
-        db.portalAllocations.find((a) => a.status === 'AVAILABLE');
+      const rawPolicy = String(body.accessPolicy || body.clientAccessPolicy || 'BLOCK_ALL').toUpperCase();
+      const accessPolicy: ClientAccessPolicy = ['BLOCK_ALL', 'READ_ONLY', 'GRACE_PERIOD'].includes(rawPolicy)
+        ? (rawPolicy as ClientAccessPolicy)
+        : 'BLOCK_ALL';
+      const graceDaysRaw = Number(body.graceDays);
+      const graceDays =
+        Number.isFinite(graceDaysRaw) && graceDaysRaw >= 0 && graceDaysRaw <= 60 ? Math.floor(graceDaysRaw) : 7;
 
-    if (!allocation || allocation.status !== 'AVAILABLE') {
-      res.status(409).json({
-        error: 'No available Portal Allocation matches this request. Release or add capacity in Portal Allocation Manager first.',
+      const created = await runSalarTransaction((db) => {
+        const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
+        let allocation = allocationId
+          ? db.portalAllocations.find((a) => a.id === allocationId)
+          : db.portalAllocations.find((a) => a.status === 'AVAILABLE' && a.deploymentType === deploymentType) ||
+            db.portalAllocations.find((a) => a.status === 'AVAILABLE');
+
+        if (allocationId && (!allocation || allocation.status !== 'AVAILABLE')) {
+          throw new DomainHttpError(
+            409,
+            'Selected Portal Allocation is not available. Choose Auto-assign or another free slot.'
+          );
+        }
+
+        const now = new Date().toISOString();
+
+        // Auto-provision a fresh portal allocation slot when the pool is full so Trial/Client provisioning never blocks
+        if (!allocation) {
+          db.counters.allocSeq = (db.counters.allocSeq || db.portalAllocations.length) + 1;
+          const seqStr = String(db.counters.allocSeq).padStart(3, '0');
+          const autoAlloc: PortalAllocation = {
+            id: `alloc-${seqStr}`,
+            code: `ALLOC-${seqStr}`,
+            name: `Portal Allocation ${seqStr}`,
+            deploymentType,
+            region: 'asia-east1',
+            environment: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+            capacityStudents: Math.max(Number(body.studentCapacity) || plan.studentLimit || 1500, 1500),
+            capacityExams: Math.max(Number(body.examCapacity) || plan.examLimit || 500, 500),
+            capacityStorageMb: Math.max(Number(body.storageLimitMb) || plan.storageLimitMb || 20480, 20480),
+            currentOrganizationId: null,
+            currentTenantId: null,
+            status: 'AVAILABLE',
+            healthStatus: 'HEALTHY',
+            endpointUrl: '',
+            reassignmentCount: 0,
+            lastHealthCheckAt: now,
+            createdAt: now,
+            updatedAt: now,
+          };
+          db.portalAllocations.push(autoAlloc);
+          allocation = autoAlloc;
+        }
+
+        const customDomain = String(body.customDomain || '').trim().toLowerCase();
+        if (
+          customDomain &&
+          db.tenantDomains.some((d) => d.isActive && d.domain.toLowerCase() === customDomain)
+        ) {
+          throw new DomainHttpError(409, `Domain ${customDomain} is already bound to another active tenant.`);
+        }
+
+        db.counters.orgSeq += 1;
+        db.counters.dbSeq = (db.counters.dbSeq || 1) + 1;
+        const orgId = `SALAR-ORG-${String(db.counters.orgSeq).padStart(5, '0')}`;
+        const databaseId = `salar_tenant_${String(db.counters.dbSeq).padStart(3, '0')}`;
+        const shortCode =
+          String(body.shortCode || '')
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, '')
+            .slice(0, 4) ||
+          instituteName
+            .split(/\s+/)
+            .map((w) => w[0])
+            .join('')
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, '')
+            .slice(0, 3) ||
+          'ORG';
+
+        const tenantId = `tenant-${shortCode.toLowerCase()}-${Date.now().toString(36)}`;
+        const portalSlug = createUniquePortalSlug(instituteName, db.organizations);
+        const portalPath = `/p/${portalSlug}`;
+        const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || 'salartech.com').trim().toLowerCase();
+        const subdomainSlug = portalSlug.slice(0, 28) || orgId.toLowerCase();
+        const subdomain = `${subdomainSlug}.${wildcardBase}`;
+        const wildcardConfigured = Boolean(process.env.WILDCARD_DOMAIN_BASE?.trim());
+
+        const customPrice =
+          body.customPrice !== undefined && body.customPrice !== '' && body.customPrice !== null
+            ? Number(body.customPrice)
+            : null;
+        const basePrice = billingCycle === 'TRIAL' ? 0 : computePlanPrice(plan, billingCycle, customPrice);
+        const gstPercent = db.systemSettings.defaultGstPercent || 18;
+        const gstAmount = Math.round((basePrice * gstPercent) / 100);
+        const totalAmount = basePrice + gstAmount;
+        const studentCapacity = Number(body.studentCapacity) || plan.studentLimit;
+        const examCapacity = Number(body.examCapacity) || plan.examLimit;
+        const storageLimitMb = Number(body.storageLimitMb) || plan.storageLimitMb;
+
+        const validityWindow = resolveValidityWindow({
+          billingCycle,
+          startDate: body.startDate,
+          expirationDate: body.expirationDate,
+          trialDays: body.trialDays,
+          customDays: body.customDays,
+          fallbackStartIso: now,
+        });
+        if ('error' in validityWindow) {
+          throw new DomainHttpError(400, validityWindow.error);
+        }
+        const { startIso, expIso } = validityWindow;
+
+        const licId = `lic-${crypto.randomBytes(5).toString('hex')}`;
+        const licenseKey = generateLicenseKey(shortCode, plan.code);
+        const signature = signLicensePayload(licenseKey, orgId, plan.code, expIso);
+
+        const newOrg: Organization = {
+          id: orgId,
+          instituteName,
+          shortCode,
+          contactPerson: contactPerson || instituteName,
+          email,
+          mobile,
+          address: String(body.address || ''),
+          country: String(body.country || 'India'),
+          state: String(body.state || ''),
+          city: String(body.city || ''),
+          website: String(body.website || ''),
+          logoUrl: String(body.logoUrl || ''),
+          customDomain,
+          subdomain,
+          portalSlug,
+          portalPath,
+          planId: plan.id,
+          planCode: plan.code,
+          billingCycle,
+          customPrice: billingCycle === 'TRIAL' ? 0 : customPrice,
+          clientAccessPolicy: accessPolicy,
+          graceDays,
+          studentCapacity,
+          examCapacity,
+          storageLimitMb,
+          deploymentType,
+          tenantId,
+          databaseId,
+          portalAllocationId: allocation.id,
+          licenseId: licId,
+          previousPortalSlugs: [],
+          status: 'ACTIVE',
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.organizations.unshift(newOrg);
+
+        db.tenants.unshift({
+          id: tenantId,
+          organizationId: orgId,
+          databaseId,
+          namespace: databaseId,
+          isolationMode: deploymentType === 'DEDICATED' ? 'DEDICATED_DB' : 'SHARED_SCHEMA',
+          storageBucketPrefix: `tenants/${databaseId}`,
+          status: 'ACTIVE',
+          studentCount: 0,
+          examCount: 0,
+          questionCount: 0,
+          storageUsedMb: 0,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        db.organizationUsers.unshift({
+          id: `orguser-${crypto.randomBytes(4).toString('hex')}`,
+          organizationId: orgId,
+          tenantId,
+          email,
+          name: contactPerson || instituteName,
+          role: 'CLIENT_SUPER_ADMIN',
+          status: 'ACTIVE',
+          createdAt: now,
+        });
+
+        db.tenantDomains.unshift({
+          id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+          organizationId: orgId,
+          tenantId,
+          domain: subdomain,
+          type: 'SUBDOMAIN',
+          dnsTarget: `cname.${wildcardBase}`,
+          dnsVerified: wildcardConfigured,
+          sslStatus: wildcardConfigured ? 'ACTIVE' : 'PENDING',
+          sslExpiresAt: wildcardConfigured ? addPeriodToIso(now, 'YEARLY') : undefined,
+          lastCheckedAt: now,
+          verificationNotes: wildcardConfigured
+            ? `Wildcard subdomain verified on *.${wildcardBase}.`
+            : `Awaiting DNS & TLS verification for ${subdomain}. Verified app route ${portalPath} is live.`,
+          isActive: wildcardConfigured,
+          createdAt: now,
+        });
+
+        if (customDomain) {
+          db.tenantDomains.unshift({
+            id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+            organizationId: orgId,
+            tenantId,
+            domain: customDomain,
+            type: 'CUSTOM_DOMAIN',
+            dnsTarget: 'cname.salartech.com',
+            dnsVerified: false,
+            sslStatus: 'PENDING',
+            lastCheckedAt: now,
+            verificationNotes: 'Awaiting DNS CNAME verification before activation.',
+            isActive: false,
+            createdAt: now,
+          });
+        }
+
+        const newLicense: LicenseRecord = {
+          id: licId,
+          licenseKey,
+          signature,
+          organizationId: orgId,
+          tenantId,
+          planId: plan.id,
+          planCode: plan.code,
+          portalAllocationId: allocation.id,
+          issueDate: now,
+          activationDate: startIso,
+          expirationDate: expIso,
+          renewalDate: expIso,
+          billingCycle,
+          studentLimit: studentCapacity,
+          examLimit: examCapacity,
+          storageLimitMb,
+          priceAmount: basePrice,
+          featurePermissions: plan.features,
+          status: 'ACTIVE',
+          notes:
+            typeof body.notes === 'string' && body.notes.trim()
+              ? body.notes.trim()
+              : billingCycle === 'TRIAL'
+              ? `Trial Portal provisioned (${startIso.slice(0, 10)} to ${expIso.slice(0, 10)})`
+              : undefined,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.licenses.unshift(newLicense);
+
+        db.licenseBindings.unshift({
+          id: `bind-${crypto.randomBytes(4).toString('hex')}`,
+          licenseId: licId,
+          organizationId: orgId,
+          tenantId,
+          portalAllocationId: allocation.id,
+          active: true,
+          boundAt: now,
+        });
+
+        appendLicenseEvent(db, {
+          licenseId: licId,
+          licenseKey,
+          fromStatus: 'CREATED',
+          toStatus: 'ACTIVE',
+          actor: req.ownerUsername || 'OWNER',
+          reason: `Issued & bound to ${instituteName} (${orgId}) on ${allocation.code}.`,
+        });
+
+        allocation.currentOrganizationId = orgId;
+        allocation.currentTenantId = tenantId;
+        allocation.status = 'ASSIGNED';
+        allocation.endpointUrl = newOrg.portalPath;
+        allocation.updatedAt = now;
+
+        db.portalDeployments.unshift({
+          id: `dep-${crypto.randomBytes(4).toString('hex')}`,
+          allocationId: allocation.id,
+          organizationId: orgId,
+          tenantId,
+          deploymentType,
+          environment: 'production',
+          version: '2.4.0',
+          status: 'DEPLOYED',
+          stepsCompleted: ['Tenant Created', 'License Signed', 'Portal Bound', 'Separate Portal Link Provisioned'],
+          deployedBy: req.ownerUsername || 'OWNER',
+          deployedAt: now,
+        });
+
+        const subId = `sub-${crypto.randomBytes(4).toString('hex')}`;
+        db.subscriptions.unshift({
+          id: subId,
+          organizationId: orgId,
+          organizationName: instituteName,
+          planId: plan.id,
+          planCode: plan.code,
+          billingCycle,
+          baseAmount: basePrice,
+          gstPercent,
+          gstAmount,
+          totalAmount,
+          currency: 'INR',
+          status: 'ACTIVE',
+          currentPeriodStart: startIso,
+          currentPeriodEnd: expIso,
+          autoRenew: billingCycle !== 'TRIAL',
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        db.counters.invoiceSeq += 1;
+        const isFreeTrial = billingCycle === 'TRIAL' && totalAmount === 0;
+        db.subscriptionInvoices.unshift({
+          id: `inv-${crypto.randomBytes(4).toString('hex')}`,
+          invoiceNumber: `SALAR-INV-${new Date().getFullYear()}-${String(db.counters.invoiceSeq).padStart(4, '0')}`,
+          subscriptionId: subId,
+          organizationId: orgId,
+          organizationName: instituteName,
+          subtotal: basePrice,
+          gstPercent,
+          gstAmount,
+          totalAmount,
+          paidAmount: isFreeTrial ? totalAmount : 0,
+          balanceDue: isFreeTrial ? 0 : totalAmount,
+          dueDate: now.slice(0, 10),
+          paidAt: isFreeTrial ? now : undefined,
+          status: isFreeTrial ? 'PAID' : 'PENDING',
+          planCode: plan.code,
+          billingCycle,
+          description: isFreeTrial
+            ? `${plan.name} (Trial until ${expIso.slice(0, 10)}) — ${allocation.code}`
+            : `${plan.name} (${billingCycle}) — ${allocation.code}`,
+          createdAt: now,
+        });
+
+        db.usageRecords.unshift({
+          id: `use-${crypto.randomBytes(4).toString('hex')}`,
+          organizationId: orgId,
+          tenantId,
+          period: now.slice(0, 7),
+          activeStudents: 0,
+          examsCreated: 0,
+          totalAttempts: 0,
+          storageUsedMb: 0,
+          apiRequests: 0,
+          bandwidthMb: 0,
+          recordedAt: now,
+        });
+
+        if (billingCycle === 'TRIAL') {
+          appendTrialHistory(db, {
+            organizationId: orgId,
+            organizationName: instituteName,
+            action: 'ACTIVATED',
+            toStartDate: startIso,
+            toExpiryDate: expIso,
+            policy: accessPolicy,
+            actor: req.ownerUsername || 'OWNER',
+            notes: `Provisioned new ${plan.code} Trial Portal (${startIso.slice(0, 10)} to ${expIso.slice(0, 10)}) on ${allocation.code}.`,
+          });
+        }
+
+        appendAuditLog(db, {
+          actor: req.ownerUsername || 'OWNER',
+          actorType: 'OWNER',
+          action: 'ORGANIZATION_CREATED',
+          resourceType: 'Organization',
+          resourceId: orgId,
+          ip: getClientIp(req),
+          details: `Registered ${instituteName} (${newOrg.portalPath}), bound to ${allocation.code} with license ${licenseKey}.`,
+          status: 'SUCCESS',
+        });
+
+        return { newOrg, newLicense, allocation };
       });
-      return;
-    }
 
-    const customDomain = String(body.customDomain || '').trim().toLowerCase();
-    if (
-      customDomain &&
-      db.tenantDomains.some((d) => d.isActive && d.domain.toLowerCase() === customDomain)
-    ) {
-      res.status(409).json({ error: `Domain ${customDomain} is already bound to another active tenant.` });
-      return;
-    }
+      ensureTenantStore(created.newOrg);
+      const initialPass = typeof body.initialAdminPasscode === 'string' ? body.initialAdminPasscode.trim() : '';
+      if (initialPass.length >= 6 && initialPass.length <= 128) {
+        setTenantAdminPasscode(created.newOrg, initialPass, true);
+      }
 
-    const now = new Date().toISOString();
-    db.counters.orgSeq += 1;
-    db.counters.dbSeq = (db.counters.dbSeq || 1) + 1;
-    const orgId = `SALAR-ORG-${String(db.counters.orgSeq).padStart(5, '0')}`;
-    const databaseId = `salar_tenant_${String(db.counters.dbSeq).padStart(3, '0')}`;
-    const shortCode =
-      String(body.shortCode || '')
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, '')
-        .slice(0, 4) ||
-      instituteName
-        .split(/\s+/)
-        .map((w) => w[0])
-        .join('')
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, '')
-        .slice(0, 3) ||
-      'ORG';
-
-    const tenantId = `tenant-${shortCode.toLowerCase()}-${Date.now().toString(36)}`;
-    const portalSlug = createUniquePortalSlug(instituteName, db.organizations);
-    const portalPath = `/p/${portalSlug}`;
-    const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || 'salartech.com').trim().toLowerCase();
-    const subdomainSlug = portalSlug.slice(0, 28) || orgId.toLowerCase();
-    const subdomain = `${subdomainSlug}.${wildcardBase}`;
-    const wildcardConfigured = Boolean(process.env.WILDCARD_DOMAIN_BASE?.trim());
-
-    const customPrice =
-      body.customPrice !== undefined && body.customPrice !== '' && body.customPrice !== null
-        ? Number(body.customPrice)
-        : null;
-    const basePrice = computePlanPrice(plan, billingCycle, customPrice);
-    const gstPercent = db.systemSettings.defaultGstPercent || 18;
-    const gstAmount = Math.round((basePrice * gstPercent) / 100);
-    const totalAmount = basePrice + gstAmount;
-    const studentCapacity = Number(body.studentCapacity) || plan.studentLimit;
-    const examCapacity = Number(body.examCapacity) || plan.examLimit;
-    const storageLimitMb = Number(body.storageLimitMb) || plan.storageLimitMb;
-
-    const validityWindow = resolveValidityWindow({
-      billingCycle,
-      startDate: body.startDate,
-      expirationDate: body.expirationDate,
-      trialDays: body.trialDays,
-      customDays: body.customDays,
-      fallbackStartIso: now,
-    });
-    if ('error' in validityWindow) {
-      res.status(400).json({ error: validityWindow.error });
-      return;
-    }
-    const { startIso, expIso } = validityWindow;
-
-    const licId = `lic-${crypto.randomBytes(5).toString('hex')}`;
-    const licenseKey = generateLicenseKey(shortCode, plan.code);
-    const signature = signLicensePayload(licenseKey, orgId, plan.code, expIso);
-
-    const newOrg: Organization = {
-      id: orgId,
-      instituteName,
-      shortCode,
-      contactPerson: contactPerson || instituteName,
-      email,
-      mobile,
-      address: String(body.address || ''),
-      country: String(body.country || 'India'),
-      state: String(body.state || ''),
-      city: String(body.city || ''),
-      website: String(body.website || ''),
-      logoUrl: String(body.logoUrl || ''),
-      customDomain,
-      subdomain,
-      portalSlug,
-      portalPath,
-      planId: plan.id,
-      planCode: plan.code,
-      billingCycle,
-      customPrice,
-      studentCapacity,
-      examCapacity,
-      storageLimitMb,
-      deploymentType,
-      tenantId,
-      databaseId,
-      portalAllocationId: allocation.id,
-      licenseId: licId,
-      previousPortalSlugs: [],
-      status: 'ACTIVE',
-      createdAt: now,
-      updatedAt: now,
-    };
-    db.organizations.unshift(newOrg);
-
-    db.tenants.unshift({
-      id: tenantId,
-      organizationId: orgId,
-      databaseId,
-      namespace: databaseId,
-      isolationMode: deploymentType === 'DEDICATED' ? 'DEDICATED_DB' : 'SHARED_SCHEMA',
-      storageBucketPrefix: `tenants/${databaseId}`,
-      status: 'ACTIVE',
-      studentCount: 0,
-      examCount: 0,
-      questionCount: 0,
-      storageUsedMb: 0,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    db.organizationUsers.unshift({
-      id: `orguser-${crypto.randomBytes(4).toString('hex')}`,
-      organizationId: orgId,
-      tenantId,
-      email,
-      name: contactPerson || instituteName,
-      role: 'CLIENT_SUPER_ADMIN',
-      status: 'ACTIVE',
-      createdAt: now,
-    });
-
-    db.tenantDomains.unshift({
-      id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-      organizationId: orgId,
-      tenantId,
-      domain: subdomain,
-      type: 'SUBDOMAIN',
-      dnsTarget: `cname.${wildcardBase}`,
-      dnsVerified: wildcardConfigured,
-      sslStatus: wildcardConfigured ? 'ACTIVE' : 'PENDING',
-      sslExpiresAt: wildcardConfigured ? addPeriodToIso(now, 'YEARLY') : undefined,
-      lastCheckedAt: now,
-      verificationNotes: wildcardConfigured
-        ? `Wildcard subdomain verified on *.${wildcardBase}.`
-        : `Awaiting DNS & TLS verification for ${subdomain}. Verified app route ${portalPath} is live.`,
-      isActive: wildcardConfigured,
-      createdAt: now,
-    });
-
-    if (customDomain) {
-      db.tenantDomains.unshift({
-        id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-        organizationId: orgId,
-        tenantId,
-        domain: customDomain,
-        type: 'CUSTOM_DOMAIN',
-        dnsTarget: 'cname.salartech.com',
-        dnsVerified: false,
-        sslStatus: 'PENDING',
-        lastCheckedAt: now,
-        verificationNotes: 'Awaiting DNS CNAME verification before activation.',
-        isActive: false,
-        createdAt: now,
+      res.status(201).json({
+        organization: created.newOrg,
+        license: created.newLicense,
+        allocation: created.allocation,
+        portalPath: created.newOrg.portalPath,
       });
+    } catch (err) {
+      handleDomainError(res, err);
     }
-
-    const newLicense: LicenseRecord = {
-      id: licId,
-      licenseKey,
-      signature,
-      organizationId: orgId,
-      tenantId,
-      planId: plan.id,
-      planCode: plan.code,
-      portalAllocationId: allocation.id,
-      issueDate: now,
-      activationDate: startIso,
-      expirationDate: expIso,
-      renewalDate: expIso,
-      billingCycle,
-      studentLimit: studentCapacity,
-      examLimit: examCapacity,
-      storageLimitMb,
-      priceAmount: basePrice,
-      featurePermissions: plan.features,
-      status: 'ACTIVE',
-      createdAt: now,
-      updatedAt: now,
-    };
-    db.licenses.unshift(newLicense);
-
-    db.licenseBindings.unshift({
-      id: `bind-${crypto.randomBytes(4).toString('hex')}`,
-      licenseId: licId,
-      organizationId: orgId,
-      tenantId,
-      portalAllocationId: allocation.id,
-      active: true,
-      boundAt: now,
-    });
-
-    appendLicenseEvent(db, {
-      licenseId: licId,
-      licenseKey,
-      fromStatus: 'CREATED',
-      toStatus: 'ACTIVE',
-      actor: req.ownerUsername || 'OWNER',
-      reason: `Issued & bound to ${instituteName} (${orgId}) on ${allocation.code}.`,
-    });
-
-    allocation.currentOrganizationId = orgId;
-    allocation.currentTenantId = tenantId;
-    allocation.status = 'ASSIGNED';
-    allocation.endpointUrl = newOrg.portalPath;
-    allocation.updatedAt = now;
-
-    db.portalDeployments.unshift({
-      id: `dep-${crypto.randomBytes(4).toString('hex')}`,
-      allocationId: allocation.id,
-      organizationId: orgId,
-      tenantId,
-      deploymentType,
-      environment: 'production',
-      version: '2.4.0',
-      status: 'DEPLOYED',
-      stepsCompleted: ['Tenant Created', 'License Signed', 'Portal Bound', 'Separate Portal Link Provisioned'],
-      deployedBy: req.ownerUsername || 'OWNER',
-      deployedAt: now,
-    });
-
-    const subId = `sub-${crypto.randomBytes(4).toString('hex')}`;
-    db.subscriptions.unshift({
-      id: subId,
-      organizationId: orgId,
-      organizationName: instituteName,
-      planId: plan.id,
-      planCode: plan.code,
-      billingCycle,
-      baseAmount: basePrice,
-      gstPercent,
-      gstAmount,
-      totalAmount,
-      currency: 'INR',
-      status: 'ACTIVE',
-      currentPeriodStart: startIso,
-      currentPeriodEnd: expIso,
-      autoRenew: billingCycle !== 'TRIAL',
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    db.counters.invoiceSeq += 1;
-    const isFreeTrial = billingCycle === 'TRIAL' && totalAmount === 0;
-    db.subscriptionInvoices.unshift({
-      id: `inv-${crypto.randomBytes(4).toString('hex')}`,
-      invoiceNumber: `SALAR-INV-${new Date().getFullYear()}-${String(db.counters.invoiceSeq).padStart(4, '0')}`,
-      subscriptionId: subId,
-      organizationId: orgId,
-      organizationName: instituteName,
-      subtotal: basePrice,
-      gstPercent,
-      gstAmount,
-      totalAmount,
-      dueDate: now.slice(0, 10),
-      paidAt: isFreeTrial ? now : undefined,
-      status: isFreeTrial ? 'PAID' : 'PENDING',
-      description: isFreeTrial
-        ? `${plan.name} (Trial until ${expIso.slice(0, 10)}) — ${allocation.code}`
-        : `${plan.name} (${billingCycle}) — ${allocation.code}`,
-      createdAt: now,
-    });
-
-    db.usageRecords.unshift({
-      id: `use-${crypto.randomBytes(4).toString('hex')}`,
-      organizationId: orgId,
-      tenantId,
-      period: now.slice(0, 7),
-      activeStudents: 0,
-      examsCreated: 0,
-      totalAttempts: 0,
-      storageUsedMb: 0,
-      apiRequests: 0,
-      bandwidthMb: 0,
-      recordedAt: now,
-    });
-
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'ORGANIZATION_CREATED',
-      resourceType: 'Organization',
-      resourceId: orgId,
-      ip: getClientIp(req),
-      details: `Registered ${instituteName} (${newOrg.portalPath}), bound to ${allocation.code} with license ${licenseKey}.`,
-      status: 'SUCCESS',
-    });
-
-    writeSalarDb(db);
-    ensureTenantStore(newOrg);
-    const initialPass = typeof body.initialAdminPasscode === 'string' ? body.initialAdminPasscode.trim() : '';
-    if (initialPass.length >= 6 && initialPass.length <= 128) {
-      setTenantAdminPasscode(newOrg, initialPass, true);
-    }
-
-    res.status(201).json({
-      organization: newOrg,
-      license: newLicense,
-      allocation,
-      portalPath: newOrg.portalPath,
-    });
   });
 
   router.post('/owner/organizations/:id/admin-passcode', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
@@ -3351,6 +3483,19 @@ export function createSalarRouter(): express.Router {
       actor: req.ownerUsername || 'OWNER',
       reason: `Issued fresh license for reassigned ${alloc.code}.`,
     });
+
+    if (newOrg.billingCycle === 'TRIAL') {
+      appendTrialHistory(db, {
+        organizationId: newOrg.id,
+        organizationName: newOrg.instituteName,
+        action: 'ACTIVATED',
+        toStartDate: startIso,
+        toExpiryDate: expIso,
+        policy: newOrg.clientAccessPolicy,
+        actor: req.ownerUsername || 'OWNER',
+        notes: `Trial Portal provisioned via Portal Reassignment on ${alloc.code}.`,
+      });
+    }
 
     stepsReport.push(
       {

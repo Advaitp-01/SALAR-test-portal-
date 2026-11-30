@@ -715,6 +715,98 @@ export function recordPaymentTx(
   return { payment, invoice: updatedInv, subscription: updatedSub };
 }
 
+export function createClientUpgradeInvoiceTx(
+  db: SalarDatabaseSchema,
+  input: {
+    organizationId: string;
+    planCode: PlanCode;
+    billingCycle: BillingCycle;
+    actor?: string;
+    ip?: string;
+  }
+): { invoice: SubscriptionInvoice; plan: LicensePlan; reused: boolean } {
+  const org = db.organizations.find((o) => o.id === input.organizationId);
+  if (!org) throw new DomainHttpError(404, 'Client organization not found.');
+  if (org.status === 'ARCHIVED') {
+    throw new DomainHttpError(409, 'Archived organization cannot create upgrade invoices.');
+  }
+
+  const planCode = String(input.planCode || '').toUpperCase() as PlanCode;
+  const billingCycle = String(input.billingCycle || '').toUpperCase() as BillingCycle;
+  if (!['MONTHLY', 'QUARTERLY', 'YEARLY'].includes(billingCycle)) {
+    throw new DomainHttpError(400, 'Select a paid billing cycle (MONTHLY, QUARTERLY, or YEARLY).');
+  }
+
+  const plan = db.licensePlans.find((p) => p.code === planCode && p.isActive !== false);
+  if (!plan) {
+    throw new DomainHttpError(404, `Active subscription plan "${planCode}" not found.`);
+  }
+
+  const subtotal = computePlanPrice(plan, billingCycle, null);
+  if (!Number.isFinite(subtotal) || subtotal <= 0) {
+    throw new DomainHttpError(400, 'Selected plan does not have a valid paid tariff configured.');
+  }
+  const gstPercent = db.systemSettings.defaultGstPercent || 18;
+  const gstAmount = Math.round((subtotal * gstPercent) / 100);
+  const totalAmount = subtotal + gstAmount;
+
+  const existingOpen = db.subscriptionInvoices.find(
+    (inv) =>
+      inv.organizationId === org.id &&
+      (inv.status === 'PENDING' || inv.status === 'OVERDUE') &&
+      (inv.paidAmount || 0) === 0 &&
+      inv.planCode === plan.code &&
+      inv.billingCycle === billingCycle &&
+      inv.totalAmount === totalAmount
+  );
+  if (existingOpen) {
+    return { invoice: existingOpen, plan, reused: true };
+  }
+
+  const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+  const now = new Date().toISOString();
+  const invoice: SubscriptionInvoice = {
+    id: `inv-${crypto.randomBytes(4).toString('hex')}`,
+    invoiceNumber: getNextInvoiceNumber(db),
+    subscriptionId: sub?.id || 'upgrade-checkout',
+    organizationId: org.id,
+    organizationName: org.instituteName,
+    subtotal,
+    gstPercent,
+    gstAmount,
+    totalAmount,
+    paidAmount: 0,
+    balanceDue: totalAmount,
+    dueDate: now.slice(0, 10),
+    status: 'PENDING',
+    planCode: plan.code,
+    billingCycle,
+    description: `${plan.name} (${billingCycle}) — Self-Service Upgrade`,
+    createdAt: now,
+  };
+  db.subscriptionInvoices.unshift(invoice);
+
+  pushOwnerNotification(db, {
+    title: `Upgrade Checkout Started: ${org.instituteName}`,
+    message: `${org.instituteName} (${org.id}) generated GST invoice ${invoice.invoiceNumber} for ${plan.name} (${billingCycle}) — ₹${totalAmount}.`,
+    severity: 'INFO',
+    category: 'BILLING',
+  });
+
+  appendAuditLog(db, {
+    actor: input.actor || org.email || org.id,
+    actorType: 'SYSTEM',
+    action: 'UPGRADE_INVOICE_CREATED',
+    resourceType: 'Invoice',
+    resourceId: invoice.id,
+    ip: input.ip || '127.0.0.1',
+    details: `${org.instituteName}: Generated ${invoice.invoiceNumber} for ${plan.code} (${billingCycle}) ₹${totalAmount}.`,
+    status: 'SUCCESS',
+  });
+
+  return { invoice, plan, reused: false };
+}
+
 function applyVerifiedPaymentValidity(
   db: SalarDatabaseSchema,
   org: Organization,
@@ -723,36 +815,74 @@ function applyVerifiedPaymentValidity(
 ): SubscriptionRecord {
   const now = new Date().toISOString();
   const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+  const lic = db.licenses.find((l) => l.id === org.licenseId || l.organizationId === org.id);
+  const inv = payment.invoiceId
+    ? db.subscriptionInvoices.find((i) => i.id === payment.invoiceId)
+    : undefined;
+
+  const wasTrial = (lic?.billingCycle || sub?.billingCycle || org.billingCycle) === 'TRIAL';
+  const prevPlanCode = sub?.planCode || org.planCode;
+  const prevEnd = sub?.currentPeriodEnd || lic?.expirationDate;
+
+  const targetPlan = inv?.planCode
+    ? db.licensePlans.find((p) => p.code === inv.planCode)
+    : undefined;
+  if (targetPlan && targetPlan.code !== org.planCode) {
+    org.studentCapacity = targetPlan.studentLimit;
+    org.examCapacity = targetPlan.examLimit;
+    org.storageLimitMb = targetPlan.storageLimitMb;
+  }
+  if (wasTrial || (inv?.planCode && org.customPrice === 0)) {
+    org.customPrice = null;
+  }
+
   const currentEndMs = sub?.currentPeriodEnd ? new Date(sub.currentPeriodEnd).getTime() : 0;
-  const baseStartIso = currentEndMs > Date.now() ? sub!.currentPeriodEnd : now;
+  const baseStartIso = !wasTrial && currentEndMs > Date.now() ? sub!.currentPeriodEnd : now;
   const targetCycle: BillingCycle =
+    (inv?.billingCycle && inv.billingCycle !== 'TRIAL' ? inv.billingCycle : null) ||
     (sub?.billingCycle && sub.billingCycle !== 'TRIAL' ? sub.billingCycle : null) ||
     (org.billingCycle !== 'TRIAL' ? org.billingCycle : 'MONTHLY');
   const nextEndIso = addPeriodToIso(baseStartIso, targetCycle);
 
-  const prevEnd = sub?.currentPeriodEnd;
   const synced = syncSubAndLicenseForPeriod(db, {
     org,
+    plan: targetPlan,
     billingCycle: targetCycle,
-    startIso: sub?.currentPeriodStart || now,
+    startIso: wasTrial ? now : sub?.currentPeriodStart || now,
     endIso: nextEndIso,
     status: 'ACTIVE',
     actor,
+    autoRenew: true,
+    notes: wasTrial ? `Converted from Trial to ${targetPlan?.code || org.planCode} (${targetCycle})` : lic?.notes,
     reason: `Verified payment ${payment.utrOrReference || payment.gatewayPaymentId} (${payment.verificationSource || 'MANUAL_OWNER'}).`,
   });
+
+  if (wasTrial) {
+    appendTrialHistory(db, {
+      organizationId: org.id,
+      organizationName: org.instituteName,
+      action: 'CONVERTED_TO_PAID',
+      fromStartDate: lic?.activationDate,
+      toStartDate: now,
+      fromExpiryDate: prevEnd,
+      toExpiryDate: nextEndIso,
+      actor,
+      notes: `Converted from Trial to ${synced.sub.planCode} (${targetCycle}) via verified payment ${payment.receiptNumber || payment.utrOrReference}.`,
+    });
+  }
 
   appendSubscriptionHistory(db, {
     subscriptionId: synced.sub.id,
     organizationId: org.id,
     organizationName: org.instituteName,
-    action: 'EXTENDED',
-    fromPlanCode: synced.sub.planCode,
+    action: wasTrial ? 'CONVERTED_FROM_TRIAL' : 'EXTENDED',
+    fromPlanCode: prevPlanCode,
     toPlanCode: synced.sub.planCode,
     fromPeriodEnd: prevEnd,
     toPeriodEnd: nextEndIso,
     amount: payment.amount,
     actor,
-    reason: `Payment ${payment.receiptNumber || payment.utrOrReference} verified -> validity extended to ${nextEndIso.slice(0, 10)}.`,
+    reason: `Payment ${payment.receiptNumber || payment.utrOrReference} verified -> ${wasTrial ? 'upgraded to paid plan' : 'validity extended'} until ${nextEndIso.slice(0, 10)}.`,
   });
 
   return synced.sub;
@@ -1546,6 +1676,21 @@ export function manageSubscriptionTx(
     actor: input.actor,
     reason,
   });
+
+  if (nextCycle === 'TRIAL') {
+    appendTrialHistory(db, {
+      organizationId: org.id,
+      organizationName: org.instituteName,
+      action: 'ACTIVATED',
+      fromStartDate: existingSub?.currentPeriodStart,
+      toStartDate: startIso,
+      fromExpiryDate: prevEnd,
+      toExpiryDate: endIso,
+      policy: org.clientAccessPolicy,
+      actor: input.actor,
+      notes: reason,
+    });
+  }
 
   appendAuditLog(db, {
     actor: input.actor,

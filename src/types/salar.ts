@@ -381,6 +381,8 @@ export interface SubscriptionInvoice {
   dueDate: string;
   paidAt?: string;
   status: 'PAID' | 'PARTIAL' | 'PENDING' | 'OVERDUE' | 'VOID' | 'REFUNDED';
+  planCode?: PlanCode;
+  billingCycle?: BillingCycle;
   description: string;
   createdAt: string;
 }
@@ -655,12 +657,15 @@ export interface PublicManualPaymentInfo {
   enabled: boolean;
   organizationId: string;
   instituteName: string;
+  portalPath?: string;
   billingCycle?: BillingCycle;
   isTrial?: boolean;
   planCode?: PlanCode;
   expirationDate?: string;
   accessMode?: string;
   accessPolicy?: ClientAccessPolicy;
+  defaultGstPercent?: number;
+  licensePlans?: LicensePlan[];
   manualGateway: ManualPaymentGatewayConfig;
   pendingInvoices: SubscriptionInvoice[];
   allInvoices?: SubscriptionInvoice[];

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   CalendarPlus,
@@ -89,6 +89,19 @@ export const OwnerTrialPortalsView: React.FC<OwnerTrialPortalsViewProps> = ({ da
   const [existingGraceDays, setExistingGraceDays] = useState<string>('7');
   const [existingNotes, setExistingNotes] = useState<string>('14-day pilot trial portal approved by SALAR Owner');
 
+  useEffect(() => {
+    if (!assignableOrgs.length) return;
+    if (!existingOrgId || !assignableOrgs.some((o) => o.id === existingOrgId)) {
+      const firstNonRoot = assignableOrgs.find((o) => o.id !== 'SALAR-ORG-00001') || assignableOrgs[0];
+      if (firstNonRoot) {
+        setExistingOrgId(firstNonRoot.id);
+        setExistingTier(firstNonRoot.planCode);
+        setExistingPolicy(firstNonRoot.clientAccessPolicy || 'BLOCK_ALL');
+        setExistingGraceDays(String(firstNonRoot.graceDays ?? 7));
+      }
+    }
+  }, [assignableOrgs, existingOrgId]);
+
   // Provision New Trial Portal state
   const [newInstituteName, setNewInstituteName] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -152,7 +165,10 @@ export const OwnerTrialPortalsView: React.FC<OwnerTrialPortalsViewProps> = ({ da
       const lic = data.licenses.find((l) => l.id === org.licenseId || l.organizationId === org.id);
       const sub = data.subscriptions.find((s) => s.organizationId === org.id);
       const alloc = data.portalAllocations.find((a) => a.id === org.portalAllocationId);
-      const isTrial = org.billingCycle === 'TRIAL' || lic?.billingCycle === 'TRIAL';
+      const isTrial =
+        org.billingCycle === 'TRIAL' ||
+        lic?.billingCycle === 'TRIAL' ||
+        sub?.billingCycle === 'TRIAL';
       const isConverted = !isTrial && convertedOrgIds.has(org.id);
       const daysLeft = getDaysRemaining(lic?.expirationDate);
       return { org, lic, sub, alloc, isTrial, isConverted, daysLeft };
@@ -255,6 +271,8 @@ export const OwnerTrialPortalsView: React.FC<OwnerTrialPortalsViewProps> = ({ da
         notes: existingNotes.trim() || undefined,
       });
       setBannerOrg(res.organization);
+      setTrialFilter('ALL');
+      setSearch('');
       setMessage(
         `Activated ${daysCount}-day ${existingTier} Trial Plan for ${res.organization.instituteName} (${existingStart} to ${res.license.expirationDate.slice(
           0,
@@ -296,15 +314,12 @@ export const OwnerTrialPortalsView: React.FC<OwnerTrialPortalsViewProps> = ({ da
         startDate: newStart,
         expirationDate: newEnd,
         trialDays: daysCount,
+        accessPolicy: newPolicy,
+        graceDays: Number(newGraceDays) || 7,
       });
-      if (newPolicy !== 'BLOCK_ALL' || Number(newGraceDays) !== 7) {
-        await salarApi.setTrialPolicy(res.organization.id, {
-          accessPolicy: newPolicy,
-          graceDays: Number(newGraceDays) || 7,
-          notes: `Initial expiry policy configured as ${newPolicy}`,
-        });
-      }
       setBannerOrg(res.organization);
+      setTrialFilter('ALL');
+      setSearch('');
       setMessage(
         `Provisioned new ${daysCount}-day Trial Portal for ${res.organization.instituteName} (${res.license.licenseKey}). Portal live at ${window.location.origin}${res.portalPath}.`
       );

@@ -776,4 +776,162 @@ describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () 
     assert.equal(resolvedOnClient.status, 'RESOLVED');
     assert.equal(resolvedOnClient.ownerReply, 'GST breakdown is available in your Plan & Billing PDF receipt.');
   });
+
+  it('13. Trial portal provisioning auto-provisions allocation slots, logs trialHistory, and exposes live plans on /pay', async () => {
+    // Provision 2 more trial clients without specifying portalAllocationId so the default pool (ALLOC-002, ALLOC-003) overflows into auto-provisioned slots
+    const trial1 = await apiJson<{ organization: { id: string; portalPath: string; clientAccessPolicy: string }; license: { billingCycle: string }; allocation: { code: string } }>(
+      '/api/owner/organizations',
+      {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          instituteName: 'Horizon Trial Academy',
+          email: 'trial1@horizon.in',
+          planCode: 'STARTER',
+          billingCycle: 'TRIAL',
+          deploymentType: 'SHARED_MULTI_TENANT',
+          trialDays: 14,
+          accessPolicy: 'READ_ONLY',
+          graceDays: 3,
+        },
+      }
+    );
+    assert.equal(trial1.status, 201);
+    assert.equal(trial1.data.license.billingCycle, 'TRIAL');
+    assert.equal(trial1.data.organization.clientAccessPolicy, 'READ_ONLY');
+
+    const trial2 = await apiJson<{ organization: { id: string; portalPath: string }; allocation: { code: string } }>(
+      '/api/owner/organizations',
+      {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          instituteName: 'Zenith Auto Slot Trial',
+          email: 'trial2@zenith.in',
+          planCode: 'PRO',
+          billingCycle: 'TRIAL',
+          deploymentType: 'SHARED_MULTI_TENANT',
+          trialDays: 10,
+        },
+      }
+    );
+    assert.equal(trial2.status, 201);
+    assert.ok(trial2.data.allocation.code.startsWith('ALLOC-'));
+
+    const boot = await apiJson<{
+      trialHistory: Array<{ organizationId: string; action: string }>;
+      computedMetrics: { trialClients: number };
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.equal(boot.status, 200);
+    assert.ok(boot.data.computedMetrics.trialClients >= 2);
+    assert.ok(boot.data.trialHistory.some((t) => t.organizationId === trial1.data.organization.id && t.action === 'ACTIVATED'));
+    assert.ok(boot.data.trialHistory.some((t) => t.organizationId === trial2.data.organization.id && t.action === 'ACTIVATED'));
+
+    // Public /pay info for trial client includes active licensePlans, gst percent, and portalPath
+    const payInfo = await apiJson<{
+      isTrial: boolean;
+      portalPath: string;
+      defaultGstPercent: number;
+      licensePlans: Array<{ code: string; monthlyPrice: number; yearlyPrice: number }>;
+    }>(`/api/public/manual-payment-info?org=${trial2.data.organization.id}`);
+    assert.equal(payInfo.status, 200);
+    assert.equal(payInfo.data.isTrial, true);
+    assert.equal(payInfo.data.portalPath, trial2.data.organization.portalPath);
+    assert.equal(payInfo.data.defaultGstPercent, 18);
+    assert.ok(payInfo.data.licensePlans.length >= 3);
+    assert.ok(payInfo.data.licensePlans.some((p) => p.code === 'PRO' && p.monthlyPrice > 0));
+  });
+
+  it('14. Trial client self-service upgrade invoice + UTR submission -> Owner verification upgrades portal to Paid plan', async () => {
+    const trialCreate = await apiJson<{ organization: { id: string; portalSlug: string } }>('/api/owner/organizations', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        instituteName: 'Vanguard Trial Upgrade Institute',
+        email: 'upgrade@vanguard.in',
+        planCode: 'STARTER',
+        billingCycle: 'TRIAL',
+        deploymentType: 'SHARED_MULTI_TENANT',
+        trialDays: 7,
+      },
+    });
+    assert.equal(trialCreate.status, 201);
+    const orgId = trialCreate.data.organization.id;
+    const slug = trialCreate.data.organization.portalSlug;
+
+    // Generate server-priced upgrade invoice for ENTERPRISE YEARLY (ignore tampered fields)
+    const inv1 = await apiJson<{
+      invoice: { id: string; totalAmount: number; subtotal: number; planCode: string; billingCycle: string };
+      plan: { yearlyPrice: number };
+      reused: boolean;
+    }>('/api/public/upgrade-invoice', {
+      method: 'POST',
+      body: {
+        organizationId: orgId,
+        planCode: 'ENTERPRISE',
+        billingCycle: 'YEARLY',
+        totalAmount: 1, // Attempted price tampering must be ignored
+      },
+    });
+    assert.equal(inv1.status, 201);
+    assert.equal(inv1.data.reused, false);
+    assert.equal(inv1.data.invoice.planCode, 'ENTERPRISE');
+    assert.equal(inv1.data.invoice.billingCycle, 'YEARLY');
+    assert.equal(inv1.data.invoice.subtotal, inv1.data.plan.yearlyPrice);
+    assert.ok(inv1.data.invoice.totalAmount > inv1.data.plan.yearlyPrice);
+
+    // Second call reuses open pending invoice instead of duplicating
+    const inv2 = await apiJson<{ invoice: { id: string }; reused: boolean }>('/api/public/upgrade-invoice', {
+      method: 'POST',
+      body: { organizationId: orgId, planCode: 'ENTERPRISE', billingCycle: 'YEARLY' },
+    });
+    assert.equal(inv2.status, 200);
+    assert.equal(inv2.data.reused, true);
+    assert.equal(inv2.data.invoice.id, inv1.data.invoice.id);
+
+    // Client submits UTR proof -> remains PENDING until Owner verifies
+    const subPay = await apiJson<{ payment: { id: string; status: string; amount: number } }>(
+      '/api/public/manual-payments/submit',
+      {
+        method: 'POST',
+        body: {
+          organizationId: orgId,
+          invoiceId: inv1.data.invoice.id,
+          paymentMode: 'UPI',
+          utrOrReference: 'UPI-UPGRADE-778899',
+          payerName: 'Vanguard Director',
+        },
+      }
+    );
+    assert.equal(subPay.status, 200);
+    assert.equal(subPay.data.payment.status, 'PENDING');
+    assert.equal(subPay.data.payment.amount, inv1.data.invoice.totalAmount);
+
+    // Owner verifies payment -> automatically converts Trial portal to Paid ENTERPRISE YEARLY
+    const verifyRes = await apiJson<{
+      payment: { status: string };
+      subscription: { planCode: string; billingCycle: string; status: string };
+    }>(`/api/owner/billing/payments/${subPay.data.payment.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'VERIFIED' },
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.data.payment.status, 'VERIFIED');
+    assert.equal(verifyRes.data.subscription.planCode, 'ENTERPRISE');
+    assert.equal(verifyRes.data.subscription.billingCycle, 'YEARLY');
+    assert.equal(verifyRes.data.subscription.status, 'ACTIVE');
+
+    const ctxAfter = await apiJson<{
+      isTrial: boolean;
+      planCode: string;
+      billingCycle: string;
+      accessMode: string;
+    }>(`/api/public/tenant-context?slug=${slug}`);
+    assert.equal(ctxAfter.status, 200);
+    assert.equal(ctxAfter.data.isTrial, false);
+    assert.equal(ctxAfter.data.planCode, 'ENTERPRISE');
+    assert.equal(ctxAfter.data.billingCycle, 'YEARLY');
+    assert.equal(ctxAfter.data.accessMode, 'FULL');
+  });
 });

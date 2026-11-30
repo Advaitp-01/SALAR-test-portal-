@@ -227,7 +227,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
           )}
           <span className="mx-2 text-slate-400" aria-hidden="true">·</span>
           <a
-            href={`/pay?org=${encodeURIComponent(tenantContext.organizationId || '')}`}
+            href={
+              isIsolatedTenant && tenantContext.portalPath && tenantContext.portalPath !== '/'
+                ? `${tenantContext.portalPath}/pay`
+                : `/pay?org=${encodeURIComponent(tenantContext.organizationId || '')}`
+            }
             className="font-semibold text-[#0032A0] hover:underline whitespace-nowrap"
           >
             Upgrade Portal

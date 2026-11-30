@@ -386,4 +386,21 @@ describe('CBT Results Sync & Parent Share PDF/WhatsApp Link Suite', () => {
     assert.equal(sessionRes.data.authenticated, true);
     assert.ok(sessionRes.data.token && sessionRes.data.token.length > 20);
   });
+
+  it('accepts authorized admin email (gurukulclassestech@gmail.com) and rejects unauthorized email on admin login', async () => {
+    const okRes = await apiJson<{ ok: boolean; token: string }>('/api/auth/admin/login', {
+      method: 'POST',
+      body: { email: 'gurukulclassestech@gmail.com', passcode: 'RootPass#2026' },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.ok, true);
+    assert.ok(okRes.data.token);
+
+    const badEmailRes = await apiJson<{ error: string }>('/api/auth/admin/login', {
+      method: 'POST',
+      body: { email: 'unauthorized@example.com', passcode: 'RootPass#2026' },
+    });
+    assert.equal(badEmailRes.status, 401);
+  });
 });
+
