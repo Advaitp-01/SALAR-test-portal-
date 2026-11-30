@@ -13,7 +13,25 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, onSnapshot, setDoc, subscribeCloudAuthNeeded } from '../lib/tenantDb';
 import { DEFAULT_ROOT_ORG_ID, setActiveTenantOrgId } from '../lib/tenantDb';
-import { auth, db, googleAuthProvider, isAuthorizedAdminEmail, testFirestoreConnection } from '../lib/firebase';
+import {
+  auth,
+  db,
+  ensureLocalPersistence,
+  googleAuthProvider,
+  isAuthorizedAdminEmail,
+  PRIMARY_ADMIN_EMAIL,
+  testFirestoreConnection,
+} from '../lib/firebase';
+import {
+  clearLinkedCloudDeviceMeta,
+  getDeviceLabel,
+  getLinkedCloudDeviceMeta,
+  getOrCreateCloudDeviceId,
+  isAdminGateLocked,
+  saveLinkedCloudDeviceMeta,
+  setAdminGateLocked,
+  type LinkedCloudDeviceMeta,
+} from '../lib/cloudDeviceLink';
 import { buildDefaultFrontendConfig } from '../lib/gurukulData';
 import { DEFAULT_INSTITUTE_SETTINGS } from '../lib/portalService';
 import { salarApi } from '../lib/salarApi';
@@ -29,12 +47,18 @@ interface AuthContextValue {
   role: UserRole | null;
   adminGateToken: string | null;
   isAdminUnlocked: boolean;
+  isCloudDeviceConnected: boolean;
+  linkedCloudDevice: LinkedCloudDeviceMeta | null;
   cloudAuthNeeded: boolean;
   cloudLinkError: string;
   clearCloudLinkError: () => void;
   studentProfile: StudentProfile | null;
   settings: InstituteSettings;
   tenantContext: TenantContextResponse | null;
+  isReadOnly: boolean;
+  inGracePeriod: boolean;
+  graceDaysRemaining: number;
+  refreshTenantContext: () => Promise<TenantContextResponse | null>;
   isIsolatedTenant: boolean;
   tenantNotFound: boolean;
   authReady: boolean;
@@ -42,6 +66,7 @@ interface AuthContextValue {
   lastSyncedAt: Date;
   signInWithGoogle: (intendedRole: UserRole) => Promise<{ role: UserRole; error?: string }>;
   signInWithGoogleRedirectFallback: (intendedRole: UserRole) => Promise<void>;
+  unlockWithLinkedCloudDevice: () => Promise<{ ok: boolean; error?: string }>;
   signInStudentEmail: (email: string, password: string) => Promise<{ error?: string }>;
   registerStudentEmail: (params: {
     name: string;
@@ -54,7 +79,7 @@ interface AuthContextValue {
   }) => Promise<{ error?: string }>;
   resetPassword: (email: string) => Promise<{ error?: string }>;
   unlockAdminWithToken: (token: string) => void;
-  logout: () => Promise<void>;
+  logout: (options?: { unlinkDevice?: boolean }) => Promise<void>;
   refreshStudentProfile: () => Promise<void>;
 }
 
@@ -180,18 +205,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
   const [firebaseAuthChecked, setFirebaseAuthChecked] = useState(false);
   const [adminSessionChecked, setAdminSessionChecked] = useState(false);
+  const [isVerifiedCloudAdmin, setIsVerifiedCloudAdmin] = useState(false);
+  const [linkedCloudDevice, setLinkedCloudDevice] = useState<LinkedCloudDeviceMeta | null>(() =>
+    getLinkedCloudDeviceMeta()
+  );
   const [cloudAuthNeeded, setCloudAuthNeeded] = useState(false);
   const [cloudLinkError, setCloudLinkError] = useState('');
   const [syncStatus, setSyncStatus] = useState<'SYNCED' | 'SYNCING' | 'OFFLINE'>('SYNCING');
   const [lastSyncedAt, setLastSyncedAt] = useState<Date>(new Date());
 
   const activeOrgRef = useRef<string | null>(null);
-  const redirectCheckedRef = useRef(false);
+  const adminGateTokenRef = useRef<string | null>(null);
+  adminGateTokenRef.current = adminGateToken;
 
   const activeOrgId = tenantContext?.organizationId || DEFAULT_ROOT_ORG_ID;
   const isIsolatedTenant = Boolean(
     tenantContext?.found && tenantContext.organizationId && tenantContext.organizationId !== DEFAULT_ROOT_ORG_ID
   );
+  const isCloudDeviceConnected = isIsolatedTenant || isVerifiedCloudAdmin;
 
   const authReady = tenantResolved && firebaseAuthChecked && adminSessionChecked;
 
@@ -211,7 +242,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Listen for Firestore permission-denied events while passcode-unlocked
   useEffect(() => {
     return subscribeCloudAuthNeeded(() => {
-      if (!isIsolatedTenant && !auth.currentUser) {
+      const u = auth.currentUser;
+      const isPrimary = Boolean(u?.emailVerified && isAuthorizedAdminEmail(u.email));
+      if (!isIsolatedTenant && !isPrimary) {
         setCloudAuthNeeded(true);
       }
     });
@@ -287,28 +320,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [routeKey]);
 
-  // Periodically refresh tenantContext on window focus/visibility so trial extensions/conversions show live
+  const refreshTenantContext = async (): Promise<TenantContextResponse | null> => {
+    const pathClean = window.location.pathname.replace(/\/+$/, '') || '/';
+    if (pathClean === '/owner' || pathClean === '/owner/dashboard' || pathClean === '/pay') {
+      return null;
+    }
+    try {
+      const ctx = await salarApi.getTenantContext();
+      if (ctx?.found) {
+        setTenantContext(ctx);
+        setTenantNotFound(false);
+        return ctx;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Live Owner -> Client Portal synchronization (10s polling when visible + focus/visibility/manual sync event)
   useEffect(() => {
     const pathClean = window.location.pathname.replace(/\/+$/, '') || '/';
     if (pathClean === '/owner' || pathClean === '/owner/dashboard' || pathClean === '/pay') return;
-    let lastChecked = Date.now();
-    const refreshCtx = () => {
-      if (document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      if (now - lastChecked < 15000) return;
-      lastChecked = now;
-      salarApi
-        .getTenantContext()
-        .then((ctx) => {
-          if (ctx?.found) setTenantContext(ctx);
-        })
-        .catch(() => {});
+
+    const triggerSync = (force = false) => {
+      if (!force && document.visibilityState === 'hidden') return;
+      void refreshTenantContext();
     };
-    window.addEventListener('focus', refreshCtx);
-    document.addEventListener('visibilitychange', refreshCtx);
+
+    const onFocus = () => triggerSync(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') triggerSync(true);
+    };
+    const onManualSync = () => triggerSync(true);
+
+    const intervalId = window.setInterval(() => triggerSync(false), 10000);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('salar:portal-sync', onManualSync);
     return () => {
-      window.removeEventListener('focus', refreshCtx);
-      document.removeEventListener('visibilitychange', refreshCtx);
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('salar:portal-sync', onManualSync);
     };
   }, [routeKey]);
 
@@ -339,8 +393,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .then((data: { authenticated?: boolean; token?: string }) => {
         if (!active) return;
         if (data?.authenticated) {
-          setAdminGateToken(data.token || storedRootBearer || 'cookie-session');
+          const tok = data.token || storedRootBearer || 'cookie-session';
+          adminGateTokenRef.current = tok;
+          setAdminGateToken(tok);
           setRole('SUPER_ADMIN');
+          if (!isIsolatedTenant) {
+            setAdminGateLocked(false);
+          }
         } else if (!isIsolatedTenant && storedRootBearer) {
           try {
             window.sessionStorage.removeItem(ROOT_ADMIN_BEARER_KEY);
@@ -496,11 +555,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
-    const syncFirebaseAdminToServer = async (user: User) => {
+    const syncFirebaseAdminToServer = async (user: User, forceUnlock = false) => {
       try {
-        const existingBearer = window.sessionStorage.getItem(ROOT_ADMIN_BEARER_KEY) || '';
         const idToken = await user.getIdToken();
         if (!idToken) return;
+        const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
+        setLinkedCloudDevice(meta);
+
+        if (isAdminGateLocked() && !forceUnlock && !adminGateTokenRef.current) {
+          return;
+        }
+
+        const existingBearer = window.sessionStorage.getItem(ROOT_ADMIN_BEARER_KEY) || '';
         const resp = await fetch('/api/auth/admin/firebase-bridge', {
           method: 'POST',
           credentials: 'include',
@@ -508,7 +574,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             'Content-Type': 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
           },
-          body: JSON.stringify({ idToken }),
+          body: JSON.stringify({
+            idToken,
+            deviceId: meta.deviceId,
+            deviceLabel: meta.label,
+          }),
         });
         if (resp.ok) {
           const data = (await resp.json()) as { ok?: boolean; token?: string };
@@ -518,7 +588,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             } catch {
               // ignore
             }
-            if (!existingBearer) {
+            if (!existingBearer || forceUnlock) {
+              adminGateTokenRef.current = data.token;
               setAdminGateToken(data.token);
             }
             triggerAdminCbtRefresh();
@@ -529,18 +600,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     };
 
-    if (!redirectCheckedRef.current) {
-      redirectCheckedRef.current = true;
-      getRedirectResult(auth)
-        .then(async (cred) => {
-          let intendedRole: UserRole | null = null;
-          try {
-            intendedRole = window.sessionStorage.getItem(REDIRECT_ROLE_KEY) as UserRole | null;
-            window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
-          } catch {
-            // ignore
-          }
-          if (!cred?.user) return;
+    let active = true;
+    let unsub: (() => void) | null = null;
+
+    const initFirebaseAuth = async () => {
+      await ensureLocalPersistence();
+
+      try {
+        const cred = await getRedirectResult(auth);
+        let intendedRole: UserRole | null = null;
+        try {
+          intendedRole = window.sessionStorage.getItem(REDIRECT_ROLE_KEY) as UserRole | null;
+          window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
+        } catch {
+          // ignore
+        }
+        if (active && cred?.user) {
           const user = cred.user;
           const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
           let isAdminDoc = false;
@@ -557,69 +632,101 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setCloudLinkError(
               `Account ${user.email} does not hold Super Admin authorization. Sign in with gurukulclassestech@gmail.com.`
             );
-            return;
-          }
-          if (isPrimary || isAdminDoc) {
+          } else if (isPrimary || isAdminDoc) {
+            setAdminGateLocked(false);
+            setIsVerifiedCloudAdmin(true);
             setRole('SUPER_ADMIN');
             setCloudAuthNeeded(false);
             setCloudLinkError('');
+            const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
+            setLinkedCloudDevice(meta);
             if (isPrimary) {
-              void syncFirebaseAdminToServer(user);
+              void syncFirebaseAdminToServer(user, true);
             }
           }
-        })
-        .catch((err) => {
-          try {
-            window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
-          } catch {
-            // ignore
-          }
-          setCloudLinkError(mapFirebaseAuthError(err));
-        });
-    }
-
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (!user) {
-        setStudentProfile(null);
-        if (!adminGateToken) {
-          setRole(null);
-        }
-        setFirebaseAuthChecked(true);
-        return;
-      }
-
-      try {
-        const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
-        let isAdminDoc = false;
-        if (!isPrimary) {
-          try {
-            const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-            isAdminDoc = adminSnap.exists();
-          } catch {
-            isAdminDoc = false;
-          }
-        }
-
-        if (isPrimary || isAdminDoc) {
-          setRole('SUPER_ADMIN');
-          setCloudAuthNeeded(false);
-          setCloudLinkError('');
-          if (isPrimary) {
-            void syncFirebaseAdminToServer(user);
-          }
-        } else if (!adminGateToken) {
-          setRole('STUDENT');
-          await syncStudentDoc(user);
         }
       } catch (err) {
-        console.error('Auth state sync error:', err);
-      } finally {
-        setFirebaseAuthChecked(true);
+        try {
+          window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
+        } catch {
+          // ignore
+        }
+        if (active) setCloudLinkError(mapFirebaseAuthError(err));
       }
-    });
-    return () => unsub();
-  }, [tenantResolved, isIsolatedTenant, activeOrgId, adminGateToken]);
+
+      if (!active) return;
+
+      if (typeof auth.authStateReady === 'function') {
+        try {
+          await auth.authStateReady();
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!active) return;
+
+      unsub = onAuthStateChanged(auth, async (user) => {
+        if (!active) return;
+        setFirebaseUser(user);
+        if (!user) {
+          setIsVerifiedCloudAdmin(false);
+          setStudentProfile(null);
+          if (!adminGateTokenRef.current) {
+            setRole(null);
+          }
+          setFirebaseAuthChecked(true);
+          return;
+        }
+
+        try {
+          const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
+          let isAdminDoc = false;
+          if (!isPrimary) {
+            try {
+              const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+              isAdminDoc = adminSnap.exists();
+            } catch {
+              isAdminDoc = false;
+            }
+          }
+
+          if (isPrimary || isAdminDoc) {
+            setIsVerifiedCloudAdmin(true);
+            setCloudAuthNeeded(false);
+            setCloudLinkError('');
+            const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
+            setLinkedCloudDevice(meta);
+
+            const gateOpen = Boolean(adminGateTokenRef.current) || !isAdminGateLocked();
+            if (gateOpen) {
+              setAdminGateLocked(false);
+              setRole('SUPER_ADMIN');
+              if (isPrimary) {
+                void syncFirebaseAdminToServer(user, !adminGateTokenRef.current);
+              }
+            }
+          } else {
+            setIsVerifiedCloudAdmin(false);
+            if (!adminGateTokenRef.current) {
+              setRole('STUDENT');
+              await syncStudentDoc(user);
+            }
+          }
+        } catch (err) {
+          console.error('Auth state sync error:', err);
+        } finally {
+          if (active) setFirebaseAuthChecked(true);
+        }
+      });
+    };
+
+    void initFirebaseAuth();
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [tenantResolved, isIsolatedTenant, activeOrgId]);
 
   const mapFirebaseAuthError = (err: unknown): string => {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code || '') : '';
@@ -656,6 +763,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return msg;
   };
 
+  const linkServerBridgeForUser = async (user: User, forceUnlock = true) => {
+    const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
+    setLinkedCloudDevice(meta);
+    try {
+      const idToken = await user.getIdToken(true);
+      const resp = await fetch('/api/auth/admin/firebase-bridge', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({
+          idToken,
+          deviceId: meta.deviceId,
+          deviceLabel: meta.label,
+        }),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { token?: string };
+        if (data?.token) {
+          try {
+            window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, data.token);
+          } catch {
+            // ignore
+          }
+          if (forceUnlock || !adminGateTokenRef.current) {
+            adminGateTokenRef.current = data.token;
+            setAdminGateToken(data.token);
+          }
+          triggerAdminCbtRefresh();
+        }
+      }
+    } catch {
+      // non-blocking
+    }
+  };
+
   const signInWithGoogle = async (intendedRole: UserRole): Promise<{ role: UserRole; error?: string }> => {
     if (isIsolatedTenant) {
       return {
@@ -665,6 +807,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     setCloudLinkError('');
     try {
+      await ensureLocalPersistence();
       const cred = await signInWithPopup(auth, googleAuthProvider);
       const user = cred.user;
       const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
@@ -688,44 +831,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             error: errMsg,
           };
         }
+        setAdminGateLocked(false);
+        setIsVerifiedCloudAdmin(true);
         setRole('SUPER_ADMIN');
         setCloudAuthNeeded(false);
         setCloudLinkError('');
         if (isPrimary) {
-          try {
-            const idToken = await user.getIdToken();
-            const resp = await fetch('/api/auth/admin/firebase-bridge', {
-              method: 'POST',
-              credentials: 'include',
-              headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-              body: JSON.stringify({ idToken }),
-            });
-            if (resp.ok) {
-              const data = (await resp.json()) as { token?: string };
-              if (data?.token) {
-                try {
-                  window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, data.token);
-                } catch {
-                  // ignore
-                }
-                setAdminGateToken(data.token);
-                triggerAdminCbtRefresh();
-              }
-            }
-          } catch {
-            // non-blocking
-          }
+          await linkServerBridgeForUser(user, true);
         }
         return { role: 'SUPER_ADMIN' };
       }
 
       if (isPrimary || isAdminDoc) {
+        setAdminGateLocked(false);
+        setIsVerifiedCloudAdmin(true);
         setRole('SUPER_ADMIN');
         setCloudAuthNeeded(false);
         setCloudLinkError('');
+        if (isPrimary) {
+          await linkServerBridgeForUser(user, true);
+        }
         return { role: 'SUPER_ADMIN' };
       }
 
+      setIsVerifiedCloudAdmin(false);
       setRole('STUDENT');
       await syncStudentDoc(user);
       return { role: 'STUDENT' };
@@ -747,9 +876,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // ignore
     }
     try {
+      await ensureLocalPersistence();
       await signInWithRedirect(auth, googleAuthProvider);
     } catch (err: unknown) {
       setCloudLinkError(mapFirebaseAuthError(err));
+    }
+  };
+
+  const unlockWithLinkedCloudDevice = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (isIsolatedTenant) return { ok: false, error: 'Not supported on isolated tenant.' };
+    const u = auth.currentUser;
+    if (!u || !u.emailVerified || !isAuthorizedAdminEmail(u.email)) {
+      return { ok: false, error: 'Linked cloud account session expired. Click Sign in with Authorized Google Account once.' };
+    }
+    try {
+      setAdminGateLocked(false);
+      setIsVerifiedCloudAdmin(true);
+      setCloudAuthNeeded(false);
+      setCloudLinkError('');
+      setRole('SUPER_ADMIN');
+      await linkServerBridgeForUser(u, true);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err) };
     }
   };
 
@@ -855,18 +1004,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const unlockAdminWithToken = (token: string) => {
-    if (!isIsolatedTenant && token && token !== 'cookie-session') {
-      try {
-        window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, token);
-      } catch {
-        // ignore
+    if (!isIsolatedTenant) {
+      setAdminGateLocked(false);
+      if (token && token !== 'cookie-session') {
+        try {
+          window.sessionStorage.setItem(ROOT_ADMIN_BEARER_KEY, token);
+        } catch {
+          // ignore
+        }
       }
     }
+    adminGateTokenRef.current = token;
     setAdminGateToken(token);
     setRole('SUPER_ADMIN');
+
+    const cur = auth.currentUser;
+    if (!isIsolatedTenant && cur?.emailVerified && isAuthorizedAdminEmail(cur.email)) {
+      setIsVerifiedCloudAdmin(true);
+      setCloudAuthNeeded(false);
+      setCloudLinkError('');
+      void linkServerBridgeForUser(cur, false);
+    }
   };
 
-  const logout = async () => {
+  const logout = async (options?: { unlinkDevice?: boolean }) => {
+    const activeBearer = (() => {
+      try {
+        return window.sessionStorage.getItem(ROOT_ADMIN_BEARER_KEY) || adminGateTokenRef.current || '';
+      } catch {
+        return adminGateTokenRef.current || '';
+      }
+    })();
+
+    adminGateTokenRef.current = null;
     setAdminGateToken(null);
     setStudentProfile(null);
     setRole(null);
@@ -892,6 +1062,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    const currentUser = auth.currentUser;
+    const isAdminCloudUser = Boolean(
+      currentUser &&
+        (isVerifiedCloudAdmin || (currentUser.emailVerified && isAuthorizedAdminEmail(currentUser.email)))
+    );
+
+    if (options?.unlinkDevice) {
+      const devId = getOrCreateCloudDeviceId();
+      try {
+        await fetch('/api/auth/admin/device-unlink', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(activeBearer && activeBearer !== 'cookie-session'
+              ? { Authorization: `Bearer ${activeBearer}` }
+              : {}),
+          },
+          body: JSON.stringify({ deviceId: devId }),
+        });
+      } catch {
+        // ignore
+      }
+      clearLinkedCloudDeviceMeta();
+      setLinkedCloudDevice(null);
+      setAdminGateLocked(false);
+      setIsVerifiedCloudAdmin(false);
+      try {
+        await fetch('/api/auth/admin/logout', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+      } catch {
+        // ignore
+      }
+      if (currentUser) {
+        await signOut(auth);
+      }
+      return;
+    }
+
     try {
       await fetch('/api/auth/admin/logout', {
         method: 'POST',
@@ -901,7 +1114,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // Ignore network error on cookie cleanup
     }
-    if (auth.currentUser) {
+
+    // Preserve the device's linked Google Cloud session across normal Admin Exit/Lock!
+    if (isAdminCloudUser) {
+      setAdminGateLocked(true);
+      return;
+    }
+
+    if (currentUser) {
       await signOut(auth);
     }
   };
@@ -923,6 +1143,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const isAdminUnlocked = role === 'SUPER_ADMIN' || Boolean(adminGateToken);
+  const isReadOnly = Boolean(tenantContext?.readOnly);
+  const inGracePeriod = Boolean(tenantContext?.inGracePeriod);
+  const graceDaysRemaining = tenantContext?.graceDaysRemaining ?? 0;
 
   return (
     <AuthContext.Provider
@@ -931,12 +1154,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         role,
         adminGateToken,
         isAdminUnlocked,
+        isCloudDeviceConnected,
+        linkedCloudDevice,
         cloudAuthNeeded,
         cloudLinkError,
         clearCloudLinkError: () => setCloudLinkError(''),
         studentProfile,
         settings,
         tenantContext,
+        isReadOnly,
+        inGracePeriod,
+        graceDaysRemaining,
+        refreshTenantContext,
         isIsolatedTenant,
         tenantNotFound,
         authReady,
@@ -944,6 +1173,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         lastSyncedAt,
         signInWithGoogle,
         signInWithGoogleRedirectFallback,
+        unlockWithLinkedCloudDevice,
         signInStudentEmail,
         registerStudentEmail,
         resetPassword,

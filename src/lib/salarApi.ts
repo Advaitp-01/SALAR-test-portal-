@@ -1,5 +1,9 @@
 import type {
+  AccessEvaluation,
   BillingCycle,
+  ClientAccessPolicy,
+  ClientLoginEvent,
+  ClientPortalBillingSummary,
   DeploymentType,
   InfrastructureSnapshot,
   LicensePlan,
@@ -8,8 +12,11 @@ import type {
   ManualPaymentGatewayConfig,
   ManualPaymentMode,
   Organization,
+  OrganizationUser,
   OwnerAuthStatus,
   OwnerBootstrapData,
+  OwnerNotification,
+  PaymentReceiptData,
   PlanCode,
   PortalAllocation,
   PublicManualPaymentInfo,
@@ -17,10 +24,14 @@ import type {
   RestoreJob,
   SaasPaymentRecord,
   ScalingPolicy,
+  SubscriptionHistoryEntry,
   SubscriptionInvoice,
+  SubscriptionRecord,
+  SupportTicket,
   SystemSettings,
   TenantContextResponse,
   TenantDomain,
+  TrialHistoryEntry,
 } from '../types/salar';
 
 const OWNER_BEARER_KEY = 'salar_owner_bearer';
@@ -175,10 +186,60 @@ export const salarApi = {
     receiptUrl?: string;
     notes?: string;
   }) =>
-    apiRequest<{ payment: SaasPaymentRecord }>('/api/public/manual-payments/submit', {
+    apiRequest<{ payment: SaasPaymentRecord; invoice?: SubscriptionInvoice }>('/api/public/manual-payments/submit', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getPublicPortalBilling: (orgId?: string) => {
+    const params = new URLSearchParams(window.location.search || '');
+    if (orgId) params.set('org', orgId);
+    const p = window.location.pathname.replace(/\/+$/, '');
+    const pMatch = p.match(/^\/p\/([^/]+)(?:\/pay)?$/i);
+    if (pMatch && pMatch[1] && !params.has('slug') && !params.has('org')) {
+      params.set('slug', decodeURIComponent(pMatch[1]));
+    } else if ((p === '/test' || p === '/salar-test') && !params.has('slug') && !params.has('org')) {
+      params.set('slug', 'salar-test');
+    }
+    const qs = params.toString();
+    return apiRequest<ClientPortalBillingSummary>(`/api/public/portal-billing${qs ? `?${qs}` : ''}`);
+  },
+
+  getPublicPaymentReceipt: (paymentId: string, orgId?: string) => {
+    const params = new URLSearchParams(window.location.search || '');
+    if (orgId) params.set('org', orgId);
+    const p = window.location.pathname.replace(/\/+$/, '');
+    const pMatch = p.match(/^\/p\/([^/]+)(?:\/pay)?$/i);
+    if (pMatch && pMatch[1] && !params.has('slug') && !params.has('org')) {
+      params.set('slug', decodeURIComponent(pMatch[1]));
+    } else if ((p === '/test' || p === '/salar-test') && !params.has('slug') && !params.has('org')) {
+      params.set('slug', 'salar-test');
+    }
+    const qs = params.toString();
+    return apiRequest<{ receipt: PaymentReceiptData }>(
+      `/api/public/portal-billing/receipt/${encodeURIComponent(paymentId)}${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  submitSupportTicket: (payload: {
+    organizationId?: string;
+    submittedByEmail?: string;
+    submittedByName?: string;
+    category?: SupportTicket['category'];
+    priority?: SupportTicket['priority'];
+    subject: string;
+    message: string;
+  }) => {
+    const params = new URLSearchParams(window.location.search || '');
+    const p = window.location.pathname.replace(/\/+$/, '');
+    const pMatch = p.match(/^\/p\/([^/]+)(?:\/pay)?$/i);
+    if (pMatch && pMatch[1] && !params.has('slug')) params.set('slug', decodeURIComponent(pMatch[1]));
+    const qs = params.toString();
+    return apiRequest<{ supportTicket: SupportTicket }>(`/api/public/support-tickets${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 
   getAuthStatus: () => apiRequest<OwnerAuthStatus>('/api/owner/auth/status'),
 
@@ -287,6 +348,169 @@ export const salarApi = {
     apiRequest<{ organization: Organization }>(`/api/owner/organizations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  getOrganizationSummary: (id: string) =>
+    apiRequest<{
+      organization: Organization;
+      license: LicenseRecord | null;
+      subscription: SubscriptionRecord | null;
+      accessEvaluation: AccessEvaluation;
+      invoices: SubscriptionInvoice[];
+      payments: SaasPaymentRecord[];
+      subscriptionHistory: SubscriptionHistoryEntry[];
+      trialHistory: TrialHistoryEntry[];
+      loginActivity: ClientLoginEvent[];
+      supportTickets: SupportTicket[];
+      users: OrganizationUser[];
+      domains: TenantDomain[];
+      students: Array<{ id: string; uid: string; name: string; email: string; mobile?: string; origin?: string; status?: string }>;
+    }>(`/api/owner/organizations/${encodeURIComponent(id)}/summary`),
+
+  archiveOrganization: (id: string, reason?: string) =>
+    apiRequest<{ organization: Organization }>(`/api/owner/organizations/${encodeURIComponent(id)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  restoreOrganization: (id: string) =>
+    apiRequest<{ organization: Organization }>(`/api/owner/organizations/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+    }),
+
+  resetOrganizationPassword: (
+    id: string,
+    payload: { target: 'ADMIN' | 'STUDENT'; newPassword: string; studentIdentifier?: string }
+  ) =>
+    apiRequest<{ ok: boolean; message: string }>(
+      `/api/owner/organizations/${encodeURIComponent(id)}/reset-password`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  activateTrial: (
+    id: string,
+    payload: {
+      days?: number;
+      startDate?: string;
+      expirationDate?: string;
+      planCode?: PlanCode;
+      accessPolicy?: ClientAccessPolicy;
+      graceDays?: number;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{ organization: Organization; license: LicenseRecord; subscription: SubscriptionRecord }>(
+      `/api/owner/organizations/${encodeURIComponent(id)}/trial/activate`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  extendTrial: (id: string, payload: { days: number; notes?: string }) =>
+    apiRequest<{ organization: Organization; license: LicenseRecord; subscription: SubscriptionRecord }>(
+      `/api/owner/organizations/${encodeURIComponent(id)}/trial/extend`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  endTrialImmediately: (
+    id: string,
+    payload?: { accessPolicy?: ClientAccessPolicy; graceDays?: number; notes?: string }
+  ) =>
+    apiRequest<{ organization: Organization; license: LicenseRecord; subscription: SubscriptionRecord }>(
+      `/api/owner/organizations/${encodeURIComponent(id)}/trial/end`,
+      { method: 'POST', body: JSON.stringify(payload || {}) }
+    ),
+
+  convertTrialToPaid: (
+    id: string,
+    payload: {
+      planCode?: PlanCode;
+      billingCycle?: BillingCycle;
+      customPrice?: number | null;
+      days?: number;
+      startDate?: string;
+      expirationDate?: string;
+      generateInvoice?: boolean;
+      markPaid?: boolean;
+      paymentMode?: ManualPaymentMode;
+      utrOrReference?: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{
+      organization: Organization;
+      license: LicenseRecord;
+      subscription: SubscriptionRecord;
+      invoice?: SubscriptionInvoice;
+    }>(`/api/owner/organizations/${encodeURIComponent(id)}/trial/convert`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  setTrialPolicy: (
+    id: string,
+    payload: { accessPolicy: ClientAccessPolicy; graceDays?: number; notes?: string }
+  ) =>
+    apiRequest<{ organization: Organization; license: LicenseRecord; subscription: SubscriptionRecord }>(
+      `/api/owner/organizations/${encodeURIComponent(id)}/trial/policy`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  getSubscriptions: () =>
+    apiRequest<{ subscriptions: SubscriptionRecord[]; subscriptionHistory: SubscriptionHistoryEntry[] }>(
+      '/api/owner/subscriptions'
+    ),
+
+  createSubscription: (payload: {
+    organizationId: string;
+    planCode: PlanCode;
+    billingCycle: BillingCycle;
+    customPrice?: number | null;
+    extraDays?: number;
+    startDate?: string;
+    expirationDate?: string;
+    autoRenew?: boolean;
+    reason?: string;
+    generateInvoice?: boolean;
+  }) =>
+    apiRequest<{
+      organization: Organization;
+      subscription: SubscriptionRecord;
+      license: LicenseRecord;
+      invoice?: SubscriptionInvoice;
+    }>('/api/owner/subscriptions', { method: 'POST', body: JSON.stringify(payload) }),
+
+  subscriptionAction: (
+    organizationId: string,
+    action:
+      | 'activate'
+      | 'upgrade'
+      | 'downgrade'
+      | 'extend'
+      | 'renew'
+      | 'cancel'
+      | 'suspend'
+      | 'reactivate'
+      | 'update-expiry'
+      | 'assign-plan',
+    payload?: {
+      planCode?: PlanCode;
+      billingCycle?: BillingCycle;
+      customPrice?: number | null;
+      extraDays?: number;
+      startDate?: string;
+      expirationDate?: string;
+      autoRenew?: boolean;
+      reason?: string;
+      generateInvoice?: boolean;
+    }
+  ) =>
+    apiRequest<{
+      organization: Organization;
+      subscription: SubscriptionRecord;
+      license: LicenseRecord;
+      invoice?: SubscriptionInvoice;
+    }>(`/api/owner/subscriptions/${encodeURIComponent(organizationId)}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
     }),
 
   deleteOrganization: (id: string, options?: { createBackup?: boolean }) =>
@@ -470,37 +694,73 @@ export const salarApi = {
       { method: 'PATCH', body: JSON.stringify(payload) }
     ),
 
+  getPayments: (filters?: { organizationId?: string; status?: string; search?: string }) => {
+    const params = new URLSearchParams();
+    if (filters?.organizationId) params.set('organizationId', filters.organizationId);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.search) params.set('search', filters.search);
+    const qs = params.toString();
+    return apiRequest<{ payments: SaasPaymentRecord[] }>(`/api/owner/billing/payments${qs ? `?${qs}` : ''}`);
+  },
+
   recordManualPayment: (payload: {
-    invoiceId: string;
+    invoiceId?: string;
+    organizationId?: string;
+    amount?: number;
     paymentMode: ManualPaymentMode;
     utrOrReference: string;
     payerName?: string;
     paidDate?: string;
     receiptUrl?: string;
     notes?: string;
+    status?: SaasPaymentRecord['status'];
     approveImmediately?: boolean;
+    extendSubscription?: boolean;
   }) =>
-    apiRequest<{ payment: SaasPaymentRecord; invoice: SubscriptionInvoice }>(
+    apiRequest<{ payment: SaasPaymentRecord; invoice: SubscriptionInvoice; subscription?: SubscriptionRecord }>(
       '/api/owner/billing/payments/manual',
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
-  approvePayment: (id: string) =>
-    apiRequest<{ payment: SaasPaymentRecord; invoice?: SubscriptionInvoice }>(
+  updatePayment: (
+    id: string,
+    payload: {
+      status?: SaasPaymentRecord['status'];
+      paymentMode?: ManualPaymentMode;
+      utrOrReference?: string;
+      paidDate?: string;
+      payerName?: string;
+      amount?: number;
+      notes?: string;
+      reason?: string;
+      recalculateValidity?: boolean;
+    }
+  ) =>
+    apiRequest<{ payment: SaasPaymentRecord; invoice?: SubscriptionInvoice; subscription?: SubscriptionRecord }>(
+      `/api/owner/billing/payments/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+
+  getPaymentReceipt: (id: string) =>
+    apiRequest<{ receipt: PaymentReceiptData }>(`/api/owner/billing/payments/${encodeURIComponent(id)}/receipt`),
+
+  approvePayment: (id: string, reason?: string) =>
+    apiRequest<{ payment: SaasPaymentRecord; invoice?: SubscriptionInvoice; subscription?: SubscriptionRecord }>(
       `/api/owner/billing/payments/${encodeURIComponent(id)}/approve`,
-      { method: 'POST' }
+      { method: 'POST', body: JSON.stringify({ reason }) }
     ),
 
   rejectPayment: (id: string, reason: string) =>
-    apiRequest<{ payment: SaasPaymentRecord }>(
+    apiRequest<{ payment: SaasPaymentRecord; invoice?: SubscriptionInvoice }>(
       `/api/owner/billing/payments/${encodeURIComponent(id)}/reject`,
       { method: 'POST', body: JSON.stringify({ reason }) }
     ),
 
-  refundPayment: (id: string) =>
-    apiRequest<{ payment: SaasPaymentRecord }>(`/api/owner/billing/payments/${encodeURIComponent(id)}/refund`, {
-      method: 'POST',
-    }),
+  refundPayment: (id: string, reason?: string) =>
+    apiRequest<{ payment: SaasPaymentRecord; invoice?: SubscriptionInvoice; subscription?: SubscriptionRecord }>(
+      `/api/owner/billing/payments/${encodeURIComponent(id)}/refund`,
+      { method: 'POST', body: JSON.stringify({ reason }) }
+    ),
 
   getLiveInfrastructure: () =>
     apiRequest<{ infrastructure: InfrastructureSnapshot }>('/api/owner/infrastructure/live'),
@@ -593,6 +853,63 @@ export const salarApi = {
   markNotificationRead: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/owner/notifications/${encodeURIComponent(id)}/read`, {
       method: 'POST',
+    }),
+
+  markAllNotificationsRead: () =>
+    apiRequest<{ ok: boolean }>('/api/owner/notifications/read-all', { method: 'POST' }),
+
+  createOwnerNotification: (payload: {
+    title: string;
+    message: string;
+    severity?: 'INFO' | 'WARNING' | 'CRITICAL';
+    category?: string;
+  }) =>
+    apiRequest<{ notification: OwnerNotification }>('/api/owner/notifications', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getSupportTickets: (filters?: { organizationId?: string; status?: string }) => {
+    const params = new URLSearchParams();
+    if (filters?.organizationId) params.set('organizationId', filters.organizationId);
+    if (filters?.status) params.set('status', filters.status);
+    const qs = params.toString();
+    return apiRequest<{ supportTickets: SupportTicket[] }>(`/api/owner/support-tickets${qs ? `?${qs}` : ''}`);
+  },
+
+  updateSupportTicket: (
+    id: string,
+    payload: {
+      status?: SupportTicket['status'];
+      priority?: SupportTicket['priority'];
+      ownerReply?: string;
+    }
+  ) =>
+    apiRequest<{ supportTicket: SupportTicket }>(`/api/owner/support-tickets/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  getUsersAccess: () =>
+    apiRequest<{
+      organizationUsers: OrganizationUser[];
+      ownerUsers: Array<{
+        id: string;
+        username: string;
+        displayName: string;
+        email: string;
+        role: string;
+        mfaEnabled: boolean;
+        lastLoginAt?: string;
+        createdAt: string;
+      }>;
+      clientLoginLogs: ClientLoginEvent[];
+    }>('/api/owner/users'),
+
+  toggleOrgUserStatus: (id: string, status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED') =>
+    apiRequest<{ organizationUser: OrganizationUser }>(`/api/owner/users/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
     }),
 
   updateSettings: (payload: Partial<SystemSettings>) =>

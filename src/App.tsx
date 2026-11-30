@@ -4,7 +4,7 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import { collection, doc, getDoc, getDocs, query, where } from './lib/tenantDb';
-import { Clock, FileText, Play, ShieldAlert } from 'lucide-react';
+import { Clock, FileText, Play, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { db } from './lib/firebase';
 import { salarApi } from './lib/salarApi';
@@ -26,6 +26,7 @@ import { NotificationsView } from './components/admin/NotificationsView';
 import { ResultsView } from './components/admin/ResultsView';
 import { EvaluationView } from './components/admin/EvaluationView';
 import { PaymentsView } from './components/admin/PaymentsView';
+import { SubscriptionBillingView } from './components/admin/SubscriptionBillingView';
 import { CoursesView } from './components/admin/CoursesView';
 import { TestSeriesView } from './components/admin/TestSeriesView';
 import { SettingsView } from './components/admin/SettingsView';
@@ -47,7 +48,7 @@ function normalizePath(pathname: string): string {
 }
 
 const PortalShell: React.FC = () => {
-  const { authReady, role, isAdminUnlocked, firebaseUser, settings, tenantContext, isIsolatedTenant, tenantNotFound } = useAuth();
+  const { authReady, role, isAdminUnlocked, firebaseUser, settings, tenantContext, refreshTenantContext, isIsolatedTenant, tenantNotFound } = useAuth();
   const [pathname, setPathname] = useState<string>(() => normalizePath(window.location.pathname));
   const [ownerAuthChecked, setOwnerAuthChecked] = useState(false);
   const [ownerAuthenticated, setOwnerAuthenticated] = useState(false);
@@ -314,22 +315,23 @@ const PortalShell: React.FC = () => {
           <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto">
             <ShieldAlert className="w-6 h-6" />
           </div>
-          <h1 className="font-display font-bold text-lg text-[#0F172A]">Portal License Suspended</h1>
+          <h1 className="font-display font-bold text-lg text-[#0F172A]">Portal Access Restricted</h1>
           <p className="text-xs text-slate-600 leading-relaxed">{tenantContext.blockReason}</p>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
             <button
               type="button"
-              onClick={() => navigateTo(portalHome)}
-              className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50"
+              onClick={() => void refreshTenantContext()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50"
             >
-              Return Home
+              <RefreshCw className="w-3.5 h-3.5 text-[#0032A0]" />
+              Re-check Portal Status
             </button>
             <button
               type="button"
               onClick={() => navigateTo(payPath)}
               className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
             >
-              Submit Subscription Payment
+              Submit Payment / Support
             </button>
           </div>
         </div>
@@ -364,6 +366,7 @@ const PortalShell: React.FC = () => {
           {adminModule === 'results' && <ResultsView />}
           {adminModule === 'evaluation' && <EvaluationView />}
           {adminModule === 'payments' && <PaymentsView />}
+          {adminModule === 'subscription' && <SubscriptionBillingView />}
           {adminModule === 'courses' && <CoursesView />}
           {adminModule === 'test-series' && <TestSeriesView />}
           {adminModule === 'settings' && <SettingsView />}

@@ -1,0 +1,779 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type http from 'node:http';
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'salar-platform-test-'));
+const tempDataDir = path.join(tempRoot, 'data');
+const tempUploadsDir = path.join(tempRoot, 'uploads');
+fs.mkdirSync(tempDataDir, { recursive: true });
+fs.mkdirSync(tempUploadsDir, { recursive: true });
+
+process.env.SALAR_DATA_DIR = tempDataDir;
+process.env.SALAR_UPLOADS_DIR = tempUploadsDir;
+process.env.OWNER_USERNAME = 'testowner';
+process.env.OWNER_PASSWORD = 'OwnerPassword!2026';
+
+let server: http.Server;
+let baseUrl = '';
+let ownerToken = '';
+
+async function apiJson<T = Record<string, unknown>>(
+  route: string,
+  options: {
+    method?: string;
+    token?: string;
+    body?: unknown;
+  } = {}
+): Promise<{ status: number; data: T }> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (options.token) {
+    headers['Authorization'] = `Bearer ${options.token}`;
+  }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const resp = await fetch(`${baseUrl}${route}`, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const text = await resp.text();
+  let parsed: unknown = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = { raw: text };
+  }
+  return { status: resp.status, data: parsed as T };
+}
+
+async function createIsolatedClient(name: string, email: string, planCode = 'STARTER', billingCycle = 'MONTHLY') {
+  const allocRes = await apiJson<{ allocation: { id: string } }>('/api/owner/allocations', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      name: `${name} Allocation`,
+      deploymentType: 'SHARED_MULTI_TENANT',
+      capacityStudents: 500,
+      capacityExams: 100,
+    },
+  });
+  assert.equal(allocRes.status, 200);
+
+  const orgRes = await apiJson<{
+    organization: { id: string; portalSlug: string; instituteName: string; tenantId: string; planCode: string };
+    license: { id: string; licenseKey: string };
+  }>('/api/owner/organizations', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      instituteName: name,
+      contactPerson: `${name} Director`,
+      email,
+      mobile: '9876543210',
+      planCode,
+      billingCycle,
+      portalAllocationId: allocRes.data.allocation.id,
+      initialAdminPasscode: 'InitialPass#123',
+    },
+  });
+  assert.equal(orgRes.status, 201);
+  return orgRes.data;
+}
+
+describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () => {
+  let clientAId = '';
+  let clientASlug = '';
+  let clientAAdminToken = '';
+  let clientAStudentToken = '';
+  let clientAStudentUid = '';
+
+  let clientBId = '';
+  let clientBAdminToken = '';
+
+  before(async () => {
+    const { createApiApp } = await import('../server/appFactory.ts');
+    const app = createApiApp();
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (addr && typeof addr === 'object') {
+          baseUrl = `http://127.0.0.1:${addr.port}`;
+        }
+        resolve();
+      });
+    });
+
+    const loginRes = await apiJson<{ ok: boolean; token: string }>('/api/owner/auth/login', {
+      method: 'POST',
+      body: {
+        username: process.env.OWNER_USERNAME,
+        password: process.env.OWNER_PASSWORD,
+      },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.data.ok, true);
+    assert.ok(loginRes.data.token);
+    ownerToken = loginRes.data.token;
+
+    const orgA = await createIsolatedClient('Apex Quantum Academy', 'admin@apexquantum.in', 'STARTER', 'MONTHLY');
+    clientAId = orgA.organization.id;
+    clientASlug = orgA.organization.portalSlug;
+
+    const orgB = await createIsolatedClient('Zenith Medical Prep', 'admin@zenithmed.in', 'PRO', 'MONTHLY');
+    clientBId = orgB.organization.id;
+
+    // Login Client A Admin & register a Student in Client A
+    const adminLoginA = await apiJson<{ ok: boolean; token: string }>(`/api/tenant/${clientAId}/auth/admin/login`, {
+      method: 'POST',
+      body: { email: 'admin@apexquantum.in', passcode: 'InitialPass#123' },
+    });
+    assert.equal(adminLoginA.status, 200);
+    clientAAdminToken = adminLoginA.data.token;
+
+    const stuRegA = await apiJson<{ ok: boolean; token: string; student: { uid: string; email: string } }>(
+      `/api/tenant/${clientAId}/auth/student/register`,
+      {
+        method: 'POST',
+        body: {
+          name: 'Aarav Sharma',
+          email: 'aarav@apexquantum.in',
+          password: 'StudentPass#123',
+          mobile: '9123456789',
+          classLevel: 'Class 12th',
+          targetExam: 'JEE Main',
+        },
+      }
+    );
+    assert.equal(stuRegA.status, 201);
+    clientAStudentToken = stuRegA.data.token;
+    clientAStudentUid = stuRegA.data.student.uid;
+
+    // Login Client B Admin
+    const adminLoginB = await apiJson<{ ok: boolean; token: string }>(`/api/tenant/${clientBId}/auth/admin/login`, {
+      method: 'POST',
+      body: { email: 'admin@zenithmed.in', passcode: 'InitialPass#123' },
+    });
+    assert.equal(adminLoginB.status, 200);
+    clientBAdminToken = adminLoginB.data.token;
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('1. Owner records partial/full manual payment & updates status -> Client Portal syncs & preserves manual vs gateway distinction', async () => {
+    const summaryBefore = await apiJson<{
+      invoices: Array<{ id: string; totalAmount: number; balanceDue?: number; status: string }>;
+    }>(`/api/owner/organizations/${clientAId}/summary`, { token: ownerToken });
+    assert.equal(summaryBefore.status, 200);
+    const inv = summaryBefore.data.invoices[0];
+    assert.ok(inv);
+    assert.equal(inv.status, 'PENDING');
+
+    const halfAmount = Math.floor(inv.totalAmount / 2);
+    const part1 = await apiJson<{
+      payment: { id: string; verificationSource: string; signatureVerified: boolean; partialPayment: boolean; receiptNumber: string };
+      invoice: { status: string; paidAmount: number; balanceDue: number };
+    }>('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientAId,
+        amount: halfAmount,
+        paymentMode: 'UPI',
+        utrOrReference: 'UTR-APEX-PART-001',
+        payerName: 'Apex Quantum Director',
+        status: 'VERIFIED',
+      },
+    });
+    assert.equal(part1.status, 200);
+    assert.equal(part1.data.invoice.status, 'PARTIAL');
+    assert.equal(part1.data.payment.verificationSource, 'MANUAL_OWNER');
+    assert.equal(part1.data.payment.signatureVerified, false);
+    assert.equal(part1.data.payment.partialPayment, true);
+    assert.ok(part1.data.payment.receiptNumber);
+
+    const remaining = part1.data.invoice.balanceDue;
+    const part2 = await apiJson<{
+      payment: { id: string; verificationSource: string; signatureVerified: boolean };
+      invoice: { status: string; balanceDue: number };
+    }>('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientAId,
+        amount: remaining,
+        paymentMode: 'BANK_TRANSFER',
+        utrOrReference: 'NEFT-APEX-FINAL-002',
+        payerName: 'Apex Quantum Director',
+        status: 'VERIFIED',
+      },
+    });
+    assert.equal(part2.status, 200);
+    assert.equal(part2.data.invoice.status, 'PAID');
+    assert.equal(part2.data.invoice.balanceDue, 0);
+    assert.equal(part2.data.payment.verificationSource, 'MANUAL_OWNER');
+    assert.equal(part2.data.payment.signatureVerified, false);
+
+    // Official receipt reflects manual recording (not gateway verified)
+    const rcptRes = await apiJson<{
+      receipt: { verificationSource: string; verificationLabel: string; amount: number; receiptNumber: string };
+    }>(`/api/public/portal-billing/receipt/${part1.data.payment.id}?slug=${clientASlug}`);
+    assert.equal(rcptRes.status, 200);
+    assert.equal(rcptRes.data.receipt.verificationSource, 'MANUAL_OWNER');
+    assert.match(rcptRes.data.receipt.verificationLabel, /Manually Recorded/i);
+
+    // Client portal billing summary immediately reflects PAID invoice and 0 pending balance
+    const billingRes = await apiJson<{
+      tenantContext: { pendingBalance: number; status: string };
+      invoices: Array<{ id: string; status: string; balanceDue: number }>;
+      payments: Array<{ id: string; status: string; verificationSource: string }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    assert.equal(billingRes.status, 200);
+    assert.equal(billingRes.data.tenantContext.pendingBalance, 0);
+    assert.equal(billingRes.data.invoices.find((i) => i.id === inv.id)?.status, 'PAID');
+    assert.equal(billingRes.data.payments.length, 2);
+
+    // Update payment status to REFUNDED and restore back to VERIFIED
+    const refundRes = await apiJson<{
+      payment: { status: string };
+      invoice: { status: string; balanceDue: number };
+    }>(`/api/owner/billing/payments/${part2.data.payment.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'REFUNDED', reason: 'Duplicate NEFT test reversal' },
+    });
+    assert.equal(refundRes.status, 200);
+    assert.equal(refundRes.data.payment.status, 'REFUNDED');
+    assert.equal(refundRes.data.invoice.status, 'PARTIAL');
+
+    const reverifyRes = await apiJson<{
+      payment: { status: string };
+      invoice: { status: string; balanceDue: number };
+    }>(`/api/owner/billing/payments/${part2.data.payment.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'VERIFIED', reason: 'Settled back in bank account' },
+    });
+    assert.equal(reverifyRes.status, 200);
+    assert.equal(reverifyRes.data.invoice.status, 'PAID');
+    assert.equal(reverifyRes.data.invoice.balanceDue, 0);
+  });
+
+  it('2. Owner activates trial -> Client Portal shows trial badge, active status & exact days remaining', async () => {
+    const actRes = await apiJson<{
+      organization: { billingCycle: string; status: string };
+      license: { billingCycle: string; status: string };
+    }>(`/api/owner/organizations/${clientAId}/trial/activate`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { days: 14, accessPolicy: 'BLOCK_ALL', notes: '14-day evaluation trial' },
+    });
+    assert.equal(actRes.status, 200);
+    assert.equal(actRes.data.organization.billingCycle, 'TRIAL');
+    assert.equal(actRes.data.license.status, 'ACTIVE');
+
+    const ctx = await apiJson<{
+      isTrial: boolean;
+      trialDaysRemaining: number;
+      licenseStatus: string;
+      accessBlocked: boolean;
+    }>(`/api/public/tenant-context?slug=${clientASlug}`);
+    assert.equal(ctx.status, 200);
+    assert.equal(ctx.data.isTrial, true);
+    assert.equal(ctx.data.licenseStatus, 'ACTIVE');
+    assert.equal(ctx.data.accessBlocked, false);
+    assert.ok(ctx.data.trialDaysRemaining >= 13 && ctx.data.trialDaysRemaining <= 15);
+  });
+
+  it('3. Owner extends trial -> expiry & remaining days increment immediately in Client Portal', async () => {
+    const extRes = await apiJson<{
+      license: { expirationDate: string };
+    }>(`/api/owner/organizations/${clientAId}/trial/extend`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { days: 10, notes: 'Extended by 10 days' },
+    });
+    assert.equal(extRes.status, 200);
+
+    const ctx = await apiJson<{
+      isTrial: boolean;
+      trialDaysRemaining: number;
+      licenseExpirationDate: string;
+    }>(`/api/public/tenant-context?slug=${clientASlug}`);
+    assert.equal(ctx.status, 200);
+    assert.equal(ctx.data.isTrial, true);
+    assert.equal(ctx.data.licenseExpirationDate, extRes.data.license.expirationDate);
+    assert.ok(ctx.data.trialDaysRemaining >= 23 && ctx.data.trialDaysRemaining <= 25);
+  });
+
+  it('4. Owner expires trial immediately -> backend enforces BLOCK_ALL, READ_ONLY, and GRACE_PERIOD policies', async () => {
+    // 4a. BLOCK_ALL policy -> blocks read and write APIs
+    const endBlockRes = await apiJson(`/api/owner/organizations/${clientAId}/trial/end`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { accessPolicy: 'BLOCK_ALL', notes: 'Trial ended under BLOCK_ALL' },
+    });
+    assert.equal(endBlockRes.status, 200);
+
+    const ctxBlock = await apiJson<{ accessBlocked: boolean; accessMode: string; licenseStatus: string }>(
+      `/api/public/tenant-context?slug=${clientASlug}`
+    );
+    assert.equal(ctxBlock.data.accessBlocked, true);
+    assert.equal(ctxBlock.data.accessMode, 'BLOCKED');
+    assert.equal(ctxBlock.data.licenseStatus, 'EXPIRED');
+
+    const blockedQuery = await apiJson(`/api/tenant/${clientAId}/db/query`, {
+      method: 'POST',
+      token: clientAAdminToken,
+      body: { collectionPath: 'exams' },
+    });
+    assert.equal(blockedQuery.status, 403);
+
+    // 4b. READ_ONLY policy -> allows queries (200), blocks writes (403)
+    const policyRoRes = await apiJson(`/api/owner/organizations/${clientAId}/trial/policy`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { accessPolicy: 'READ_ONLY' },
+    });
+    assert.equal(policyRoRes.status, 200);
+
+    const ctxRo = await apiJson<{ accessBlocked: boolean; readOnly: boolean; accessMode: string }>(
+      `/api/public/tenant-context?slug=${clientASlug}`
+    );
+    assert.equal(ctxRo.data.accessBlocked, false);
+    assert.equal(ctxRo.data.readOnly, true);
+    assert.equal(ctxRo.data.accessMode, 'READ_ONLY');
+
+    const allowedRead = await apiJson(`/api/tenant/${clientAId}/db/query`, {
+      method: 'POST',
+      token: clientAAdminToken,
+      body: { collectionPath: 'exams' },
+    });
+    assert.equal(allowedRead.status, 200);
+
+    const blockedWrite = await apiJson(`/api/tenant/${clientAId}/db/doc/set`, {
+      method: 'POST',
+      token: clientAAdminToken,
+      body: { collectionPath: 'settings', docId: 'institute', data: { instituteName: 'Should Fail' } },
+    });
+    assert.equal(blockedWrite.status, 403);
+
+    // 4c. GRACE_PERIOD policy -> sets GRACE_PERIOD state and permits writes
+    const policyGraceRes = await apiJson(`/api/owner/organizations/${clientAId}/trial/policy`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { accessPolicy: 'GRACE_PERIOD', graceDays: 5 },
+    });
+    assert.equal(policyGraceRes.status, 200);
+
+    const ctxGrace = await apiJson<{ accessBlocked: boolean; inGracePeriod: boolean; graceDaysRemaining: number; accessMode: string }>(
+      `/api/public/tenant-context?slug=${clientASlug}`
+    );
+    assert.equal(ctxGrace.data.accessBlocked, false);
+    assert.equal(ctxGrace.data.inGracePeriod, true);
+    assert.equal(ctxGrace.data.accessMode, 'GRACE_PERIOD');
+    assert.ok(ctxGrace.data.graceDaysRemaining >= 4);
+
+    const allowedWriteInGrace = await apiJson(`/api/tenant/${clientAId}/db/doc/set`, {
+      method: 'POST',
+      token: clientAAdminToken,
+      body: { collectionPath: 'settings', docId: 'institute', data: { instituteName: 'Apex Quantum Updated' }, merge: true },
+    });
+    assert.equal(allowedWriteInGrace.status, 200);
+
+    // Convert trial back to active paid MONTHLY plan for downstream tests
+    const convRes = await apiJson(`/api/owner/organizations/${clientAId}/trial/convert`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { planCode: 'STARTER', billingCycle: 'MONTHLY', markPaid: true, utrOrReference: 'CONV-APEX-101' },
+    });
+    assert.equal(convRes.status, 200);
+  });
+
+  it('5. Owner upgrades subscription -> Client Portal plan, limits & subscription history reflect immediately', async () => {
+    const upRes = await apiJson<{
+      organization: { planCode: string; studentCapacity: number };
+      subscription: { planCode: string; status: string };
+    }>(`/api/owner/subscriptions/${clientAId}/upgrade`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { planCode: 'ENTERPRISE', billingCycle: 'YEARLY', reason: 'Client upgraded to annual Enterprise' },
+    });
+    assert.equal(upRes.status, 200);
+    assert.equal(upRes.data.organization.planCode, 'ENTERPRISE');
+    assert.equal(upRes.data.subscription.status, 'ACTIVE');
+
+    const portalBilling = await apiJson<{
+      tenantContext: { planCode: string; billingCycle: string; isTrial: boolean; accessMode: string };
+      subscriptionHistory: Array<{ action: string; toPlanCode?: string }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    assert.equal(portalBilling.status, 200);
+    assert.equal(portalBilling.data.tenantContext.planCode, 'ENTERPRISE');
+    assert.equal(portalBilling.data.tenantContext.billingCycle, 'YEARLY');
+    assert.equal(portalBilling.data.tenantContext.isTrial, false);
+    assert.equal(portalBilling.data.tenantContext.accessMode, 'FULL');
+    assert.ok(portalBilling.data.subscriptionHistory.some((h) => h.action === 'UPGRADED' && h.toPlanCode === 'ENTERPRISE'));
+  });
+
+  it('6. Owner cancels subscription -> Client Portal blocked cleanly and denied on tenant endpoints', async () => {
+    const cancelRes = await apiJson(`/api/owner/subscriptions/${clientAId}/cancel`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { reason: 'Client requested cancellation' },
+    });
+    assert.equal(cancelRes.status, 200);
+
+    const ctx = await apiJson<{ accessBlocked: boolean; subscriptionStatus: string; accessMode: string }>(
+      `/api/public/tenant-context?slug=${clientASlug}`
+    );
+    assert.equal(ctx.status, 200);
+    assert.equal(ctx.data.accessBlocked, true);
+    assert.equal(ctx.data.subscriptionStatus, 'CANCELLED');
+    assert.equal(ctx.data.accessMode, 'BLOCKED');
+
+    const dbTry = await apiJson(`/api/tenant/${clientAId}/db/query`, {
+      method: 'POST',
+      token: clientAAdminToken,
+      body: { collectionPath: 'exams' },
+    });
+    assert.equal(dbTry.status, 403);
+
+    // Reactivate subscription
+    const reactRes = await apiJson(`/api/owner/subscriptions/${clientAId}/reactivate`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { reason: 'Re-enabled after renewal confirmation' },
+    });
+    assert.equal(reactRes.status, 200);
+  });
+
+  it('7. Owner suspends and reactivates client -> access blocked while suspended and restored upon reactivation', async () => {
+    const suspRes = await apiJson(`/api/owner/organizations/${clientAId}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'SUSPENDED', suspendReason: 'Compliance verification hold' },
+    });
+    assert.equal(suspRes.status, 200);
+
+    const ctxSusp = await apiJson<{ accessBlocked: boolean; status: string }>(`/api/public/tenant-context?slug=${clientASlug}`);
+    assert.equal(ctxSusp.data.accessBlocked, true);
+    assert.equal(ctxSusp.data.status, 'SUSPENDED');
+
+    const blockedStuLogin = await apiJson(`/api/tenant/${clientAId}/auth/student/login`, {
+      method: 'POST',
+      body: { email: 'aarav@apexquantum.in', password: 'StudentPass#123' },
+    });
+    assert.equal(blockedStuLogin.status, 403);
+
+    const actRes = await apiJson(`/api/owner/organizations/${clientAId}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'ACTIVE' },
+    });
+    assert.equal(actRes.status, 200);
+
+    const ctxActive = await apiJson<{ accessBlocked: boolean; status: string }>(`/api/public/tenant-context?slug=${clientASlug}`);
+    assert.equal(ctxActive.data.accessBlocked, false);
+    assert.equal(ctxActive.data.status, 'ACTIVE');
+  });
+
+  it('8. Owner edits client, resets Client Admin & Student passwords, archives & restores client safely', async () => {
+    // Edit profile
+    const editRes = await apiJson<{ organization: { instituteName: string; city: string } }>(
+      `/api/owner/organizations/${clientAId}`,
+      {
+        method: 'PATCH',
+        token: ownerToken,
+        body: { instituteName: 'Apex Quantum Institute Pvt Ltd', city: 'Pune' },
+      }
+    );
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.data.organization.instituteName, 'Apex Quantum Institute Pvt Ltd');
+
+    // Reset Admin passcode
+    const resetAdminRes = await apiJson(`/api/owner/organizations/${clientAId}/reset-password`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { target: 'ADMIN', newPassword: 'NewAdminPass#999' },
+    });
+    assert.equal(resetAdminRes.status, 200);
+
+    const oldAdminFail = await apiJson(`/api/tenant/${clientAId}/auth/admin/login`, {
+      method: 'POST',
+      body: { email: 'admin@apexquantum.in', passcode: 'InitialPass#123' },
+    });
+    assert.equal(oldAdminFail.status, 401);
+
+    const newAdminOk = await apiJson<{ token: string }>(`/api/tenant/${clientAId}/auth/admin/login`, {
+      method: 'POST',
+      body: { email: 'admin@apexquantum.in', passcode: 'NewAdminPass#999' },
+    });
+    assert.equal(newAdminOk.status, 200);
+    clientAAdminToken = newAdminOk.data.token;
+
+    // Reset Student password
+    const resetStuRes = await apiJson(`/api/owner/organizations/${clientAId}/reset-password`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { target: 'STUDENT', studentIdentifier: 'aarav@apexquantum.in', newPassword: 'NewStuPass#777' },
+    });
+    assert.equal(resetStuRes.status, 200);
+
+    const oldStuFail = await apiJson(`/api/tenant/${clientAId}/auth/student/login`, {
+      method: 'POST',
+      body: { email: 'aarav@apexquantum.in', password: 'StudentPass#123' },
+    });
+    assert.equal(oldStuFail.status, 401);
+
+    const newStuOk = await apiJson<{ token: string }>(`/api/tenant/${clientAId}/auth/student/login`, {
+      method: 'POST',
+      body: { email: 'aarav@apexquantum.in', password: 'NewStuPass#777' },
+    });
+    assert.equal(newStuOk.status, 200);
+    clientAStudentToken = newStuOk.data.token;
+
+    // Archive & Restore client
+    const archRes = await apiJson<{ organization: { status: string } }>(`/api/owner/organizations/${clientAId}/archive`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { reason: 'End of academic session archive' },
+    });
+    assert.equal(archRes.status, 200);
+    assert.equal(archRes.data.organization.status, 'ARCHIVED');
+
+    const ctxArch = await apiJson<{ accessBlocked: boolean; status: string }>(`/api/public/tenant-context?slug=${clientASlug}`);
+    assert.equal(ctxArch.data.accessBlocked, true);
+    assert.equal(ctxArch.data.status, 'ARCHIVED');
+
+    const restRes = await apiJson<{ organization: { status: string } }>(`/api/owner/organizations/${clientAId}/restore`, {
+      method: 'POST',
+      token: ownerToken,
+      body: {},
+    });
+    assert.equal(restRes.status, 200);
+    assert.equal(restRes.data.organization.status, 'ACTIVE');
+  });
+
+  it('9. Concurrent payment verification race -> serialized transactions prevent duplicate UTR & invoice over-credit', async () => {
+    const invRes = await apiJson<{ invoice: { id: string; totalAmount: number } }>('/api/owner/billing/invoices', {
+      method: 'POST',
+      token: ownerToken,
+      body: { organizationId: clientBId, subtotal: 1000, gstPercent: 18, description: 'Concurrent Race Test Invoice' },
+    });
+    assert.equal(invRes.status, 200);
+    const inv = invRes.data.invoice;
+
+    // Fire 2 concurrent requests with identical UTR
+    const [r1, r2] = await Promise.all([
+      apiJson('/api/owner/billing/payments/manual', {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          invoiceId: inv.id,
+          organizationId: clientBId,
+          amount: inv.totalAmount,
+          paymentMode: 'UPI',
+          utrOrReference: 'RACE-DUP-UTR-888',
+          status: 'VERIFIED',
+        },
+      }),
+      apiJson('/api/owner/billing/payments/manual', {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          invoiceId: inv.id,
+          organizationId: clientBId,
+          amount: inv.totalAmount,
+          paymentMode: 'UPI',
+          utrOrReference: 'RACE-DUP-UTR-888',
+          status: 'VERIFIED',
+        },
+      }),
+    ]);
+
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 409]);
+
+    const summaryB = await apiJson<{
+      invoices: Array<{ id: string; paidAmount: number; totalAmount: number; status: string }>;
+    }>(`/api/owner/organizations/${clientBId}/summary`, { token: ownerToken });
+    const invAfter = summaryB.data.invoices.find((i) => i.id === inv.id);
+    assert.ok(invAfter);
+    assert.equal(invAfter.paidAmount, inv.totalAmount);
+    assert.equal(invAfter.status, 'PAID');
+  });
+
+  it('10. Multi-tenant isolation & authorization -> cross-tenant & unauthenticated/student privilege escalation denied', async () => {
+    // Unauthenticated call to owner endpoint -> 401
+    const unauthOwner = await apiJson('/api/owner/bootstrap');
+    assert.equal(unauthOwner.status, 401);
+
+    // Student token cannot access owner endpoint -> 401
+    const stuOwnerTry = await apiJson('/api/owner/bootstrap', { token: clientAStudentToken });
+    assert.equal(stuOwnerTry.status, 401);
+
+    // Client Admin token cannot access owner endpoint or root admin endpoint -> 401
+    const clientAdminOwnerTry = await apiJson('/api/owner/bootstrap', { token: clientAAdminToken });
+    assert.equal(clientAdminOwnerTry.status, 401);
+    const clientAdminRootTry = await apiJson('/api/auth/admin/verify', { token: clientAAdminToken });
+    assert.equal(clientAdminRootTry.status, 401);
+
+    // Client B Admin token cannot read or write Client A isolated tenant store -> 403 / denied
+    const crossWrite = await apiJson(`/api/tenant/${clientAId}/db/doc/set`, {
+      method: 'POST',
+      token: clientBAdminToken,
+      body: { collectionPath: 'settings', docId: 'institute', data: { instituteName: 'Hijacked' } },
+    });
+    assert.equal(crossWrite.status, 403);
+
+    const crossRead = await apiJson<{ docs: unknown[] }>(`/api/tenant/${clientAId}/db/query`, {
+      method: 'POST',
+      token: clientBAdminToken,
+      body: { collectionPath: 'students' },
+    });
+    assert.equal(crossRead.status, 200);
+    // Because cross-org token resolves to PUBLIC caller role in Client A, private students collection returns 0 docs
+    assert.equal(crossRead.data.docs.length, 0);
+
+    // Cross-organization payment receipt isolation
+    const sumA = await apiJson<{ payments: Array<{ id: string }> }>(
+      `/api/owner/organizations/${clientAId}/summary`,
+      { token: ownerToken }
+    );
+    if (sumA.data.payments[0]) {
+      const crossReceipt = await apiJson(
+        `/api/public/portal-billing/receipt/${sumA.data.payments[0].id}?org=${clientBId}`
+      );
+      assert.equal(crossReceipt.status, 404);
+    }
+
+    // Student cannot write exams collection -> 403
+    const stuWriteExam = await apiJson(`/api/tenant/${clientAId}/db/doc/set`, {
+      method: 'POST',
+      token: clientAStudentToken,
+      body: { collectionPath: 'exams', docId: 'hack_exam', data: { title: 'Unauthorized Exam', studentUid: clientAStudentUid } },
+    });
+    assert.equal(stuWriteExam.status, 403);
+  });
+
+  it('11. Failed transaction / invalid payload validation -> rejects negative/overpay/invalid data without corrupting state', async () => {
+    const invRes = await apiJson<{ invoice: { id: string; totalAmount: number } }>('/api/owner/billing/invoices', {
+      method: 'POST',
+      token: ownerToken,
+      body: { organizationId: clientBId, subtotal: 500, gstPercent: 18, description: 'Validation Guard Invoice' },
+    });
+    assert.equal(invRes.status, 200);
+    const inv = invRes.data.invoice;
+
+    const negPay = await apiJson('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientBId,
+        amount: -100,
+        paymentMode: 'CASH',
+        utrOrReference: 'NEG-TEST-001',
+      },
+    });
+    assert.equal(negPay.status, 400);
+
+    const overPay = await apiJson('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientBId,
+        amount: inv.totalAmount + 500,
+        paymentMode: 'UPI',
+        utrOrReference: 'OVERPAY-TEST-001',
+      },
+    });
+    assert.equal(overPay.status, 400);
+
+    const shortUtr = await apiJson('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientBId,
+        amount: 100,
+        paymentMode: 'UPI',
+        utrOrReference: '12',
+      },
+    });
+    assert.equal(shortUtr.status, 400);
+
+    // Ensure invoice balance stayed untouched
+    const summaryB = await apiJson<{
+      invoices: Array<{ id: string; paidAmount?: number; status: string }>;
+    }>(`/api/owner/organizations/${clientBId}/summary`, { token: ownerToken });
+    const untouched = summaryB.data.invoices.find((i) => i.id === inv.id);
+    assert.ok(untouched);
+    assert.equal(untouched.status, 'PENDING');
+    assert.equal(untouched.paidAmount || 0, 0);
+  });
+
+  it('12. Client Portal support inquiry -> creates notification & ticket -> Owner resolves & Client sees reply', async () => {
+    const createTkt = await apiJson<{ ticket: { id: string; status: string; subject: string } }>(
+      '/api/public/support-tickets',
+      {
+        method: 'POST',
+        body: {
+          organizationId: clientAId,
+          submittedByEmail: 'admin@apexquantum.in',
+          submittedByName: 'Apex Director',
+          category: 'BILLING',
+          priority: 'HIGH',
+          subject: 'Request GST invoice copy for audit',
+          message: 'Please attach GST breakdown on the enterprise renewal invoice.',
+        },
+      }
+    );
+    assert.equal(createTkt.status, 201);
+    assert.equal(createTkt.data.ticket.status, 'OPEN');
+
+    const boot = await apiJson<{
+      notifications: Array<{ title: string; category: string }>;
+      computedMetrics: { openTicketsCount: number };
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.equal(boot.status, 200);
+    assert.ok(boot.data.computedMetrics.openTicketsCount >= 1);
+    assert.ok(boot.data.notifications.some((n) => n.category === 'SUPPORT' && n.title.includes('Apex Quantum')));
+
+    const patchTkt = await apiJson<{ supportTicket: { status: string; ownerReply: string } }>(
+      `/api/owner/support-tickets/${createTkt.data.ticket.id}`,
+      {
+        method: 'PATCH',
+        token: ownerToken,
+        body: {
+          status: 'RESOLVED',
+          ownerReply: 'GST breakdown is available in your Plan & Billing PDF receipt.',
+        },
+      }
+    );
+    assert.equal(patchTkt.status, 200);
+    assert.equal(patchTkt.data.supportTicket.status, 'RESOLVED');
+
+    const clientBilling = await apiJson<{
+      supportTickets: Array<{ id: string; status: string; ownerReply?: string }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    assert.equal(clientBilling.status, 200);
+    const resolvedOnClient = clientBilling.data.supportTickets.find((t) => t.id === createTkt.data.ticket.id);
+    assert.ok(resolvedOnClient);
+    assert.equal(resolvedOnClient.status, 'RESOLVED');
+    assert.equal(resolvedOnClient.ownerReply, 'GST breakdown is available in your Plan & Billing PDF receipt.');
+  });
+});

@@ -13,6 +13,7 @@ export type AdminModule =
   | 'results'
   | 'evaluation'
   | 'payments'
+  | 'subscription'
   | 'courses'
   | 'test-series'
   | 'settings';

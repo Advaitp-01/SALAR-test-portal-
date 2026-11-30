@@ -850,3 +850,44 @@ export function queryTenantCollection(
 
   return items;
 }
+
+export function listTenantStudentsSafe(
+  org: Organization
+): Array<{ uid: string; email: string; name: string; status: string; createdAt: string }> {
+  const store = ensureTenantStore(org);
+  return store.studentCredentials.map((cred) => {
+    const docData = store.collections.students?.[cred.uid];
+    return {
+      uid: cred.uid,
+      email: cred.email,
+      name: String(docData?.name || cred.name),
+      status: String(docData?.status || 'ACTIVE'),
+      createdAt: cred.createdAt,
+    };
+  });
+}
+
+export function resetTenantStudentPassword(
+  org: Organization,
+  identifier: string,
+  newPassword: string
+): { uid: string; email: string; name: string } {
+  const cleanId = identifier.trim().toLowerCase();
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    throw new Error('Student password must be between 6 and 128 characters.');
+  }
+  const store = ensureTenantStore(org);
+  const cred = store.studentCredentials.find(
+    (s) => s.uid.toLowerCase() === cleanId || s.email.toLowerCase() === cleanId
+  );
+  if (!cred) {
+    throw new Error(`No registered student account matched "${identifier}" in ${org.instituteName}.`);
+  }
+  const { salt, hash } = hashPasswordScrypt(newPassword);
+  cred.salt = salt;
+  cred.hash = hash;
+  store.updatedAt = new Date().toISOString();
+  writeTenantStore(org.tenantId, store);
+  return { uid: cred.uid, email: cred.email, name: cred.name };
+}
+

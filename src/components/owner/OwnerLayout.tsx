@@ -15,15 +15,18 @@ import {
   KeyRound,
   Layers,
   LayoutDashboard,
+  LifeBuoy,
   Lock,
   LogOut,
   Menu,
   Network,
   Receipt,
   RefreshCw,
+  Repeat,
   Server,
   Settings,
   Shield,
+  Users,
   X,
 } from 'lucide-react';
 import type { OwnerBootstrapData, OwnerModuleId } from '../../types/salar';
@@ -47,11 +50,14 @@ export const OWNER_SIDEBAR_MODULES: Array<{
   { id: 'overview', label: 'Overview Dashboard', icon: LayoutDashboard },
   { id: 'clients', label: 'Client Organizations', icon: Building2 },
   { id: 'trial-portals', label: 'Assign Trial Portal', icon: Clock },
+  { id: 'subscriptions', label: 'Subscription Lifecycle', icon: Repeat },
   { id: 'licenses', label: 'License Management', icon: KeyRound },
   { id: 'allocations', label: 'Portal Allocation', icon: Layers },
   { id: 'plans', label: 'Plans & Pricing', icon: CreditCard },
-  { id: 'billing', label: 'Subscriptions & Billing', icon: Receipt },
+  { id: 'billing', label: 'Invoices & Billing', icon: Receipt },
   { id: 'payments', label: 'Payment Gateway', icon: Activity },
+  { id: 'user-access', label: 'User & Login Access', icon: Users },
+  { id: 'support', label: 'Support & Inquiries', icon: LifeBuoy },
   { id: 'infrastructure', label: 'Infrastructure Management', icon: Server },
   { id: 'load-balancing', label: 'Server & Load Balancing', icon: Network },
   { id: 'database', label: 'Database Management', icon: Database },
@@ -76,6 +82,9 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
   const unreadCount = data.notifications.filter((n) => !n.read).length;
+  const openTicketCount = (data.supportTickets || []).filter(
+    (t) => t.status === 'OPEN' || t.status === 'IN_PROGRESS'
+  ).length;
   const activeMeta = OWNER_SIDEBAR_MODULES.find((m) => m.id === activeModule);
 
   const sidebarBody = (
@@ -129,6 +138,15 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
                   }`}
                 >
                   {unreadCount}
+                </span>
+              )}
+              {item.id === 'support' && openTicketCount > 0 && (
+                <span
+                  className={`text-[11px] font-mono px-1.5 py-0.5 rounded tabular-nums ${
+                    isActive ? 'bg-white/20 text-white' : 'bg-blue-100 text-[#0032A0]'
+                  }`}
+                >
+                  {openTicketCount}
                 </span>
               )}
             </button>

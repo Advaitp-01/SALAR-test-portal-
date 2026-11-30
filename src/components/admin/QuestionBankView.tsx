@@ -45,8 +45,8 @@ const MATH_SNIPPETS = [
 ];
 
 export const QuestionBankView: React.FC = () => {
-  const { firebaseUser, isIsolatedTenant, cloudAuthNeeded, signInWithGoogle } = useAuth();
-  const needsCloudAuth = !isIsolatedTenant && (!firebaseUser || cloudAuthNeeded);
+  const { isCloudDeviceConnected, isIsolatedTenant, cloudAuthNeeded, signInWithGoogle } = useAuth();
+  const needsCloudAuth = !isIsolatedTenant && (!isCloudDeviceConnected || cloudAuthNeeded);
   const [folders, setFolders] = useState<QuestionFolder[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
 
@@ -143,7 +143,7 @@ export const QuestionBankView: React.FC = () => {
         !isIsolatedTenant &&
         (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions'))
       ) {
-        if (!firebaseUser) {
+        if (!isCloudDeviceConnected) {
           notifyCloudAuthNeeded(msg);
           return 'Cloud Firestore requires your authorized Google admin account before saving. Click "Link Cloud Account Now" below and try again.';
         }
@@ -151,7 +151,7 @@ export const QuestionBankView: React.FC = () => {
       }
       return msg || fallback;
     },
-    [firebaseUser, isIsolatedTenant]
+    [isCloudDeviceConnected, isIsolatedTenant]
   );
 
   const handleInlineLinkCloud = async () => {

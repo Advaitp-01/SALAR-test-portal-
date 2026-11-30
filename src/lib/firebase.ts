@@ -7,7 +7,13 @@ const app = initializeApp(firebaseConfig);
 export const firebaseProjectId = firebaseConfig.projectId || '';
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
-setPersistence(auth, browserLocalPersistence).catch(() => {});
+const persistencePromise = setPersistence(auth, browserLocalPersistence).catch(() => {});
+
+export async function ensureLocalPersistence(): Promise<void> {
+  await persistencePromise;
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
+}
+
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 

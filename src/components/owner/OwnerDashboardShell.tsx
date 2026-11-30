@@ -13,6 +13,7 @@ import { OwnerOperationsView } from './OwnerOperationsView';
 import { OwnerOverviewView } from './OwnerOverviewView';
 import { OwnerPlansView } from './OwnerPlansView';
 import { OwnerSecurityView } from './OwnerSecurityView';
+import { OwnerSubscriptionsView } from './OwnerSubscriptionsView';
 import { OwnerTrialPortalsView } from './OwnerTrialPortalsView';
 
 interface OwnerDashboardShellProps {
@@ -106,6 +107,9 @@ export const OwnerDashboardShell: React.FC<OwnerDashboardShellProps> = ({
       {activeModule === 'trial-portals' && (
         <OwnerTrialPortalsView data={data} onRefresh={() => loadBootstrap(true)} />
       )}
+      {activeModule === 'subscriptions' && (
+        <OwnerSubscriptionsView data={data} onRefresh={() => loadBootstrap(true)} />
+      )}
       {activeModule === 'licenses' && <OwnerLicensesView data={data} onRefresh={() => loadBootstrap(true)} />}
       {activeModule === 'allocations' && (
         <OwnerAllocationsView
@@ -135,7 +139,9 @@ export const OwnerDashboardShell: React.FC<OwnerDashboardShellProps> = ({
       {activeModule === 'security' && <OwnerSecurityView data={data} onRefresh={() => loadBootstrap(true)} />}
       {(activeModule === 'notifications' ||
         activeModule === 'audit-logs' ||
-        activeModule === 'settings') && (
+        activeModule === 'settings' ||
+        activeModule === 'support' ||
+        activeModule === 'user-access') && (
         <OwnerOperationsView mode={activeModule} data={data} onRefresh={() => loadBootstrap(true)} />
       )}
     </OwnerLayout>

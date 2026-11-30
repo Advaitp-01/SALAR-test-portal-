@@ -43,6 +43,9 @@ export interface OwnerSession {
   revokedAt?: string;
 }
 
+export type ClientAccessPolicy = 'BLOCK_ALL' | 'READ_ONLY' | 'GRACE_PERIOD';
+export type VerificationSource = 'MANUAL_OWNER' | 'CLIENT_SUBMITTED' | 'GATEWAY_VERIFIED';
+
 export interface Organization {
   id: string; // e.g. SALAR-ORG-00001
   instituteName: string;
@@ -74,6 +77,11 @@ export interface Organization {
   licenseId: string;
   previousPortalSlugs?: string[];
   lastInvitationAt?: string;
+  clientAccessPolicy?: ClientAccessPolicy;
+  graceDays?: number;
+  suspendedAt?: string;
+  suspendReason?: string;
+  archivedAt?: string;
   status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED' | 'PENDING';
   createdAt: string;
   updatedAt: string;
@@ -86,7 +94,7 @@ export interface OrganizationUser {
   email: string;
   name: string;
   role: 'CLIENT_SUPER_ADMIN' | 'STUDENT';
-  status: 'ACTIVE' | 'REVOKED';
+  status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
   createdAt: string;
 }
 
@@ -290,10 +298,14 @@ export interface SubscriptionRecord {
   gstAmount: number;
   totalAmount: number;
   currency: 'INR';
-  status: 'ACTIVE' | 'PAST_DUE' | 'GRACE_PERIOD' | 'CANCELLED' | 'EXPIRED';
+  status: 'ACTIVE' | 'PAST_DUE' | 'GRACE_PERIOD' | 'SUSPENDED' | 'CANCELLED' | 'EXPIRED';
   currentPeriodStart: string;
   currentPeriodEnd: string;
   autoRenew: boolean;
+  cancelledAt?: string;
+  cancelReason?: string;
+  suspendedAt?: string;
+  notes?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -308,9 +320,11 @@ export interface SubscriptionInvoice {
   gstPercent: number;
   gstAmount: number;
   totalAmount: number;
+  paidAmount?: number;
+  balanceDue?: number;
   dueDate: string;
   paidAt?: string;
-  status: 'PAID' | 'PENDING' | 'OVERDUE' | 'VOID' | 'REFUNDED';
+  status: 'PAID' | 'PARTIAL' | 'PENDING' | 'OVERDUE' | 'VOID' | 'REFUNDED';
   description: string;
   createdAt: string;
 }
@@ -347,6 +361,7 @@ export interface SaasPaymentRecord {
   payerName?: string;
   paidDate?: string;
   receiptUrl?: string;
+  receiptNumber?: string;
   notes?: string;
   idempotencyKey: string;
   amount: number;
@@ -354,13 +369,132 @@ export interface SaasPaymentRecord {
   currency: 'INR';
   status: 'PENDING' | 'VERIFIED' | 'REJECTED' | 'FAILED' | 'REFUNDED';
   signatureVerified: boolean;
+  verificationSource?: VerificationSource;
+  partialPayment?: boolean;
   verifiedOnServerBy?: string;
+  statusUpdatedAt?: string;
+  statusUpdatedBy?: string;
   failureReason?: string;
   rejectionReason?: string;
   submittedBy?: 'OWNER' | 'CLIENT_PORTAL';
   refundedAt?: string;
   createdAt: string;
   verifiedAt?: string;
+}
+
+export interface SubscriptionHistoryEntry {
+  id: string;
+  subscriptionId: string;
+  organizationId: string;
+  organizationName: string;
+  action:
+    | 'CREATED'
+    | 'ACTIVATED'
+    | 'UPGRADED'
+    | 'DOWNGRADED'
+    | 'EXTENDED'
+    | 'RENEWED'
+    | 'CANCELLED'
+    | 'SUSPENDED'
+    | 'REACTIVATED'
+    | 'UPDATED_EXPIRY'
+    | 'PLAN_ASSIGNED'
+    | 'CONVERTED_FROM_TRIAL';
+  fromPlanCode?: PlanCode;
+  toPlanCode?: PlanCode;
+  fromStatus?: string;
+  toStatus?: string;
+  fromPeriodEnd?: string;
+  toPeriodEnd?: string;
+  amount?: number;
+  actor: string;
+  reason: string;
+  timestamp: string;
+}
+
+export interface TrialHistoryEntry {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  action:
+    | 'ACTIVATED'
+    | 'EXTENDED'
+    | 'UPDATED_DATES'
+    | 'ENDED_IMMEDIATELY'
+    | 'CONVERTED_TO_PAID'
+    | 'POLICY_CHANGED';
+  fromStartDate?: string;
+  toStartDate?: string;
+  fromExpiryDate?: string;
+  toExpiryDate?: string;
+  policy?: ClientAccessPolicy;
+  actor: string;
+  notes: string;
+  timestamp: string;
+}
+
+export interface ClientLoginEvent {
+  id: string;
+  organizationId: string;
+  tenantId: string;
+  userEmail: string;
+  userName: string;
+  role: 'CLIENT_SUPER_ADMIN' | 'STUDENT';
+  ip: string;
+  userAgent: string;
+  status: 'SUCCESS' | 'FAILED' | 'BLOCKED';
+  reason?: string;
+  timestamp: string;
+}
+
+export interface SupportTicket {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  portalSlug: string;
+  submittedByEmail: string;
+  submittedByName: string;
+  category: 'BILLING' | 'TRIAL' | 'SUBSCRIPTION' | 'TECHNICAL' | 'GENERAL';
+  priority: 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT';
+  subject: string;
+  message: string;
+  status: 'OPEN' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED';
+  ownerReply?: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentReceiptData {
+  receiptNumber: string;
+  paymentId: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  organizationId: string;
+  instituteName: string;
+  billingEmail: string;
+  gstNumber: string;
+  platformName: string;
+  amount: number;
+  gstAmount: number;
+  subtotal: number;
+  currency: 'INR';
+  paymentMode: string;
+  gateway: string;
+  verificationSource: VerificationSource;
+  verificationLabel: string;
+  utrOrReference: string;
+  payerName: string;
+  paidDate: string;
+  verifiedAt: string;
+  status: string;
+  description: string;
+  billingCycle: BillingCycle;
+  planCode: PlanCode;
+  periodStart?: string;
+  periodEnd?: string;
+  issuedAt: string;
 }
 
 export interface UsageRecord {
@@ -411,7 +545,7 @@ export interface OwnerNotification {
   title: string;
   message: string;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
-  category: 'BILLING' | 'SECURITY' | 'INFRASTRUCTURE' | 'LICENSE' | 'REASSIGNMENT';
+  category: 'BILLING' | 'SECURITY' | 'INFRASTRUCTURE' | 'LICENSE' | 'REASSIGNMENT' | 'SUPPORT' | 'TRIAL';
   read: boolean;
   createdAt: string;
 }
@@ -467,6 +601,10 @@ export interface SalarDatabaseSchema {
   subscriptions: SubscriptionRecord[];
   subscriptionInvoices: SubscriptionInvoice[];
   payments: SaasPaymentRecord[];
+  subscriptionHistory: SubscriptionHistoryEntry[];
+  trialHistory: TrialHistoryEntry[];
+  clientLoginLogs: ClientLoginEvent[];
+  supportTickets: SupportTicket[];
   usageRecords: UsageRecord[];
   backupJobs: BackupJob[];
   restoreJobs: RestoreJob[];
@@ -495,5 +633,6 @@ export interface SalarDatabaseSchema {
     allocSeq: number;
     invoiceSeq: number;
     dbSeq?: number;
+    receiptSeq?: number;
   };
 }

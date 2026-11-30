@@ -11,7 +11,18 @@ interface AdminGateModalProps {
 }
 
 export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose, onSuccess }) => {
-  const { signInWithGoogle, signInWithGoogleRedirectFallback, unlockAdminWithToken, isIsolatedTenant, tenantContext, settings } = useAuth();
+  const {
+    signInWithGoogle,
+    signInWithGoogleRedirectFallback,
+    unlockWithLinkedCloudDevice,
+    unlockAdminWithToken,
+    isCloudDeviceConnected,
+    linkedCloudDevice,
+    firebaseUser,
+    isIsolatedTenant,
+    tenantContext,
+    settings,
+  } = useAuth();
   const [adminEmail, setAdminEmail] = useState('');
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
@@ -58,6 +69,21 @@ export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose,
         setError(res.error);
       } else if (res.role === 'SUPER_ADMIN') {
         onSuccess();
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLinkedDeviceUnlock = async () => {
+    setError('');
+    setLoading(true);
+    try {
+      const res = await unlockWithLinkedCloudDevice();
+      if (res.ok) {
+        onSuccess();
+      } else if (res.error) {
+        setError(res.error);
       }
     } finally {
       setLoading(false);
@@ -156,17 +182,41 @@ export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose,
         </div>
 
         <div className="p-5 sm:p-6 space-y-5">
-          {/* Admin Account Info */}
-          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-600 space-y-1">
-            <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 text-[#0032A0]" />
-              Auto-Stored Super Admin Session · {settings.instituteName}
+          {/* Linked Device Status Card (One-Click Enter if permanently linked) */}
+          {!isIsolatedTenant && isCloudDeviceConnected ? (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3.5 text-xs space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-emerald-950 flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                    Cloud Device Permanently Linked
+                  </div>
+                  <p className="text-emerald-800 mt-0.5 font-mono">
+                    {firebaseUser?.email || linkedCloudDevice?.email || 'gurukulclassestech@gmail.com'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleLinkedDeviceUnlock}
+                className="w-full px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-60"
+              >
+                {loading ? 'Unlocking...' : 'Enter Admin Console (Linked Cloud Device)'}
+              </button>
             </div>
-            <p>
-              Unlock once with your administrator passcode—your session is remembered automatically on this browser until
-              you sign out.{!isIsolatedTenant ? ' Google Sign-In is optional.' : ''}
-            </p>
-          </div>
+          ) : (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-600 space-y-1">
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-[#0032A0]" />
+                Auto-Stored Super Admin Session · {settings.instituteName}
+              </div>
+              <p>
+                Unlock once with your administrator passcode—your session is remembered automatically on this browser until
+                you sign out.{!isIsolatedTenant ? ' Linking Google Cloud once connects this device permanently.' : ''}
+              </p>
+            </div>
+          )}
 
           {error && (
             <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-xs leading-relaxed space-y-2">

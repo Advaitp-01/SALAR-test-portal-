@@ -4,9 +4,12 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Edit3,
   ExternalLink,
   Eye,
+  FileText,
   Plus,
+  Printer,
   QrCode,
   Receipt,
   RotateCcw,
@@ -24,6 +27,7 @@ import type {
   ManualPaymentGatewayConfig,
   ManualPaymentMode,
   OwnerBootstrapData,
+  PaymentReceiptData,
   SaasPaymentRecord,
   SubscriptionInvoice,
 } from '../../types/salar';
@@ -52,10 +56,14 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const [uploadingQr, setUploadingQr] = useState(false);
   const [configOpen, setConfigOpen] = useState(true);
 
-  // Record Manual Payment Modal
+  // Record Manual Payment Modal (supports existing open invoice OR direct org payment + partial amount + explicit status)
   const [manualModalInvoice, setManualModalInvoice] = useState<SubscriptionInvoice | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [manualTargetType, setManualTargetType] = useState<'INVOICE' | 'DIRECT_ORG'>('INVOICE');
   const [selectedInvoiceId, setSelectedInvoiceId] = useState('');
+  const [manualOrgId, setManualOrgId] = useState(data.organizations[0]?.id || '');
+  const [manualAmount, setManualAmount] = useState('');
+  const [manualStatus, setManualStatus] = useState<SaasPaymentRecord['status']>('VERIFIED');
   const [paymentMode, setPaymentMode] = useState<ManualPaymentMode>('UPI');
   const [utrOrReference, setUtrOrReference] = useState('');
   const [payerName, setPayerName] = useState('');
@@ -63,7 +71,22 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const [receiptUrl, setReceiptUrl] = useState('');
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
   const [paymentNotes, setPaymentNotes] = useState('');
-  const [approveImmediately, setApproveImmediately] = useState(true);
+  const [extendSubscriptionOnPay, setExtendSubscriptionOnPay] = useState(true);
+
+  // Edit Existing Payment Modal
+  const [editPayment, setEditPayment] = useState<SaasPaymentRecord | null>(null);
+  const [editPayStatus, setEditPayStatus] = useState<SaasPaymentRecord['status']>('VERIFIED');
+  const [editPayMode, setEditPayMode] = useState<ManualPaymentMode>('UPI');
+  const [editPayAmount, setEditPayAmount] = useState('');
+  const [editPayUtr, setEditPayUtr] = useState('');
+  const [editPayDate, setEditPayDate] = useState('');
+  const [editPayPayer, setEditPayPayer] = useState('');
+  const [editPayNotes, setEditPayNotes] = useState('');
+  const [editPayReason, setEditPayReason] = useState('');
+  const [editRecalcValidity, setEditRecalcValidity] = useState(true);
+
+  // Official Receipt Modal
+  const [officialReceipt, setOfficialReceipt] = useState<PaymentReceiptData | null>(null);
 
   // Reject Modal & Receipt Viewer
   const [rejectTarget, setRejectTarget] = useState<SaasPaymentRecord | null>(null);
@@ -71,7 +94,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const [previewReceiptUrl, setPreviewReceiptUrl] = useState<string | null>(null);
 
   // Queue filters
-  const [payTab, setPayTab] = useState<'PENDING' | 'VERIFIED' | 'REJECTED' | 'ALL'>('ALL');
+  const [payTab, setPayTab] = useState<'PENDING' | 'VERIFIED' | 'FAILED' | 'REJECTED' | 'ALL'>('ALL');
   const [paySearch, setPaySearch] = useState('');
   const [copiedOrgId, setCopiedOrgId] = useState<string | null>(null);
 
@@ -90,7 +113,10 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   }, [data.organizations, invOrgId]);
 
   const openInvoices = useMemo(
-    () => data.subscriptionInvoices.filter((i) => i.status === 'PENDING' || i.status === 'OVERDUE'),
+    () =>
+      data.subscriptionInvoices.filter(
+        (i) => i.status === 'PENDING' || i.status === 'PARTIAL' || i.status === 'OVERDUE'
+      ),
     [data.subscriptionInvoices]
   );
 
@@ -104,11 +130,13 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
     return data.payments.filter((p) => {
       if (payTab === 'PENDING' && p.status !== 'PENDING') return false;
       if (payTab === 'VERIFIED' && p.status !== 'VERIFIED') return false;
+      if (payTab === 'FAILED' && p.status !== 'FAILED') return false;
       if (payTab === 'REJECTED' && p.status !== 'REJECTED' && p.status !== 'REFUNDED') return false;
       if (!q) return true;
       return (
         p.organizationName.toLowerCase().includes(q) ||
         p.gatewayPaymentId.toLowerCase().includes(q) ||
+        (p.receiptNumber || '').toLowerCase().includes(q) ||
         (p.utrOrReference || '').toLowerCase().includes(q) ||
         (p.payerName || '').toLowerCase().includes(q)
       );
@@ -118,15 +146,24 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const openRecordModalForInvoice = (inv?: SubscriptionInvoice) => {
     setErr('');
     const target = inv || openInvoices[0] || null;
+    setManualTargetType(target ? 'INVOICE' : 'DIRECT_ORG');
     setManualModalInvoice(target);
     setSelectedInvoiceId(target?.id || '');
+    setManualOrgId(target?.organizationId || data.organizations[0]?.id || '');
+    const defaultBalance = target
+      ? typeof target.balanceDue === 'number'
+        ? target.balanceDue
+        : Math.max(0, target.totalAmount - (target.paidAmount || 0))
+      : '';
+    setManualAmount(defaultBalance ? String(defaultBalance) : '');
+    setManualStatus('VERIFIED');
     setPaymentMode('UPI');
     setUtrOrReference('');
     setPayerName(target?.organizationName || '');
     setPaidDate(new Date().toISOString().slice(0, 10));
     setReceiptUrl('');
     setPaymentNotes('');
-    setApproveImmediately(true);
+    setExtendSubscriptionOnPay(true);
     setManualModalOpen(true);
   };
 
@@ -216,9 +253,13 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
 
   const handleRecordManualPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    const invId = manualModalInvoice?.id || selectedInvoiceId;
-    if (!invId) {
-      setErr('Select a pending invoice to record payment against.');
+    const invId = manualTargetType === 'INVOICE' ? manualModalInvoice?.id || selectedInvoiceId : '';
+    if (manualTargetType === 'INVOICE' && !invId) {
+      setErr('Select an open invoice or switch to Direct Client Payment.');
+      return;
+    }
+    if (manualTargetType === 'DIRECT_ORG' && !manualOrgId) {
+      setErr('Select a client organization.');
       return;
     }
     setBusy(true);
@@ -226,24 +267,85 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
     setMsg('');
     try {
       const res = await salarApi.recordManualPayment({
-        invoiceId: invId,
+        invoiceId: invId || undefined,
+        organizationId: manualTargetType === 'DIRECT_ORG' ? manualOrgId : undefined,
+        amount: manualAmount.trim() ? Number(manualAmount) : undefined,
         paymentMode,
         utrOrReference: utrOrReference.trim(),
         payerName: payerName.trim() || undefined,
         paidDate,
         receiptUrl: receiptUrl.trim() || undefined,
         notes: paymentNotes.trim() || undefined,
-        approveImmediately,
+        status: manualStatus,
+        approveImmediately: manualStatus === 'VERIFIED',
+        extendSubscription: extendSubscriptionOnPay,
       });
       setMsg(
-        res.payment.status === 'VERIFIED'
-          ? `Recorded & verified ${paymentMode} payment (${res.payment.gatewayPaymentId}) for ${res.invoice.invoiceNumber}.`
-          : `Saved ${paymentMode} payment (${res.payment.gatewayPaymentId}) to Pending Review queue.`
+        `Recorded ${paymentMode} payment (${res.payment.gatewayPaymentId}) as ${res.payment.status} · Invoice ${res.invoice.invoiceNumber} (${res.invoice.status}).`
       );
       setManualModalOpen(false);
       await onRefresh();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Failed to record manual payment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openEditPaymentModal = (p: SaasPaymentRecord) => {
+    setErr('');
+    setEditPayment(p);
+    setEditPayStatus(p.status);
+    setEditPayMode(p.paymentMode || 'UPI');
+    setEditPayAmount(String(p.amount));
+    setEditPayUtr(p.utrOrReference || p.gatewayPaymentId);
+    setEditPayDate((p.paidDate || p.createdAt).slice(0, 10));
+    setEditPayPayer(p.payerName || '');
+    setEditPayNotes(p.notes || '');
+    setEditPayReason('');
+    setEditRecalcValidity(true);
+  };
+
+  const handleUpdatePaymentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editPayment) return;
+    setBusy(true);
+    setErr('');
+    setMsg('');
+    try {
+      const res = await salarApi.updatePayment(editPayment.id, {
+        status: editPayStatus,
+        paymentMode: editPayMode,
+        amount: editPayAmount.trim() ? Number(editPayAmount) : undefined,
+        utrOrReference: editPayUtr.trim(),
+        paidDate: editPayDate,
+        payerName: editPayPayer.trim() || undefined,
+        notes: editPayNotes.trim() || undefined,
+        reason: editPayReason.trim() || undefined,
+        recalculateValidity: editRecalcValidity,
+      });
+      setMsg(
+        `Updated payment ${res.payment.gatewayPaymentId} to ${res.payment.status}${
+          res.invoice ? ` · Invoice ${res.invoice.invoiceNumber}: ${res.invoice.status}` : ''
+        }.`
+      );
+      setEditPayment(null);
+      await onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to update payment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleViewOfficialReceipt = async (paymentId: string) => {
+    setBusy(true);
+    setErr('');
+    try {
+      const res = await salarApi.getPaymentReceipt(paymentId);
+      setOfficialReceipt(res.receipt);
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to load payment receipt.');
     } finally {
       setBusy(false);
     }
@@ -391,67 +493,82 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                     <th className="py-3 px-4">Invoice #</th>
                     <th className="py-3 px-4">Client</th>
                     <th className="py-3 px-4">Subtotal + GST</th>
-                    <th className="py-3 px-4">Total (INR)</th>
+                    <th className="py-3 px-4">Total / Paid / Due</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4 text-right">Manual Payment Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {data.subscriptionInvoices.map((inv) => (
-                    <tr key={inv.id}>
-                      <td className="py-3 px-4 font-mono text-xs font-semibold text-[#0F172A]">{inv.invoiceNumber}</td>
-                      <td className="py-3 px-4">
-                        <p className="text-xs font-semibold text-[#0F172A]">{inv.organizationName}</p>
-                        <p className="text-[11px] text-slate-500">{inv.description}</p>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-xs text-slate-600 tabular-nums">
-                        {formatCurrencyINR(inv.subtotal)} + {formatCurrencyINR(inv.gstAmount)} ({inv.gstPercent}%)
-                      </td>
-                      <td className="py-3 px-4 font-mono text-xs font-bold text-[#0F172A] tabular-nums">
-                        {formatCurrencyINR(inv.totalAmount)}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`text-[11px] font-mono px-2 py-0.5 rounded font-semibold ${
-                            inv.status === 'PAID'
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : inv.status === 'PENDING' || inv.status === 'OVERDUE'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {inv.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        {(inv.status === 'PENDING' || inv.status === 'OVERDUE') && (
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleCopyPayLink(inv.organizationId)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-slate-700"
-                              title="Copy Client Manual Payment Link"
-                            >
-                              {copiedOrgId === inv.organizationId ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-600" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                              {copiedOrgId === inv.organizationId ? 'Copied' : 'Pay Link'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openRecordModalForInvoice(inv)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
-                            >
-                              <Wallet className="w-3.5 h-3.5" />
-                              Collect Manual
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {data.subscriptionInvoices.map((inv) => {
+                    const paidAmt = inv.paidAmount ?? (inv.status === 'PAID' ? inv.totalAmount : 0);
+                    const dueAmt =
+                      typeof inv.balanceDue === 'number'
+                        ? inv.balanceDue
+                        : Math.max(0, inv.totalAmount - paidAmt);
+                    return (
+                      <tr key={inv.id}>
+                        <td className="py-3 px-4 font-mono text-xs font-semibold text-[#0F172A]">{inv.invoiceNumber}</td>
+                        <td className="py-3 px-4">
+                          <p className="text-xs font-semibold text-[#0F172A]">{inv.organizationName}</p>
+                          <p className="text-[11px] text-slate-500">{inv.description}</p>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs text-slate-600 tabular-nums">
+                          {formatCurrencyINR(inv.subtotal)} + {formatCurrencyINR(inv.gstAmount)} ({inv.gstPercent}%)
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs tabular-nums">
+                          <p className="font-bold text-[#0F172A]">{formatCurrencyINR(inv.totalAmount)}</p>
+                          <p className="text-[11px] text-slate-500">
+                            Paid {formatCurrencyINR(paidAmt)} · Due{' '}
+                            <span className={dueAmt > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700'}>
+                              {formatCurrencyINR(dueAmt)}
+                            </span>
+                          </p>
+                        </td>
+                        <td className="py-3 px-4">
+                          <span
+                            className={`text-[11px] font-mono px-2 py-0.5 rounded font-semibold ${
+                              inv.status === 'PAID'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : inv.status === 'PARTIAL'
+                                ? 'bg-blue-50 text-[#0032A0]'
+                                : inv.status === 'PENDING' || inv.status === 'OVERDUE'
+                                ? 'bg-amber-50 text-amber-800'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {inv.status}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          {(inv.status === 'PENDING' || inv.status === 'PARTIAL' || inv.status === 'OVERDUE') && (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyPayLink(inv.organizationId)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-slate-700"
+                                title="Copy Client Manual Payment Link"
+                              >
+                                {copiedOrgId === inv.organizationId ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                                {copiedOrgId === inv.organizationId ? 'Copied' : 'Pay Link'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openRecordModalForInvoice(inv)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
+                              >
+                                <Wallet className="w-3.5 h-3.5" />
+                                Collect Manual
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -496,8 +613,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
               <button
                 type="button"
                 onClick={() => openRecordModalForInvoice()}
-                disabled={openInvoices.length === 0}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
               >
                 <Plus className="w-4 h-4" />
                 Record Manual Payment
@@ -714,7 +830,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
           <div className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
-                {(['ALL', 'PENDING', 'VERIFIED', 'REJECTED'] as const).map((t) => (
+                {(['ALL', 'PENDING', 'VERIFIED', 'FAILED', 'REJECTED'] as const).map((t) => (
                   <button
                     key={t}
                     type="button"
@@ -727,6 +843,8 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                       ? `Pending Approval (${pendingPaymentsCount})`
                       : t === 'VERIFIED'
                       ? 'Verified'
+                      : t === 'FAILED'
+                      ? 'Failed'
                       : t === 'REJECTED'
                       ? 'Rejected / Refunded'
                       : `All (${data.payments.length})`}
@@ -740,7 +858,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                   type="text"
                   value={paySearch}
                   onChange={(e) => setPaySearch(e.target.value)}
-                  placeholder="Search UTR, institute, payer..."
+                  placeholder="Search UTR, receipt, institute..."
                   className="w-full pl-9 pr-3 py-1.5 text-xs border border-[#E2E8F0] rounded-lg"
                 />
               </div>
@@ -751,9 +869,9 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                 <thead>
                   <tr className="border-b border-[#E2E8F0] bg-slate-50 text-[11px] font-mono text-slate-500 uppercase">
                     <th className="py-3 px-4">UTR / Reference &amp; Mode</th>
-                    <th className="py-3 px-4">Client &amp; Payer</th>
+                    <th className="py-3 px-4">Client &amp; Source</th>
                     <th className="py-3 px-4">Amount</th>
-                    <th className="py-3 px-4">Proof</th>
+                    <th className="py-3 px-4">Proof / Receipt</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4 text-right">Owner Action</th>
                   </tr>
@@ -773,6 +891,9 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                           <p className="text-[11px] text-slate-500">
                             {p.paymentMode || p.gateway} · {p.paidDate || p.createdAt.slice(0, 10)}
                           </p>
+                          {p.receiptNumber && (
+                            <p className="text-[10px] text-[#0032A0]">{p.receiptNumber}</p>
+                          )}
                         </td>
                         <td className="py-3 px-4">
                           <p className="text-xs font-semibold text-[#0F172A]">{p.organizationName}</p>
@@ -780,23 +901,48 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                             {p.payerName ? `Payer: ${p.payerName}` : p.gatewayOrderId}
                             {p.notes ? ` · ${p.notes}` : ''}
                           </p>
+                          <span
+                            className={`inline-block mt-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                              p.verificationSource === 'GATEWAY_VERIFIED'
+                                ? 'bg-indigo-50 text-indigo-700'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {p.verificationSource === 'GATEWAY_VERIFIED'
+                              ? 'GATEWAY_VERIFIED'
+                              : p.verificationSource === 'CLIENT_SUBMITTED'
+                              ? 'CLIENT_SUBMITTED (MANUAL)'
+                              : 'MANUAL_OWNER'}
+                          </span>
                         </td>
                         <td className="py-3 px-4 font-mono text-xs font-bold text-[#0F172A] tabular-nums">
                           {formatCurrencyINR(p.amount)}
+                          {p.partialPayment && (
+                            <span className="block text-[10px] font-normal text-[#0032A0]">Partial</span>
+                          )}
                         </td>
                         <td className="py-3 px-4">
-                          {p.receiptUrl ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {p.receiptUrl && (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewReceiptUrl(p.receiptUrl || null)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-[#0032A0] border border-[#E2E8F0] rounded hover:bg-slate-50"
+                              >
+                                <Eye className="w-3 h-3" />
+                                Proof
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => setPreviewReceiptUrl(p.receiptUrl || null)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-[#0032A0] border border-[#E2E8F0] rounded hover:bg-slate-50"
+                              disabled={busy}
+                              onClick={() => handleViewOfficialReceipt(p.id)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-slate-700 border border-[#E2E8F0] rounded hover:bg-slate-50"
                             >
-                              <Eye className="w-3 h-3" />
+                              <FileText className="w-3 h-3" />
                               Receipt
                             </button>
-                          ) : (
-                            <span className="text-[11px] text-slate-400">—</span>
-                          )}
+                          </div>
                         </td>
                         <td className="py-3 px-4">
                           <span
@@ -805,7 +951,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                                 ? 'bg-emerald-50 text-emerald-700'
                                 : p.status === 'PENDING'
                                 ? 'bg-amber-50 text-amber-800'
-                                : p.status === 'REJECTED'
+                                : p.status === 'REJECTED' || p.status === 'FAILED'
                                 ? 'bg-red-50 text-red-700'
                                 : 'bg-slate-100 text-slate-600'
                             }`}
@@ -813,14 +959,17 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                             <CheckCircle2 className="w-3 h-3" />
                             {p.status}
                           </span>
-                          {p.rejectionReason && (
-                            <p className="text-[11px] text-red-600 mt-0.5 max-w-[180px] truncate" title={p.rejectionReason}>
-                              {p.rejectionReason}
+                          {(p.rejectionReason || p.failureReason) && (
+                            <p
+                              className="text-[11px] text-red-600 mt-0.5 max-w-[180px] truncate"
+                              title={p.rejectionReason || p.failureReason}
+                            >
+                              {p.rejectionReason || p.failureReason}
                             </p>
                           )}
                         </td>
                         <td className="py-3 px-4 text-right">
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
                             {p.status === 'PENDING' && (
                               <>
                                 <button
@@ -857,6 +1006,15 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                                 Refund
                               </button>
                             )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => openEditPaymentModal(p)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] text-slate-700 rounded-lg hover:bg-slate-50"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              Edit
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -884,26 +1042,120 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
             </div>
 
             <form onSubmit={handleRecordManualPayment} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Pending Invoice *</label>
-                <select
-                  required
-                  value={manualModalInvoice?.id || selectedInvoiceId}
-                  onChange={(e) => {
-                    const inv = openInvoices.find((i) => i.id === e.target.value) || null;
-                    setManualModalInvoice(inv);
-                    setSelectedInvoiceId(e.target.value);
-                    if (inv) setPayerName(inv.organizationName);
-                  }}
-                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setManualTargetType('INVOICE')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md ${
+                    manualTargetType === 'INVOICE'
+                      ? 'bg-white text-[#0032A0] shadow-xs'
+                      : 'text-slate-600'
+                  }`}
                 >
-                  <option value="">Select open invoice...</option>
-                  {openInvoices.map((inv) => (
-                    <option key={inv.id} value={inv.id}>
-                      {inv.invoiceNumber} — {inv.organizationName} ({formatCurrencyINR(inv.totalAmount)})
-                    </option>
-                  ))}
-                </select>
+                  Open Invoice ({openInvoices.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualTargetType('DIRECT_ORG');
+                    setManualModalInvoice(null);
+                  }}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md ${
+                    manualTargetType === 'DIRECT_ORG'
+                      ? 'bg-white text-[#0032A0] shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Direct Client Payment
+                </button>
+              </div>
+
+              {manualTargetType === 'INVOICE' ? (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Open Invoice *</label>
+                  <select
+                    required
+                    value={manualModalInvoice?.id || selectedInvoiceId}
+                    onChange={(e) => {
+                      const inv = openInvoices.find((i) => i.id === e.target.value) || null;
+                      setManualModalInvoice(inv);
+                      setSelectedInvoiceId(e.target.value);
+                      if (inv) {
+                        setPayerName(inv.organizationName);
+                        const bal =
+                          typeof inv.balanceDue === 'number'
+                            ? inv.balanceDue
+                            : Math.max(0, inv.totalAmount - (inv.paidAmount || 0));
+                        setManualAmount(String(bal));
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                  >
+                    <option value="">Select open invoice...</option>
+                    {openInvoices.map((inv) => {
+                      const bal =
+                        typeof inv.balanceDue === 'number'
+                          ? inv.balanceDue
+                          : Math.max(0, inv.totalAmount - (inv.paidAmount || 0));
+                      return (
+                        <option key={inv.id} value={inv.id}>
+                          {inv.invoiceNumber} — {inv.organizationName} (Due {formatCurrencyINR(bal)} / Total{' '}
+                          {formatCurrencyINR(inv.totalAmount)})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Client Organization *</label>
+                  <select
+                    required
+                    value={manualOrgId}
+                    onChange={(e) => {
+                      setManualOrgId(e.target.value);
+                      const org = data.organizations.find((o) => o.id === e.target.value);
+                      if (org) setPayerName(org.instituteName);
+                    }}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                  >
+                    {data.organizations.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.instituteName} ({o.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Amount Paid (INR{manualTargetType === 'INVOICE' ? ', supports partial' : ' *'})
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    required={manualTargetType === 'DIRECT_ORG'}
+                    value={manualAmount}
+                    onChange={(e) => setManualAmount(e.target.value)}
+                    placeholder="e.g. 2500 or full balance"
+                    className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Initial Status</label>
+                  <select
+                    value={manualStatus}
+                    onChange={(e) => setManualStatus(e.target.value as SaasPaymentRecord['status'])}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                  >
+                    <option value="VERIFIED">Paid / Verified (Manual Owner)</option>
+                    <option value="PENDING">Pending Review</option>
+                    <option value="FAILED">Failed</option>
+                    <option value="REFUNDED">Refunded</option>
+                  </select>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -994,11 +1246,15 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
               <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
                 <input
                   type="checkbox"
-                  checked={approveImmediately}
-                  onChange={(e) => setApproveImmediately(e.target.checked)}
+                  checked={extendSubscriptionOnPay}
+                  onChange={(e) => setExtendSubscriptionOnPay(e.target.checked)}
                 />
-                Approve immediately (mark invoice PAID &amp; extend subscription/license)
+                Recalculate &amp; extend subscription validity when invoice is fully paid
               </label>
+
+              <p className="text-[11px] font-mono text-slate-500 bg-slate-50 border border-[#E2E8F0] rounded p-2">
+                Audit safeguard: Recorded explicitly as MANUAL_OWNER verification (never falsely marked as automated gateway verified).
+              </p>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
                 <button
@@ -1013,7 +1269,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                   disabled={busy}
                   className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
                 >
-                  {busy ? 'Saving...' : approveImmediately ? 'Record & Verify Paid' : 'Save as Pending Review'}
+                  {busy ? 'Saving...' : `Record Payment (${manualStatus})`}
                 </button>
               </div>
             </form>
@@ -1087,6 +1343,245 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
               >
                 Open Original File
               </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Payment Modal */}
+      {editPayment && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleUpdatePaymentSubmit}
+            className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-lg max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-3.5"
+          >
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
+              <div>
+                <p className="text-xs font-mono text-[#0032A0]">{editPayment.gatewayPaymentId}</p>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">
+                  Edit Payment Record — {editPayment.organizationName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditPayment(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Status</label>
+                <select
+                  value={editPayStatus}
+                  onChange={(e) => setEditPayStatus(e.target.value as SaasPaymentRecord['status'])}
+                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                >
+                  <option value="VERIFIED">VERIFIED (Paid)</option>
+                  <option value="PENDING">PENDING</option>
+                  <option value="FAILED">FAILED</option>
+                  <option value="REJECTED">REJECTED</option>
+                  <option value="REFUNDED">REFUNDED</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
+                <select
+                  value={editPayMode}
+                  onChange={(e) => setEditPayMode(e.target.value as ManualPaymentMode)}
+                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                >
+                  {ALL_MODES.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Amount (INR)</label>
+                <input
+                  type="number"
+                  required
+                  min={1}
+                  value={editPayAmount}
+                  onChange={(e) => setEditPayAmount(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Date</label>
+                <input
+                  type="date"
+                  required
+                  value={editPayDate}
+                  onChange={(e) => setEditPayDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">UTR / Transaction ID</label>
+                <input
+                  type="text"
+                  required
+                  minLength={4}
+                  value={editPayUtr}
+                  onChange={(e) => setEditPayUtr(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Payer Name</label>
+                <input
+                  type="text"
+                  value={editPayPayer}
+                  onChange={(e) => setEditPayPayer(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
+              <input
+                type="text"
+                value={editPayNotes}
+                onChange={(e) => setEditPayNotes(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Status Change / Audit Reason</label>
+              <input
+                type="text"
+                value={editPayReason}
+                onChange={(e) => setEditPayReason(e.target.value)}
+                placeholder="Reason for edit or status transition"
+                className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editRecalcValidity}
+                onChange={(e) => setEditRecalcValidity(e.target.checked)}
+              />
+              Recalculate invoice &amp; subscription validity automatically
+            </label>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                onClick={() => setEditPayment(null)}
+                className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+              >
+                {busy ? 'Updating...' : 'Save Payment Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Official Payment Receipt Modal */}
+      {officialReceipt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-xl max-h-[92dvh] overflow-y-auto p-6 space-y-4">
+            <div className="flex items-start justify-between border-b border-[#E2E8F0] pb-4">
+              <div>
+                <p className="text-[11px] font-mono text-[#0032A0] font-semibold uppercase">
+                  {officialReceipt.platformName} · GSTIN {officialReceipt.gstNumber}
+                </p>
+                <h3 className="font-display font-bold text-lg text-[#0F172A]">
+                  Payment Receipt #{officialReceipt.receiptNumber}
+                </h3>
+                <p className="text-xs text-slate-500">Issued {new Date(officialReceipt.issuedAt).toLocaleString()}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOfficialReceipt(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0] text-xs space-y-1">
+              <p className="font-semibold text-[#0F172A]">
+                Verification Type:{' '}
+                <span className="font-mono text-[#0032A0]">{officialReceipt.verificationLabel}</span>
+              </p>
+              <p className="text-slate-600">
+                Status: <strong className="font-mono">{officialReceipt.status}</strong> · Source:{' '}
+                <span className="font-mono">{officialReceipt.verificationSource}</span>
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 border border-[#E2E8F0] rounded-lg">
+                <p className="text-slate-500">Billed To</p>
+                <p className="font-semibold text-[#0F172A]">{officialReceipt.instituteName}</p>
+                <p className="text-slate-600">{officialReceipt.billingEmail}</p>
+                <p className="font-mono text-[11px] text-slate-400">{officialReceipt.organizationId}</p>
+              </div>
+              <div className="p-3 border border-[#E2E8F0] rounded-lg">
+                <p className="text-slate-500">Transaction Reference</p>
+                <p className="font-mono font-semibold text-[#0F172A]">{officialReceipt.utrOrReference}</p>
+                <p className="text-slate-600">
+                  {officialReceipt.paymentMode} · {officialReceipt.paidDate}
+                </p>
+                <p className="text-slate-500">Payer: {officialReceipt.payerName || officialReceipt.instituteName}</p>
+              </div>
+            </div>
+
+            <div className="border border-[#E2E8F0] rounded-lg overflow-hidden text-xs">
+              <div className="bg-slate-50 px-4 py-2 font-mono font-semibold text-slate-600 flex justify-between">
+                <span>Invoice {officialReceipt.invoiceNumber}</span>
+                <span>{officialReceipt.planCode} ({officialReceipt.billingCycle})</span>
+              </div>
+              <div className="p-4 space-y-1.5">
+                <p className="text-slate-700">{officialReceipt.description}</p>
+                <div className="flex justify-between pt-2 border-t border-slate-100 font-mono">
+                  <span className="text-slate-500">Base Amount</span>
+                  <span>{formatCurrencyINR(officialReceipt.subtotal)}</span>
+                </div>
+                <div className="flex justify-between font-mono">
+                  <span className="text-slate-500">GST Included</span>
+                  <span>{formatCurrencyINR(officialReceipt.gstAmount)}</span>
+                </div>
+                <div className="flex justify-between pt-2 border-t border-slate-200 font-mono font-bold text-sm text-[#0F172A]">
+                  <span>Amount Paid</span>
+                  <span>{formatCurrencyINR(officialReceipt.amount)}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print Receipt
+              </button>
+              <button
+                type="button"
+                onClick={() => setOfficialReceipt(null)}
+                className="px-3.5 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+              >
+                Close
+              </button>
             </div>
           </div>
         </div>

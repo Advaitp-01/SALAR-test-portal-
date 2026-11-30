@@ -7,6 +7,7 @@ import {
   CalendarCheck,
   Check,
   ClipboardCheck,
+  Clock,
   Copy,
   CreditCard,
   Database,
@@ -19,11 +20,14 @@ import {
   LogOut,
   Menu,
   Package,
+  Receipt,
   Settings,
+  ShieldCheck,
   Users,
   X,
 } from 'lucide-react';
-import { firebaseProjectId } from '../../lib/firebase';
+import { firebaseProjectId, isAuthorizedAdminEmail } from '../../lib/firebase';
+import { formatCurrencyINR } from '../../lib/portalService';
 import { useAuth } from '../../context/AuthContext';
 import type { AdminModule } from '../../types/portal';
 
@@ -46,6 +50,7 @@ const SIDEBAR_ITEMS: Array<{ id: AdminModule; label: string; icon: React.Compone
   { id: 'results', label: 'Results & Recording', icon: Award },
   { id: 'evaluation', label: 'Evaluation', icon: ClipboardCheck },
   { id: 'payments', label: 'Payments', icon: CreditCard },
+  { id: 'subscription', label: 'Plan & Billing', icon: Receipt },
   { id: 'courses', label: 'Courses', icon: Package },
   { id: 'test-series', label: 'Test Series', icon: FileSpreadsheet },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -57,6 +62,8 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
     tenantContext,
     firebaseUser,
     isIsolatedTenant,
+    isCloudDeviceConnected,
+    linkedCloudDevice,
     cloudAuthNeeded,
     cloudLinkError,
     clearCloudLinkError,
@@ -70,6 +77,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
   const [copiedDomain, setCopiedDomain] = useState(false);
   const instituteInitial = (settings.instituteName.trim().charAt(0) || 'S').toUpperCase();
   const activeCloudError = localCloudError || cloudLinkError;
+  const isStudentAccountBlocking = Boolean(
+    firebaseUser && !isCloudDeviceConnected && !isAuthorizedAdminEmail(firebaseUser.email)
+  );
   const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
   const isUnauthorizedDomain =
     activeCloudError.includes('unauthorized-domain') || activeCloudError.includes('Authorized domains');
@@ -159,20 +169,42 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
 
       {/* Account Footer */}
       <div className="p-3 border-t border-[#E2E8F0] bg-slate-50 shrink-0 space-y-2">
-        <div className="px-2 py-1">
+        <div className="px-2 py-1 space-y-1">
           <p className="text-xs font-semibold text-[#0F172A] truncate">
             {firebaseUser?.email || tenantContext?.email || settings.email || 'Super Admin Session'}
           </p>
-          <p className="text-[11px] font-mono text-slate-500">SUPER_ADMIN</p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-mono text-slate-500">SUPER_ADMIN</p>
+            {!isIsolatedTenant && isCloudDeviceConnected && (
+              <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                <ShieldCheck className="w-3 h-3" />
+                Cloud Linked
+              </span>
+            )}
+          </div>
+          {!isIsolatedTenant && isCloudDeviceConnected && linkedCloudDevice && (
+            <p className="text-[10px] font-mono text-slate-400 truncate">
+              Permanent device · {linkedCloudDevice.label}
+            </p>
+          )}
         </div>
         <button
           type="button"
-          onClick={logout}
+          onClick={() => void logout()}
           className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-red-600 bg-white border border-[#E2E8F0] hover:bg-red-50 rounded-lg transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" />
-          Sign Out
+          {!isIsolatedTenant && isCloudDeviceConnected ? 'Lock & Exit Admin' : 'Sign Out'}
         </button>
+        {!isIsolatedTenant && (isCloudDeviceConnected || linkedCloudDevice) && (
+          <button
+            type="button"
+            onClick={() => void logout({ unlinkDevice: true })}
+            className="w-full text-center text-[11px] font-medium text-slate-500 hover:text-red-600 py-1 transition-colors"
+          >
+            Unlink This Device &amp; Sign Out
+          </button>
+        )}
       </div>
     </div>
   );
@@ -207,7 +239,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
           </span>
           <button
             type="button"
-            onClick={logout}
+            onClick={() => void logout()}
             className="text-xs font-semibold text-red-600 px-2 py-1"
           >
             Exit
@@ -244,27 +276,83 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                   </>
                 )}
               </div>
-              <a
-                href={`/pay?org=${encodeURIComponent(tenantContext.organizationId || '')}`}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] rounded-lg whitespace-nowrap shrink-0"
-              >
-                Upgrade / Billing
-              </a>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onSelectModule('subscription')}
+                  className="px-3 py-1.5 text-xs font-semibold text-[#0032A0] bg-white border border-blue-200 hover:bg-blue-100 rounded-lg whitespace-nowrap"
+                >
+                  Plan &amp; Invoices
+                </button>
+                <a
+                  href={`/pay?org=${encodeURIComponent(tenantContext.organizationId || '')}`}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] rounded-lg whitespace-nowrap"
+                >
+                  Upgrade / Billing
+                </a>
+              </div>
             </div>
           );
         })()}
 
-        {/* Optional / Required one-time cloud link if authenticated only via server passcode on primary root portal */}
-        {!firebaseUser && !isIsolatedTenant && (
+        {/* Read-Only Access Enforcement Banner */}
+        {tenantContext?.readOnly && (
+          <div className="bg-amber-50 border-b border-amber-300 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2 text-xs text-amber-950">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <p>
+                <strong className="font-semibold">Read-Only Mode Active (Server Enforced):</strong> Trial or billing period expired. Existing records and reports remain readable; creating or modifying data is disabled on the backend until renewed.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectModule('subscription')}
+              className="px-3 py-1.5 text-xs font-semibold bg-amber-900 text-white rounded-lg hover:bg-amber-950 whitespace-nowrap shrink-0"
+            >
+              View Plan &amp; Renew
+            </button>
+          </div>
+        )}
+
+        {/* Grace Period Warning Banner */}
+        {tenantContext?.inGracePeriod && (
+          <div className="bg-orange-50 border-b border-orange-300 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2 text-xs text-orange-950">
+              <Clock className="w-4 h-4 text-orange-700 shrink-0 mt-0.5" />
+              <p>
+                <strong className="font-semibold">
+                  Grace Period Active ({tenantContext.graceDaysRemaining ?? 0} day(s) remaining):
+                </strong>{' '}
+                {tenantContext.pendingBalance && tenantContext.pendingBalance > 0
+                  ? `Pending balance ${formatCurrencyINR(tenantContext.pendingBalance)}. `
+                  : ''}
+                Renew or settle invoices before grace expiry to avoid automatic suspension.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectModule('subscription')}
+              className="px-3 py-1.5 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a] whitespace-nowrap shrink-0"
+            >
+              Billing &amp; Support
+            </button>
+          </div>
+        )}
+
+        {/* One-time Cloud Device Link banner shown only when this device is not yet linked to authorized admin Google account */}
+        {!isIsolatedTenant && !isCloudDeviceConnected && (
           <div className="bg-amber-50/80 border-b border-amber-200 px-4 sm:px-6 py-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2 text-xs text-slate-700">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <p>
-                  {cloudAuthNeeded
+                  {isStudentAccountBlocking
+                    ? `This browser currently has student account (${firebaseUser?.email}) active. `
+                    : cloudAuthNeeded
                     ? 'Cloud Firestore requires Google authorization to sync Students, Exams, Attempts, and Payments. '
                     : 'Passcode session active. '}
-                  Link your authorized admin account (<span className="font-mono font-semibold">gurukulclassestech@gmail.com</span>) once for live cloud sync.
+                  Link <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> once to permanently
+                  connect this device to Cloud Firestore.
                 </p>
               </div>
               <button
@@ -273,7 +361,11 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                 onClick={handleLinkCloudAccount}
                 className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap"
               >
-                {linkingCloud ? 'Linking Cloud Account...' : 'Link Cloud Account (One-Time)'}
+                {linkingCloud
+                  ? 'Linking Cloud Device...'
+                  : linkedCloudDevice || isStudentAccountBlocking
+                  ? 'Reconnect This Device to Cloud'
+                  : 'Link This Device (One-Time)'}
               </button>
             </div>
 

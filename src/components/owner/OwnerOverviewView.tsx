@@ -66,17 +66,17 @@ export const OwnerOverviewView: React.FC<OwnerOverviewViewProps> = ({ data, onNa
     mod: OwnerModuleId;
   }> = [
     { label: 'Total Clients', value: String(m.totalClients), sub: `${m.activeClients} active`, mod: 'clients' },
-    { label: 'Active Clients', value: String(m.activeClients), sub: 'Live tenant portals', mod: 'clients' },
-    { label: 'Total Licenses', value: String(m.totalLicenses), sub: `${m.activeLicenses} active`, mod: 'licenses' },
-    { label: 'Active Licenses', value: String(m.activeLicenses), sub: 'HMAC-SHA256 verified', mod: 'licenses' },
-    { label: 'Available Allocations', value: String(m.availableAllocations), sub: 'Ready for assignment', mod: 'allocations' },
-    { label: 'Assigned Portals', value: String(m.assignedAllocations), sub: `${data.portalAllocations.length} total slots`, mod: 'allocations' },
-    { label: 'Monthly Recurring Rev', value: formatCurrencyINR(m.mrr), sub: 'Computed from active subs', mod: 'billing' },
-    { label: 'Annual Recurring Rev', value: formatCurrencyINR(m.arr), sub: 'MRR × 12', mod: 'billing' },
+    { label: 'Trial Portals', value: String(m.trialClients ?? 0), sub: `${m.expiredTrialsCount ?? 0} expired trials`, mod: 'trial-portals' },
+    { label: 'Active Licenses', value: String(m.activeLicenses), sub: `${m.totalLicenses} total keys`, mod: 'licenses' },
+    { label: 'Available Allocations', value: String(m.availableAllocations), sub: `${m.assignedAllocations} assigned`, mod: 'allocations' },
+    { label: 'Monthly Recurring Rev', value: formatCurrencyINR(m.mrr), sub: 'Active subscriptions MRR', mod: 'subscriptions' },
+    { label: 'Collected Revenue', value: formatCurrencyINR(m.collectedRevenue ?? 0), sub: 'Verified paid receipts', mod: 'payments' },
     { label: 'Pending Payments', value: formatCurrencyINR(m.pendingPaymentsTotal), sub: `${m.pendingPaymentsCount} open invoice(s)`, mod: 'billing' },
+    { label: 'Open Support Tickets', value: String(m.openTicketsCount ?? 0), sub: 'Client portal inquiries', mod: 'support' },
     { label: 'Expiring Licenses (30d)', value: String(m.expiringLicensesCount), sub: 'Requires renewal follow-up', mod: 'licenses' },
     { label: 'Total Students', value: String(m.totalStudentsAcrossClients), sub: 'Across active clients', mod: 'analytics' },
     { label: 'Total Exams Hosted', value: String(m.totalExamsAcrossClients), sub: 'Across active tenants', mod: 'analytics' },
+    { label: 'Annual Recurring Rev', value: formatCurrencyINR(m.arr), sub: 'MRR × 12', mod: 'subscriptions' },
     { label: 'Server Health', value: infra.serverHealth, sub: `CPU ${infra.cpuLoadPercent}% · ${infra.cpuCores} cores`, mod: 'infrastructure' },
     { label: 'Memory / Disk Usage', value: `${infra.memoryPercent}% / ${infra.diskPercent}%`, sub: `${infra.memoryUsedMb}MB RAM`, mod: 'infrastructure' },
     { label: 'API Traffic & Latency', value: `${infra.requestsPerMin}/m`, sub: `${infra.avgResponseMs}ms avg · ${infra.errorRatePercent}% err`, mod: 'load-balancing' },
@@ -319,11 +319,27 @@ export const OwnerOverviewView: React.FC<OwnerOverviewViewProps> = ({ data, onNa
           </button>
           <button
             type="button"
+            onClick={() => onNavigate('subscriptions')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-[#E2E8F0] text-[#0F172A] rounded-lg hover:bg-slate-50"
+          >
+            <CreditCard className="w-3.5 h-3.5 text-[#0032A0]" />
+            Subscriptions
+          </button>
+          <button
+            type="button"
             onClick={() => onNavigate('billing')}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-[#E2E8F0] text-[#0F172A] rounded-lg hover:bg-slate-50"
           >
             <CreditCard className="w-3.5 h-3.5 text-[#0032A0]" />
             Invoices &amp; Billing
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('support')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white border border-[#E2E8F0] text-[#0F172A] rounded-lg hover:bg-slate-50"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+            Support ({m.openTicketsCount ?? 0})
           </button>
           <button
             type="button"

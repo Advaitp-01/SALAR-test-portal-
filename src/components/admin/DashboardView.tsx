@@ -36,8 +36,8 @@ interface DashboardViewProps {
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
-  const { syncStatus, settings, tenantContext, isIsolatedTenant, firebaseUser, cloudAuthNeeded } = useAuth();
-  const needsCloudAuth = !isIsolatedTenant && (!firebaseUser || cloudAuthNeeded);
+  const { syncStatus, settings, tenantContext, isIsolatedTenant, isCloudDeviceConnected, cloudAuthNeeded } = useAuth();
+  const needsCloudAuth = !isIsolatedTenant && (!isCloudDeviceConnected || cloudAuthNeeded);
   const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [courses, setCourses] = useState<Course[]>([]);

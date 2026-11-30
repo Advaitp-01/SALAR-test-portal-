@@ -7,6 +7,7 @@ import type { Express, Request, Response, NextFunction } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createSalarRouter, telemetryMiddleware } from './salarRouter.ts';
 import { SERVER_KEYS } from './salarStore.ts';
+import { checkOrgAccessGuard, logClientLoginActivity } from './saasService.ts';
 import { ADMIN_CRED_FILE, ROOT_DIR, UPLOADS_DIR } from './runtimePaths.ts';
 import {
   cloudPersistenceMiddleware,
@@ -17,24 +18,52 @@ import {
 
 dotenv.config();
 
-interface AdminCredRecord {
-  salt: string;
-  hash: string;
-  claimedAt: string;
+interface TrustedCloudDevice {
+  deviceId: string;
+  email: string;
+  label: string;
+  linkedAt: string;
+  lastSeenAt: string;
 }
 
-function readClaimedAdminCred(): AdminCredRecord | null {
+interface AdminCredRecord {
+  salt?: string;
+  hash?: string;
+  claimedAt?: string;
+  trustedDevices?: Record<string, TrustedCloudDevice>;
+}
+
+function readAdminGateFileRaw(): AdminCredRecord {
   try {
-    if (!fs.existsSync(ADMIN_CRED_FILE)) return null;
+    if (!fs.existsSync(ADMIN_CRED_FILE)) return {};
     const raw = fs.readFileSync(ADMIN_CRED_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as AdminCredRecord;
-    if (parsed && typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
-      return parsed;
-    }
-    return null;
+    return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
-    return null;
+    return {};
   }
+}
+
+function readClaimedAdminCred(): { salt: string; hash: string; claimedAt: string } | null {
+  const parsed = readAdminGateFileRaw();
+  if (
+    parsed &&
+    typeof parsed.salt === 'string' &&
+    parsed.salt.length > 0 &&
+    typeof parsed.hash === 'string' &&
+    parsed.hash.length > 0
+  ) {
+    return {
+      salt: parsed.salt,
+      hash: parsed.hash,
+      claimedAt: parsed.claimedAt || '',
+    };
+  }
+  return null;
+}
+
+function isValidDeviceId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{6,80}$/.test(id.trim());
 }
 
 function hashPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
@@ -56,7 +85,8 @@ function getSessionSecret(): string {
 }
 
 function signSessionToken(payload: { role: string; sub: string; exp: number }): string {
-  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const claims = { ...payload, tokenType: 'SALAR_ROOT_ADMIN_V1' };
+  const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
@@ -71,14 +101,25 @@ function verifySessionToken(token: string): { role: string; sub: string; exp: nu
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as {
-      role: string;
-      sub: string;
-      exp: number;
+      role?: string;
+      sub?: string;
+      tokenType?: string;
+      orgId?: string;
+      exp?: number;
     };
-    if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+    if (
+      !parsed ||
+      parsed.tokenType !== 'SALAR_ROOT_ADMIN_V1' ||
+      parsed.role !== 'SUPER_ADMIN' ||
+      typeof parsed.sub !== 'string' ||
+      !parsed.sub ||
+      'orgId' in parsed ||
+      typeof parsed.exp !== 'number' ||
+      Date.now() > parsed.exp
+    ) {
       return null;
     }
-    return parsed;
+    return { role: parsed.role, sub: parsed.sub, exp: parsed.exp };
   } catch {
     return null;
   }
@@ -323,8 +364,10 @@ export function createApiApp(): Express {
       res.status(400).json({ error: 'Passcode must be between 6 and 128 characters.' });
       return;
     }
+    const existingRaw = readAdminGateFileRaw();
     const { salt, hash } = hashPasscode(passcode);
     const record: AdminCredRecord = {
+      ...existingRaw,
       salt,
       hash,
       claimedAt: new Date().toISOString(),
@@ -345,17 +388,47 @@ export function createApiApp(): Express {
       res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
       return;
     }
+    const guard = checkOrgAccessGuard('SALAR-ORG-00001');
+    if (guard?.evalResult.blocked) {
+      void logClientLoginActivity({
+        organizationId: 'SALAR-ORG-00001',
+        tenantId: guard.org.tenantId,
+        userEmail: guard.org.email,
+        userName: guard.org.contactPerson,
+        role: 'CLIENT_SUPER_ADMIN',
+        ip: String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim() || '127.0.0.1',
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 160),
+        status: 'BLOCKED',
+        reason: guard.evalResult.blockReason || 'Portal access blocked',
+      });
+      res.status(403).json({ error: guard.evalResult.blockReason || 'Portal access is currently suspended.' });
+      return;
+    }
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
     if (!passcode) {
       res.status(400).json({ error: 'Passcode is required.' });
       return;
     }
 
+    const reqIp = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim() || '127.0.0.1';
+    const reqUa = String(req.headers['user-agent'] || '').slice(0, 160);
+
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
     if (envPasscode && envPasscode.length > 0) {
       const a = Buffer.from(passcode);
       const b = Buffer.from(envPasscode);
       if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        void logClientLoginActivity({
+          organizationId: 'SALAR-ORG-00001',
+          tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
+          userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+          userName: guard?.org.contactPerson || 'Prof. Giri Sir',
+          role: 'CLIENT_SUPER_ADMIN',
+          ip: reqIp,
+          userAgent: reqUa,
+          status: 'FAILED',
+          reason: 'Invalid administrator passcode',
+        });
         res.status(401).json({ error: 'Invalid administrator passcode.' });
         return;
       }
@@ -365,6 +438,16 @@ export function createApiApp(): Express {
         exp: Date.now() + ADMIN_SESSION_TTL_MS,
       });
       setAdminSessionCookie(req, res, token);
+      void logClientLoginActivity({
+        organizationId: 'SALAR-ORG-00001',
+        tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
+        userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+        userName: guard?.org.contactPerson || 'Prof. Giri Sir',
+        role: 'CLIENT_SUPER_ADMIN',
+        ip: reqIp,
+        userAgent: reqUa,
+        status: 'SUCCESS',
+      });
       res.json({ ok: true, token });
       return;
     }
@@ -376,6 +459,17 @@ export function createApiApp(): Express {
     }
 
     if (!verifyPasscode(passcode, claimed.salt, claimed.hash)) {
+      void logClientLoginActivity({
+        organizationId: 'SALAR-ORG-00001',
+        tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
+        userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+        userName: guard?.org.contactPerson || 'Prof. Giri Sir',
+        role: 'CLIENT_SUPER_ADMIN',
+        ip: reqIp,
+        userAgent: reqUa,
+        status: 'FAILED',
+        reason: 'Invalid administrator passcode',
+      });
       res.status(401).json({ error: 'Invalid administrator passcode.' });
       return;
     }
@@ -386,6 +480,16 @@ export function createApiApp(): Express {
       exp: Date.now() + ADMIN_SESSION_TTL_MS,
     });
     setAdminSessionCookie(req, res, token);
+    void logClientLoginActivity({
+      organizationId: 'SALAR-ORG-00001',
+      tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
+      userEmail: guard?.org.email || 'gurukulclassestech@gmail.com',
+      userName: guard?.org.contactPerson || 'Prof. Giri Sir',
+      role: 'CLIENT_SUPER_ADMIN',
+      ip: reqIp,
+      userAgent: reqUa,
+      status: 'SUCCESS',
+    });
     res.json({ ok: true, token });
   });
 
@@ -394,7 +498,17 @@ export function createApiApp(): Express {
       res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
       return;
     }
+    const guard = checkOrgAccessGuard('SALAR-ORG-00001');
+    if (guard?.evalResult.blocked) {
+      res.status(403).json({ error: guard.evalResult.blockReason || 'Portal access is currently suspended.' });
+      return;
+    }
     const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+    const deviceLabel =
+      typeof req.body?.deviceLabel === 'string' && req.body.deviceLabel.trim()
+        ? req.body.deviceLabel.trim().slice(0, 80)
+        : 'Browser Device';
     if (!idToken) {
       res.status(400).json({ error: 'Missing Firebase ID token.' });
       return;
@@ -405,16 +519,75 @@ export function createApiApp(): Express {
         res.status(403).json({ error: 'Unauthorized Google account for admin session.' });
         return;
       }
+      if (isValidDeviceId(deviceId)) {
+        const rawGate = readAdminGateFileRaw();
+        const trusted = rawGate.trustedDevices ? { ...rawGate.trustedDevices } : {};
+        const now = new Date().toISOString();
+        const prev = trusted[deviceId];
+        trusted[deviceId] = {
+          deviceId,
+          email: verified.email,
+          label: deviceLabel,
+          linkedAt: prev?.linkedAt || now,
+          lastSeenAt: now,
+        };
+        const keys = Object.keys(trusted);
+        if (keys.length > 25) {
+          keys
+            .sort((a, b) => trusted[a].lastSeenAt.localeCompare(trusted[b].lastSeenAt))
+            .slice(0, keys.length - 25)
+            .forEach((oldKey) => delete trusted[oldKey]);
+        }
+        fs.writeFileSync(
+          ADMIN_CRED_FILE,
+          JSON.stringify({ ...rawGate, trustedDevices: trusted }, null, 2),
+          'utf-8'
+        );
+        markCloudDirty('admin_gate');
+      }
       const token = signSessionToken({
         role: 'SUPER_ADMIN',
         sub: `google:${verified.email}`,
         exp: Date.now() + ADMIN_SESSION_TTL_MS,
       });
       setAdminSessionCookie(req, res, token);
-      res.json({ ok: true, token });
+      void logClientLoginActivity({
+        organizationId: 'SALAR-ORG-00001',
+        tenantId: guard?.org.tenantId || 'tenant-gurukul-001',
+        userEmail: verified.email,
+        userName: guard?.org.contactPerson || 'Google Admin',
+        role: 'CLIENT_SUPER_ADMIN',
+        ip: String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim() || '127.0.0.1',
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 160),
+        status: 'SUCCESS',
+      });
+      res.json({ ok: true, token, deviceLinked: isValidDeviceId(deviceId), email: verified.email });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to verify Firebase token.' });
     }
+  });
+
+  app.post('/api/auth/admin/device-unlink', requireAdminToken, (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+      return;
+    }
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+    if (isValidDeviceId(deviceId)) {
+      const rawGate = readAdminGateFileRaw();
+      if (rawGate.trustedDevices && rawGate.trustedDevices[deviceId]) {
+        const trusted = { ...rawGate.trustedDevices };
+        delete trusted[deviceId];
+        fs.writeFileSync(
+          ADMIN_CRED_FILE,
+          JSON.stringify({ ...rawGate, trustedDevices: trusted }, null, 2),
+          'utf-8'
+        );
+        markCloudDirty('admin_gate');
+      }
+    }
+    clearAdminSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   app.post('/api/auth/admin/logout', (req: Request, res: Response) => {

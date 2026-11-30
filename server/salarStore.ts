@@ -646,6 +646,8 @@ function createInitialDatabase(): SalarDatabaseSchema {
         gstPercent: 18,
         gstAmount: 9000,
         totalAmount: 58999,
+        paidAmount: 58999,
+        balanceDue: 0,
         dueDate: now.slice(0, 10),
         paidAt: now,
         status: 'PAID',
@@ -661,19 +663,43 @@ function createInitialDatabase(): SalarDatabaseSchema {
         organizationId: org1Id,
         organizationName: "Giri Sir's Gurukul Classes",
         gateway: 'BANK_TRANSFER',
+        paymentMode: 'BANK_TRANSFER',
         gatewayOrderId: 'ORD-GC-2026-0001',
         gatewayPaymentId: 'TXN-VERIFIED-0001',
+        utrOrReference: 'TXN-VERIFIED-0001',
+        receiptNumber: 'SALAR-RCPT-2026-0001',
         idempotencyKey: 'idem-init-001',
         amount: 58999,
         gstAmount: 9000,
         currency: 'INR',
         status: 'VERIFIED',
         signatureVerified: true,
+        verificationSource: 'MANUAL_OWNER',
         verifiedOnServerBy: 'SYSTEM_BOOTSTRAP',
+        submittedBy: 'OWNER',
         createdAt: now,
         verifiedAt: now,
       },
     ],
+    subscriptionHistory: [
+      {
+        id: 'subh-001',
+        subscriptionId: 'sub-001',
+        organizationId: org1Id,
+        organizationName: "Giri Sir's Gurukul Classes",
+        action: 'ACTIVATED',
+        toPlanCode: 'PRO',
+        toStatus: 'ACTIVE',
+        toPeriodEnd: oneYearLater,
+        amount: 58999,
+        actor: 'SYSTEM_BOOTSTRAP',
+        reason: 'Primary Gurukul Classes yearly subscription initialized.',
+        timestamp: now,
+      },
+    ],
+    trialHistory: [],
+    clientLoginLogs: [],
+    supportTickets: [],
     usageRecords: [
       {
         id: 'use-001',
@@ -741,6 +767,7 @@ function createInitialDatabase(): SalarDatabaseSchema {
       allocSeq: 3,
       invoiceSeq: 1,
       dbSeq: 1,
+      receiptSeq: 1,
     },
   };
 }
@@ -961,16 +988,44 @@ export function readSalarDb(): SalarDatabaseSchema {
     }
     parsed.systemSettings.manualGateway.enabled = true;
     if (!parsed.counters) {
-      parsed.counters = { orgSeq: 1, allocSeq: 3, invoiceSeq: 1, dbSeq: 1 };
+      parsed.counters = { orgSeq: 1, allocSeq: 3, invoiceSeq: 1, dbSeq: 1, receiptSeq: 1 };
       changed = true;
     }
     if (typeof parsed.counters.dbSeq !== 'number' || parsed.counters.dbSeq < 1) {
       parsed.counters.dbSeq = Math.max(1, parsed.organizations?.length || 1);
       changed = true;
     }
+    if (typeof parsed.counters.receiptSeq !== 'number' || parsed.counters.receiptSeq < 1) {
+      parsed.counters.receiptSeq = Math.max(1, parsed.payments?.length || 1);
+      changed = true;
+    }
+    if (!Array.isArray(parsed.subscriptionHistory)) {
+      parsed.subscriptionHistory = [];
+      changed = true;
+    }
+    if (!Array.isArray(parsed.trialHistory)) {
+      parsed.trialHistory = [];
+      changed = true;
+    }
+    if (!Array.isArray(parsed.clientLoginLogs)) {
+      parsed.clientLoginLogs = [];
+      changed = true;
+    }
+    if (!Array.isArray(parsed.supportTickets)) {
+      parsed.supportTickets = [];
+      changed = true;
+    }
     if (Array.isArray(parsed.organizations)) {
       let nextSeq = parsed.counters.dbSeq;
       parsed.organizations.forEach((org) => {
+        if (!org.clientAccessPolicy) {
+          org.clientAccessPolicy = 'BLOCK_ALL';
+          changed = true;
+        }
+        if (typeof org.graceDays !== 'number' || org.graceDays < 0) {
+          org.graceDays = 7;
+          changed = true;
+        }
         if (!org.portalSlug) {
           org.portalSlug =
             org.id === 'SALAR-ORG-00001'
@@ -1003,6 +1058,32 @@ export function readSalarDb(): SalarDatabaseSchema {
       });
       parsed.counters.dbSeq = nextSeq;
     }
+    if (Array.isArray(parsed.payments)) {
+      parsed.payments.forEach((pay, idx) => {
+        if (!pay.verificationSource) {
+          pay.verificationSource =
+            pay.submittedBy === 'CLIENT_PORTAL' ? 'CLIENT_SUBMITTED' : 'MANUAL_OWNER';
+          changed = true;
+        }
+        if (!pay.receiptNumber && pay.status === 'VERIFIED') {
+          const year = new Date(pay.verifiedAt || pay.createdAt || Date.now()).getFullYear();
+          pay.receiptNumber = `SALAR-RCPT-${year}-${String(idx + 1).padStart(4, '0')}`;
+          changed = true;
+        }
+      });
+    }
+    if (Array.isArray(parsed.subscriptionInvoices)) {
+      parsed.subscriptionInvoices.forEach((inv) => {
+        if (typeof inv.paidAmount !== 'number') {
+          const verifiedSum = (parsed.payments || [])
+            .filter((p) => p.invoiceId === inv.id && p.status === 'VERIFIED')
+            .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+          inv.paidAmount = inv.status === 'PAID' ? Math.max(inv.totalAmount, verifiedSum) : verifiedSum;
+          inv.balanceDue = Math.max(0, Math.round((inv.totalAmount - inv.paidAmount) * 100) / 100);
+          changed = true;
+        }
+      });
+    }
     if (ensureSalarTestSandbox(parsed)) {
       changed = true;
     }
@@ -1023,6 +1104,30 @@ export function writeSalarDb(data: SalarDatabaseSchema): void {
   fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tempFile, DB_FILE);
   markCloudDirty('saas_db');
+}
+
+let txMutex: Promise<void> = Promise.resolve();
+
+/**
+ * Serialized atomic database transaction with deep-clone rollback.
+ * If `fn` throws, zero changes are written to disk.
+ */
+export async function runSalarTransaction<T>(fn: (db: SalarDatabaseSchema) => T | Promise<T>): Promise<T> {
+  let release!: () => void;
+  const prev = txMutex;
+  txMutex = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const current = readSalarDb();
+    const workingCopy = structuredClone(current);
+    const result = await fn(workingCopy);
+    writeSalarDb(workingCopy);
+    return result;
+  } finally {
+    release();
+  }
 }
 
 export function appendAuditLog(

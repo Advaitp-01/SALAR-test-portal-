@@ -151,12 +151,12 @@ export const ExamsView: React.FC = () => {
     tenantContext,
     settings,
     syncStatus,
-    firebaseUser,
+    isCloudDeviceConnected,
     isIsolatedTenant,
     cloudAuthNeeded,
     signInWithGoogle,
   } = useAuth();
-  const needsCloudAuth = !isIsolatedTenant && (!firebaseUser || cloudAuthNeeded);
+  const needsCloudAuth = !isIsolatedTenant && (!isCloudDeviceConnected || cloudAuthNeeded);
   const examCodePrefix =
     tenantContext?.portalPath === '/'
       ? 'GC'
@@ -302,7 +302,7 @@ export const ExamsView: React.FC = () => {
         !isIsolatedTenant &&
         (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions'))
       ) {
-        if (!firebaseUser) {
+        if (!isCloudDeviceConnected) {
           notifyCloudAuthNeeded(msg);
           return 'Cloud Firestore requires your authorized Google admin account before saving. Click "Link Cloud Account Now" below (or in the top banner) and try again.';
         }
@@ -310,7 +310,7 @@ export const ExamsView: React.FC = () => {
       }
       return msg || fallbackMessage;
     },
-    [firebaseUser, isIsolatedTenant]
+    [isCloudDeviceConnected, isIsolatedTenant]
   );
 
   const handleInlineLinkCloud = async () => {

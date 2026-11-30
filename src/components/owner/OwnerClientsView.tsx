@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowRightLeft,
   Building2,
   CalendarPlus,
@@ -11,26 +13,39 @@ import {
   Download,
   ExternalLink,
   Globe,
+  History,
   KeyRound,
   Mail,
   MessageSquareShare,
   PauseCircle,
+  Pencil,
   PlayCircle,
   Plus,
   Search,
   Send,
   Share2,
+  ShieldCheck,
   Trash2,
   Upload,
+  UserCheck,
   X,
 } from 'lucide-react';
+import { formatCurrencyINR } from '../../lib/portalService';
 import { salarApi } from '../../lib/salarApi';
 import type {
+  AccessEvaluation,
   BillingCycle,
+  ClientAccessPolicy,
+  ClientLoginEvent,
   DeploymentType,
   Organization,
   OwnerBootstrapData,
   PlanCode,
+  SaasPaymentRecord,
+  SubscriptionHistoryEntry,
+  SubscriptionInvoice,
+  SubscriptionRecord,
+  TrialHistoryEntry,
 } from '../../types/salar';
 import { ShareClientPortalModal } from './ShareClientPortalModal';
 
@@ -39,6 +54,20 @@ interface OwnerClientsViewProps {
   onRefresh: () => Promise<void>;
   onReassignPortal?: (allocationId: string) => void;
 }
+
+interface OrgInspectSummary {
+  organization: Organization;
+  subscription: SubscriptionRecord | null;
+  accessEvaluation: AccessEvaluation;
+  invoices: SubscriptionInvoice[];
+  payments: SaasPaymentRecord[];
+  subscriptionHistory: SubscriptionHistoryEntry[];
+  trialHistory: TrialHistoryEntry[];
+  loginActivity: ClientLoginEvent[];
+  students: Array<{ id: string; uid: string; name: string; email: string; mobile?: string; origin?: string; status?: string }>;
+}
+
+type InspectTab = 'OVERVIEW' | 'PAYMENTS' | 'SUBSCRIPTIONS' | 'TRIALS' | 'LOGINS' | 'PASSWORDS';
 
 export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
   data,
@@ -49,9 +78,16 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED'>('ALL');
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedOrg, setSelectedOrg] = useState<Organization | null>(null);
+  const [inspectTab, setInspectTab] = useState<InspectTab>('OVERVIEW');
+  const [inspectSummary, setInspectSummary] = useState<OrgInspectSummary | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+
+  const [editOrg, setEditOrg] = useState<Organization | null>(null);
   const [shareOrg, setShareOrg] = useState<Organization | null>(null);
   const [shareAutoInvite, setShareAutoInvite] = useState(false);
   const [domainOrg, setDomainOrg] = useState<Organization | null>(null);
+  const [archiveOrg, setArchiveOrg] = useState<Organization | null>(null);
+  const [archiveReason, setArchiveReason] = useState('Archived by Platform Owner');
   const [deleteOrg, setDeleteOrg] = useState<Organization | null>(null);
   const [deleteCreateBackup, setDeleteCreateBackup] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -99,6 +135,24 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
   const [customPrice, setCustomPrice] = useState('');
   const [initialAdminPasscode, setInitialAdminPasscode] = useState('');
 
+  // Edit Client modal state
+  const [edInstituteName, setEdInstituteName] = useState('');
+  const [edShortCode, setEdShortCode] = useState('');
+  const [edContactPerson, setEdContactPerson] = useState('');
+  const [edEmail, setEdEmail] = useState('');
+  const [edMobile, setEdMobile] = useState('');
+  const [edAddress, setEdAddress] = useState('');
+  const [edCity, setEdCity] = useState('');
+  const [edState, setEdState] = useState('');
+  const [edCountry, setEdCountry] = useState('');
+  const [edWebsite, setEdWebsite] = useState('');
+  const [edPlanCode, setEdPlanCode] = useState<PlanCode>('PRO');
+  const [edStudentCap, setEdStudentCap] = useState('500');
+  const [edExamCap, setEdExamCap] = useState('100');
+  const [edCustomPrice, setEdCustomPrice] = useState('');
+  const [edAccessPolicy, setEdAccessPolicy] = useState<ClientAccessPolicy>('BLOCK_ALL');
+  const [edGraceDays, setEdGraceDays] = useState('7');
+
   // Assign Trial / Validity Dates modal state
   const [validityOrg, setValidityOrg] = useState<Organization | null>(null);
   const [validityMode, setValidityMode] = useState<'TRIAL' | 'CUSTOM_DATE' | 'QUICK_RENEW'>('TRIAL');
@@ -113,13 +167,49 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
   const [editCustomDomain, setEditCustomDomain] = useState('');
   const [keepOldRedirect, setKeepOldRedirect] = useState(true);
 
-  // Shareable portal link & passcode helpers
+  // Shareable portal link & password reset helpers
   const [lastCreatedOrg, setLastCreatedOrg] = useState<Organization | null>(null);
   const [lastCreatedPortalPath, setLastCreatedPortalPath] = useState('');
   const [lastCreatedPasscodeSet, setLastCreatedPasscodeSet] = useState(false);
   const [copiedId, setCopiedId] = useState('');
   const [newClientPasscode, setNewClientPasscode] = useState('');
+  const [studentIdentifier, setStudentIdentifier] = useState('');
+  const [newStudentPassword, setNewStudentPassword] = useState('');
   const [passcodeSaving, setPasscodeSaving] = useState(false);
+
+  const loadOrgSummary = async (orgId: string) => {
+    setInspectLoading(true);
+    try {
+      const res = await salarApi.getOrganizationSummary(orgId);
+      setInspectSummary({
+        organization: res.organization,
+        subscription: res.subscription,
+        accessEvaluation: res.accessEvaluation,
+        invoices: res.invoices || [],
+        payments: res.payments || [],
+        subscriptionHistory: res.subscriptionHistory || [],
+        trialHistory: res.trialHistory || [],
+        loginActivity: res.loginActivity || [],
+        students: res.students || [],
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to load client 360 summary.');
+    } finally {
+      setInspectLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selectedOrg) {
+      setInspectSummary(null);
+      return;
+    }
+    setInspectTab('OVERVIEW');
+    setNewClientPasscode('');
+    setStudentIdentifier('');
+    setNewStudentPassword('');
+    void loadOrgSummary(selectedOrg.id);
+  }, [selectedOrg]);
 
   const availableAllocations = data.portalAllocations.filter((a) => a.status === 'AVAILABLE');
 
@@ -259,6 +349,66 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
     }
   };
 
+  const handleOpenEditOrg = (org: Organization) => {
+    setError('');
+    setEditOrg(org);
+    setEdInstituteName(org.instituteName || '');
+    setEdShortCode(org.shortCode || '');
+    setEdContactPerson(org.contactPerson || '');
+    setEdEmail(org.email || '');
+    setEdMobile(org.mobile || '');
+    setEdAddress(org.address || '');
+    setEdCity(org.city || '');
+    setEdState(org.state || '');
+    setEdCountry(org.country || 'India');
+    setEdWebsite(org.website || '');
+    setEdPlanCode(org.planCode);
+    setEdStudentCap(String(org.studentCapacity || 500));
+    setEdExamCap(String(org.examCapacity || 100));
+    setEdCustomPrice(org.customPrice !== null && org.customPrice !== undefined ? String(org.customPrice) : '');
+    setEdAccessPolicy(org.clientAccessPolicy || 'BLOCK_ALL');
+    setEdGraceDays(String(org.graceDays ?? 7));
+  };
+
+  const handleSaveEditOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editOrg) return;
+    setError('');
+    setMessage('');
+    setSaving(true);
+    try {
+      const res = await salarApi.updateOrganization(editOrg.id, {
+        instituteName: edInstituteName.trim(),
+        shortCode: edShortCode.trim() || editOrg.shortCode,
+        contactPerson: edContactPerson.trim(),
+        email: edEmail.trim(),
+        mobile: edMobile.trim(),
+        address: edAddress.trim(),
+        city: edCity.trim(),
+        state: edState.trim(),
+        country: edCountry.trim(),
+        website: edWebsite.trim(),
+        planCode: edPlanCode,
+        studentCapacity: Number(edStudentCap) || editOrg.studentCapacity,
+        examCapacity: Number(edExamCap) || editOrg.examCapacity,
+        customPrice: edCustomPrice.trim() !== '' ? Number(edCustomPrice) : null,
+        clientAccessPolicy: edAccessPolicy,
+        graceDays: Number(edGraceDays) || 7,
+      });
+      setMessage(`Updated client organization profile & capacity for ${res.organization.instituteName}.`);
+      if (selectedOrg?.id === res.organization.id) {
+        setSelectedOrg(res.organization);
+        await loadOrgSummary(res.organization.id);
+      }
+      setEditOrg(null);
+      await onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update client organization.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleOpenChangeDomain = (org: Organization) => {
     setError('');
     setEditSlug(org.portalSlug || '');
@@ -295,37 +445,107 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
     }
   };
 
-  const handleSetClientPasscode = async (e: React.FormEvent) => {
+  const handleResetAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedOrg) return;
     setError('');
     setMessage('');
     if (newClientPasscode.trim().length < 6) {
-      setError('Client Admin Gate passcode must be at least 6 characters.');
+      setError('Client Admin passcode must be at least 6 characters.');
       return;
     }
     setPasscodeSaving(true);
     try {
-      await salarApi.setClientAdminPasscode(selectedOrg.id, newClientPasscode.trim());
-      setMessage(`Updated Admin Gate passcode for ${selectedOrg.instituteName} (${selectedOrg.id}).`);
+      const res = await salarApi.resetOrganizationPassword(selectedOrg.id, {
+        target: 'ADMIN',
+        newPassword: newClientPasscode.trim(),
+      });
+      setMessage(res.message || `Reset Admin passcode for ${selectedOrg.instituteName}.`);
       setNewClientPasscode('');
+      await loadOrgSummary(selectedOrg.id);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to set client admin passcode.');
+      setError(err instanceof Error ? err.message : 'Failed to reset client admin passcode.');
     } finally {
       setPasscodeSaving(false);
     }
   };
 
-  const handleToggleStatus = async (org: Organization, nextStatus: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED') => {
+  const handleResetStudentPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedOrg) return;
+    setError('');
+    setMessage('');
+    if (!studentIdentifier.trim()) {
+      setError('Select or enter a Student UID / Email.');
+      return;
+    }
+    if (newStudentPassword.trim().length < 6) {
+      setError('Student password must be at least 6 characters.');
+      return;
+    }
+    setPasscodeSaving(true);
+    try {
+      const res = await salarApi.resetOrganizationPassword(selectedOrg.id, {
+        target: 'STUDENT',
+        studentIdentifier: studentIdentifier.trim(),
+        newPassword: newStudentPassword.trim(),
+      });
+      setMessage(res.message || `Updated student password for ${studentIdentifier.trim()}.`);
+      setNewStudentPassword('');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to reset student password.');
+    } finally {
+      setPasscodeSaving(false);
+    }
+  };
+
+  const handleToggleStatus = async (org: Organization, nextStatus: 'ACTIVE' | 'SUSPENDED') => {
     setError('');
     setMessage('');
     setSaving(true);
     try {
       await salarApi.updateOrganization(org.id, { status: nextStatus });
       setMessage(`Updated ${org.instituteName} status to ${nextStatus}.`);
+      if (selectedOrg?.id === org.id) {
+        await loadOrgSummary(org.id);
+      }
       await onRefresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update organization.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmArchive = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!archiveOrg) return;
+    setError('');
+    setMessage('');
+    setSaving(true);
+    try {
+      await salarApi.archiveOrganization(archiveOrg.id, archiveReason.trim() || 'Archived by Platform Owner');
+      setMessage(`Safely archived ${archiveOrg.instituteName} (${archiveOrg.id}) with snapshot preserved.`);
+      if (selectedOrg?.id === archiveOrg.id) setSelectedOrg(null);
+      setArchiveOrg(null);
+      await onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to archive organization.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreOrg = async (org: Organization) => {
+    setError('');
+    setMessage('');
+    setSaving(true);
+    try {
+      await salarApi.restoreOrganization(org.id);
+      setMessage(`Restored ${org.instituteName} (${org.id}) to ACTIVE.`);
+      await onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to restore organization.');
     } finally {
       setSaving(false);
     }
@@ -467,7 +687,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setMessage('Downloaded portable SALAR platform snapshot (.json) containing all registered clients, licenses, and tenant portals.');
+      setMessage('Downloaded portable SALAR platform snapshot (.json).');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to export platform snapshot.');
     } finally {
@@ -506,15 +726,12 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div className="text-xs leading-relaxed">
                 <p className="font-bold text-amber-950">
-                  Ephemeral Vercel Storage Active (/tmp) — Connect Cloud KV or Blob for Permanent Client Persistence
+                  Ephemeral Serverless Storage (/tmp) — Connect Cloud KV or Blob for Permanent Persistence
                 </p>
                 <p className="mt-0.5 text-amber-900">
-                  Registered clients live in temporary serverless memory until you attach a persistent store. Add{' '}
-                  <span className="font-mono font-semibold">UPSTASH_REDIS_REST_URL</span> +{' '}
+                  Add <span className="font-mono font-semibold">UPSTASH_REDIS_REST_URL</span> +{' '}
                   <span className="font-mono font-semibold">UPSTASH_REDIS_REST_TOKEN</span> (or{' '}
-                  <span className="font-mono font-semibold">KV_REST_API_URL</span> +{' '}
-                  <span className="font-mono font-semibold">KV_REST_API_TOKEN</span>, or{' '}
-                  <span className="font-mono font-semibold">BLOB_READ_WRITE_TOKEN</span>) in Vercel Project Settings &gt; Environment Variables and redeploy so registered clients never vanish on refresh.
+                  <span className="font-mono font-semibold">BLOB_READ_WRITE_TOKEN</span>) in deployment settings.
                 </p>
               </div>
             </div>
@@ -742,6 +959,14 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                 </a>
                 <button
                   type="button"
+                  onClick={() => handleOpenEditOrg(org)}
+                  className="p-2 rounded-lg border border-[#E2E8F0] text-slate-700"
+                  title="Edit Client"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setShareAutoInvite(false);
                     setShareOrg(org);
@@ -751,22 +976,6 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   <Share2 className="w-3.5 h-3.5" />
                   Share
                 </button>
-                <a
-                  href={buildQuickInviteHref(org, 'whatsapp')}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="p-2 rounded-lg border border-emerald-200 text-emerald-700"
-                  title="Share on WhatsApp"
-                >
-                  <MessageSquareShare className="w-3.5 h-3.5" />
-                </a>
-                <a
-                  href={buildQuickInviteHref(org, 'email')}
-                  className="p-2 rounded-lg border border-[#E2E8F0] text-slate-600"
-                  title="Share by Email"
-                >
-                  <Mail className="w-3.5 h-3.5" />
-                </a>
                 <button
                   type="button"
                   onClick={() => handleOpenChangeDomain(org)}
@@ -775,16 +984,6 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                 >
                   <Globe className="w-3.5 h-3.5" />
                 </button>
-                {onReassignPortal && org.portalAllocationId && (
-                  <button
-                    type="button"
-                    onClick={() => onReassignPortal(org.portalAllocationId!)}
-                    className="p-2 rounded-lg border border-[#E2E8F0] text-slate-600"
-                    title="Reassign Portal"
-                  >
-                    <ArrowRightLeft className="w-3.5 h-3.5" />
-                  </button>
-                )}
                 {org.status === 'ACTIVE' ? (
                   <button
                     type="button"
@@ -805,16 +1004,29 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   >
                     <PlayCircle className="w-3.5 h-3.5" />
                   </button>
-                ) : null}
-                {lic && lic.status !== 'REVOKED' && (
+                ) : org.status === 'ARCHIVED' ? (
                   <button
                     type="button"
                     disabled={saving}
-                    onClick={() => handleOpenValidityModal(org)}
-                    className="p-2 rounded-lg border border-[#E2E8F0] text-[#0032A0]"
-                    title="Assign Trial / Validity Dates"
+                    onClick={() => handleRestoreOrg(org)}
+                    className="p-2 rounded-lg border border-emerald-200 text-emerald-700"
+                    title="Restore Client"
                   >
-                    <CalendarPlus className="w-3.5 h-3.5" />
+                    <ArchiveRestore className="w-3.5 h-3.5" />
+                  </button>
+                ) : null}
+                {!isProtectedOrg(org) && org.status !== 'ARCHIVED' && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => {
+                      setArchiveReason('Archived by Platform Owner');
+                      setArchiveOrg(org);
+                    }}
+                    className="p-2 rounded-lg border border-slate-200 text-slate-600"
+                    title="Archive Client"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
                   </button>
                 )}
                 {!isProtectedOrg(org) && (
@@ -833,7 +1045,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   onClick={() => setSelectedOrg(org)}
                   className="ml-auto px-2.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
                 >
-                  Inspect
+                  Inspect 360°
                 </button>
               </div>
             </div>
@@ -999,7 +1211,16 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                     </td>
 
                     <td className="py-3.5 px-4 text-right">
-                      <div className="inline-flex flex-wrap justify-end items-center gap-1 max-w-[260px]">
+                      <div className="inline-flex flex-wrap justify-end items-center gap-1 max-w-[280px]">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditOrg(org)}
+                          className="p-1.5 rounded border border-[#E2E8F0] text-slate-600 hover:text-[#0032A0] hover:bg-slate-50"
+                          title="Edit Client Organization"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => copyPortalUrl(`act-${org.id}`, fullPortalUrl)}
@@ -1093,7 +1314,32 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                           >
                             <PlayCircle className="w-3.5 h-3.5" />
                           </button>
+                        ) : org.status === 'ARCHIVED' ? (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleRestoreOrg(org)}
+                            className="p-1.5 rounded border border-emerald-200 text-emerald-700 hover:bg-emerald-50"
+                            title="Restore Archived Client"
+                          >
+                            <ArchiveRestore className="w-3.5 h-3.5" />
+                          </button>
                         ) : null}
+
+                        {!isProtectedOrg(org) && org.status !== 'ARCHIVED' && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => {
+                              setArchiveReason('Archived by Platform Owner');
+                              setArchiveOrg(org);
+                            }}
+                            className="p-1.5 rounded border border-slate-200 text-slate-600 hover:bg-slate-100"
+                            title="Archive Client Safely"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                          </button>
+                        )}
 
                         {lic && lic.status !== 'REVOKED' && (
                           <button
@@ -1113,7 +1359,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                             disabled={saving}
                             onClick={() => handleOpenDelete(org)}
                             className="p-1.5 rounded border border-red-200 text-red-600 hover:bg-red-50"
-                            title="Delete Client"
+                            title="Delete Client Permanently"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1121,21 +1367,10 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
 
                         <button
                           type="button"
-                          onClick={() => {
-                            setShareAutoInvite(false);
-                            setShareOrg(org);
-                          }}
-                          className="px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-50 text-[#0032A0]"
-                        >
-                          Share
-                        </button>
-
-                        <button
-                          type="button"
                           onClick={() => setSelectedOrg(org)}
                           className="px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-50"
                         >
-                          Inspect
+                          Inspect 360°
                         </button>
                       </div>
                     </td>
@@ -1146,6 +1381,266 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Edit Client Organization Modal */}
+      {editOrg && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-2xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
+              <div>
+                <p className="text-xs font-mono text-[#0032A0]">{editOrg.id}</p>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">
+                  Edit Client Organization — {editOrg.instituteName}
+                </h3>
+              </div>
+              <button type="button" onClick={() => setEditOrg(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditOrg} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Institute Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={edInstituteName}
+                    onChange={(e) => setEdInstituteName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Short Code</label>
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={edShortCode}
+                    onChange={(e) => setEdShortCode(e.target.value.toUpperCase())}
+                    className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Contact Person</label>
+                  <input
+                    type="text"
+                    value={edContactPerson}
+                    onChange={(e) => setEdContactPerson(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Admin Email *</label>
+                  <input
+                    type="email"
+                    required
+                    value={edEmail}
+                    onChange={(e) => setEdEmail(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Mobile</label>
+                  <input
+                    type="text"
+                    value={edMobile}
+                    onChange={(e) => setEdMobile(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">City</label>
+                  <input
+                    type="text"
+                    value={edCity}
+                    onChange={(e) => setEdCity(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">State</label>
+                  <input
+                    type="text"
+                    value={edState}
+                    onChange={(e) => setEdState(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Country</label>
+                  <input
+                    type="text"
+                    value={edCountry}
+                    onChange={(e) => setEdCountry(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Address</label>
+                  <input
+                    type="text"
+                    value={edAddress}
+                    onChange={(e) => setEdAddress(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Website</label>
+                  <input
+                    type="text"
+                    value={edWebsite}
+                    onChange={(e) => setEdWebsite(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Plan Tier</label>
+                  <select
+                    value={edPlanCode}
+                    onChange={(e) => setEdPlanCode(e.target.value as PlanCode)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                  >
+                    <option value="STARTER">STARTER</option>
+                    <option value="PRO">PRO</option>
+                    <option value="ENTERPRISE">ENTERPRISE</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Student Capacity</label>
+                  <input
+                    type="number"
+                    min={10}
+                    required
+                    value={edStudentCap}
+                    onChange={(e) => setEdStudentCap(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Exam Capacity</label>
+                  <input
+                    type="number"
+                    min={5}
+                    required
+                    value={edExamCap}
+                    onChange={(e) => setEdExamCap(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Custom Price Override (INR)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={edCustomPrice}
+                    onChange={(e) => setEdCustomPrice(e.target.value)}
+                    placeholder="Plan default"
+                    className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Expiry Policy</label>
+                  <select
+                    value={edAccessPolicy}
+                    onChange={(e) => setEdAccessPolicy(e.target.value as ClientAccessPolicy)}
+                    className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                  >
+                    <option value="BLOCK_ALL">BLOCK_ALL</option>
+                    <option value="READ_ONLY">READ_ONLY</option>
+                    <option value="GRACE_PERIOD">GRACE_PERIOD</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Grace Period Days</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    value={edGraceDays}
+                    onChange={(e) => setEdGraceDays(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setEditOrg(null)}
+                  className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+                >
+                  {saving ? 'Saving Changes...' : 'Save Client Profile'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Archive Organization Modal */}
+      {archiveOrg && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between">
+              <div>
+                <p className="text-xs font-mono text-amber-700">{archiveOrg.id}</p>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">
+                  Archive Client Safely — {archiveOrg.instituteName}
+                </h3>
+              </div>
+              <button type="button" onClick={() => setArchiveOrg(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmArchive} className="space-y-4">
+              <p className="text-xs text-slate-600">
+                Archiving suspends public portal access while preserving a full snapshot of the organization, domain routing, licenses, and tenant data so it can be restored anytime.
+              </p>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Archive Reason *</label>
+                <input
+                  type="text"
+                  required
+                  value={archiveReason}
+                  onChange={(e) => setArchiveReason(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setArchiveOrg(null)}
+                  className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg"
+                >
+                  {saving ? 'Archiving...' : 'Archive Client'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Share Client Portal Modal */}
       <ShareClientPortalModal
@@ -1427,7 +1922,6 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                 </div>
               </div>
 
-              {/* Date-Type Trial & Access Validity Window */}
               <div className="p-3.5 bg-slate-50 border border-[#E2E8F0] rounded-lg space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[#0F172A]">
@@ -1547,7 +2041,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving || availableAllocations.length === 0}
+                  disabled={saving}
                   className="px-4 py-2 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] rounded-lg disabled:opacity-60"
                 >
                   {saving ? 'Provisioning Client...' : 'Create Client, Tenant & Signed License'}
@@ -1558,90 +2052,412 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
         </div>
       )}
 
-      {/* Inspect Organization Drawer/Modal */}
+      {/* 360° Inspect Organization Drawer/Modal */}
       {selectedOrg && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-xl max-h-[92dvh] overflow-y-auto p-4 sm:p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
+          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-3xl max-h-[92dvh] overflow-y-auto p-4 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between border-b border-[#E2E8F0] pb-3 gap-3">
               <div>
-                <p className="text-xs font-mono text-[#0032A0]">{selectedOrg.id}</p>
+                <p className="text-xs font-mono text-[#0032A0]">
+                  {selectedOrg.id} · {selectedOrg.status}
+                  {inspectSummary?.accessEvaluation ? ` · ACCESS: ${inspectSummary.accessEvaluation.accessMode}` : ''}
+                </p>
                 <h3 className="font-display font-bold text-lg text-[#0F172A]">{selectedOrg.instituteName}</h3>
               </div>
               <button type="button" onClick={() => setSelectedOrg(null)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-3 rounded-lg bg-blue-50/70 border border-blue-200 space-y-1.5 text-xs">
-              <p className="text-[11px] font-mono font-semibold text-[#0032A0] uppercase">
-                Dedicated Client Portal Link
-              </p>
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono font-semibold text-[#0F172A] truncate">
-                  {getFullPortalUrl(selectedOrg)}
-                </span>
+
+            {/* 6 Inspect Tabs */}
+            <div className="flex flex-wrap gap-1.5 border-b border-[#E2E8F0] pb-3">
+              {(
+                [
+                  { id: 'OVERVIEW', label: 'Overview & Limits' },
+                  { id: 'PAYMENTS', label: `Payments & Invoices (${inspectSummary?.payments.length ?? 0})` },
+                  { id: 'SUBSCRIPTIONS', label: `Subscriptions (${inspectSummary?.subscriptionHistory.length ?? 0})` },
+                  { id: 'TRIALS', label: `Trial History (${inspectSummary?.trialHistory.length ?? 0})` },
+                  { id: 'LOGINS', label: `Login Activity (${inspectSummary?.loginActivity.length ?? 0})` },
+                  { id: 'PASSWORDS', label: 'Password Reset' },
+                ] as const
+              ).map((tab) => (
                 <button
+                  key={tab.id}
                   type="button"
-                  onClick={() => copyPortalUrl('inspect', getFullPortalUrl(selectedOrg))}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-blue-200 rounded font-semibold text-[#0032A0] shrink-0"
+                  onClick={() => setInspectTab(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                    inspectTab === tab.id ? 'bg-[#0032A0] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
                 >
-                  {copiedId === 'inspect' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copiedId === 'inspect' ? 'Copied' : 'Copy'}
+                  {tab.label}
                 </button>
-              </div>
+              ))}
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
-                <p className="text-slate-500">Independent Database ID</p>
-                <p className="font-mono font-semibold text-[#0F172A] mt-0.5">
-                  {selectedOrg.databaseId || 'salar_tenant_001'}
-                </p>
-                <p className="text-[11px] font-mono text-slate-400">{selectedOrg.tenantId}</p>
-              </div>
-              <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
-                <p className="text-slate-500">Portal Subdomain &amp; Allocation</p>
-                <p className="font-mono font-semibold text-[#0F172A] mt-0.5 break-all">{selectedOrg.subdomain}</p>
-                <p className="text-[11px] font-mono text-slate-400">{selectedOrg.portalAllocationId || 'Unbound'}</p>
-              </div>
-              <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
-                <p className="text-slate-500">Administrator Account</p>
-                <p className="font-semibold text-[#0F172A] mt-0.5">{selectedOrg.contactPerson}</p>
-                <p className="text-slate-600 break-all">{selectedOrg.email}</p>
-              </div>
-              <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
-                <p className="text-slate-500">Capacity Limits</p>
-                <p className="font-mono text-[#0F172A] mt-0.5">
-                  {selectedOrg.studentCapacity} students · {selectedOrg.examCapacity} exams
-                </p>
-              </div>
-            </div>
-            {selectedOrg.id !== 'SALAR-ORG-00001' && (
-              <form
-                onSubmit={handleSetClientPasscode}
-                className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0] space-y-2"
-              >
-                <label className="block text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5 text-[#0032A0]" />
-                  Set / Reset Client Admin Gate Passcode
-                </label>
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                  <input
-                    type="text"
-                    value={newClientPasscode}
-                    onChange={(e) => setNewClientPasscode(e.target.value)}
-                    placeholder="Enter new passcode (min 6 chars)"
-                    className="flex-1 px-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg bg-white"
-                  />
-                  <button
-                    type="submit"
-                    disabled={passcodeSaving}
-                    className="px-3 py-2 text-xs font-semibold bg-[#0F172A] text-white rounded-lg hover:bg-slate-800 disabled:opacity-60 shrink-0"
-                  >
-                    {passcodeSaving ? 'Saving...' : 'Update Passcode'}
-                  </button>
+
+            {inspectLoading && !inspectSummary ? (
+              <p className="py-8 text-center text-xs font-mono text-slate-500">
+                Loading live client organization summary...
+              </p>
+            ) : inspectTab === 'OVERVIEW' ? (
+              <div className="space-y-4">
+                <div className="p-3 rounded-lg bg-blue-50/70 border border-blue-200 space-y-1.5 text-xs">
+                  <p className="text-[11px] font-mono font-semibold text-[#0032A0] uppercase">
+                    Dedicated Client Portal Link
+                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-[#0F172A] truncate">
+                      {getFullPortalUrl(selectedOrg)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyPortalUrl('inspect', getFullPortalUrl(selectedOrg))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-blue-200 rounded font-semibold text-[#0032A0] shrink-0"
+                    >
+                      {copiedId === 'inspect' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedId === 'inspect' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
                 </div>
-              </form>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
+                    <p className="text-slate-500">Independent Database ID</p>
+                    <p className="font-mono font-semibold text-[#0F172A] mt-0.5">
+                      {selectedOrg.databaseId || 'salar_tenant_001'}
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-400">{selectedOrg.tenantId}</p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
+                    <p className="text-slate-500">Portal Subdomain &amp; Allocation</p>
+                    <p className="font-mono font-semibold text-[#0F172A] mt-0.5 break-all">{selectedOrg.subdomain}</p>
+                    <p className="text-[11px] font-mono text-slate-400">{selectedOrg.portalAllocationId || 'Unbound'}</p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
+                    <p className="text-slate-500">Administrator Account</p>
+                    <p className="font-semibold text-[#0F172A] mt-0.5">{selectedOrg.contactPerson}</p>
+                    <p className="text-slate-600 break-all">{selectedOrg.email}</p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 border border-[#E2E8F0]">
+                    <p className="text-slate-500">Plan, Limits &amp; Enforcement Policy</p>
+                    <p className="font-mono text-[#0F172A] mt-0.5">
+                      {selectedOrg.planCode} · {selectedOrg.studentCapacity} stu · {selectedOrg.examCapacity} exams
+                    </p>
+                    <p className="text-[11px] font-mono text-[#0032A0] mt-0.5">
+                      Policy: {selectedOrg.clientAccessPolicy || 'BLOCK_ALL'} ({selectedOrg.graceDays ?? 7}d grace)
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ) : inspectTab === 'PAYMENTS' ? (
+              <div className="space-y-4">
+                <div>
+                  <h4 className="text-xs font-mono font-bold uppercase text-slate-500 mb-2">Invoices</h4>
+                  <div className="border border-[#E2E8F0] rounded-lg overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-[#E2E8F0] font-mono text-[11px] text-slate-500">
+                        <tr>
+                          <th className="py-2 px-3">Invoice</th>
+                          <th className="py-2 px-3">Total / Paid / Due</th>
+                          <th className="py-2 px-3">Due Date</th>
+                          <th className="py-2 px-3">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {inspectSummary?.invoices.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="py-4 text-center text-slate-500">
+                              No invoices generated yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          inspectSummary?.invoices.map((inv) => {
+                            const paid = inv.paidAmount ?? (inv.status === 'PAID' ? inv.totalAmount : 0);
+                            const due = inv.balanceDue ?? Math.max(0, inv.totalAmount - paid);
+                            return (
+                              <tr key={inv.id}>
+                                <td className="py-2 px-3 font-mono font-semibold text-[#0F172A]">{inv.invoiceNumber}</td>
+                                <td className="py-2 px-3 font-mono">
+                                  {formatCurrencyINR(inv.totalAmount)} · Paid {formatCurrencyINR(paid)} · Due{' '}
+                                  {formatCurrencyINR(due)}
+                                </td>
+                                <td className="py-2 px-3 font-mono">{inv.dueDate.slice(0, 10)}</td>
+                                <td className="py-2 px-3 font-mono font-semibold">{inv.status}</td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+                <div>
+                  <h4 className="text-xs font-mono font-bold uppercase text-slate-500 mb-2">Payments</h4>
+                  <div className="border border-[#E2E8F0] rounded-lg overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-[#E2E8F0] font-mono text-[11px] text-slate-500">
+                        <tr>
+                          <th className="py-2 px-3">Payment / UTR</th>
+                          <th className="py-2 px-3">Amount</th>
+                          <th className="py-2 px-3">Verification</th>
+                          <th className="py-2 px-3">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {inspectSummary?.payments.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="py-4 text-center text-slate-500">
+                              No payments recorded yet.
+                            </td>
+                          </tr>
+                        ) : (
+                          inspectSummary?.payments.map((p) => (
+                            <tr key={p.id}>
+                              <td className="py-2 px-3 font-mono">
+                                <div className="font-semibold text-[#0F172A]">{p.gatewayPaymentId}</div>
+                                <div className="text-[11px] text-slate-500">{p.utrOrReference || '—'}</div>
+                              </td>
+                              <td className="py-2 px-3 font-mono">{formatCurrencyINR(p.amount)}</td>
+                              <td className="py-2 px-3 font-mono text-[11px]">{p.verificationSource || 'CLIENT_SUBMITTED'}</td>
+                              <td className="py-2 px-3 font-mono font-semibold">{p.status}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            ) : inspectTab === 'SUBSCRIPTIONS' ? (
+              <div className="space-y-4 text-xs">
+                {inspectSummary?.subscription && (
+                  <div className="p-3.5 rounded-lg bg-slate-50 border border-[#E2E8F0] grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
+                    <div>
+                      <p className="text-slate-500">Plan / Cycle</p>
+                      <p className="font-bold text-[#0F172A]">
+                        {inspectSummary.subscription.planCode} ({inspectSummary.subscription.billingCycle})
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Status</p>
+                      <p className="font-bold text-[#0032A0]">{inspectSummary.subscription.status}</p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Amount</p>
+                      <p className="font-bold text-[#0F172A]">{formatCurrencyINR(inspectSummary.subscription.totalAmount)}</p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Period End</p>
+                      <p className="font-bold text-[#0F172A]">{inspectSummary.subscription.currentPeriodEnd.slice(0, 10)}</p>
+                    </div>
+                  </div>
+                )}
+                <div className="border border-[#E2E8F0] rounded-lg overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 border-b border-[#E2E8F0] font-mono text-[11px] text-slate-500">
+                      <tr>
+                        <th className="py-2 px-3">Timestamp</th>
+                        <th className="py-2 px-3">Action</th>
+                        <th className="py-2 px-3">Transition</th>
+                        <th className="py-2 px-3">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {inspectSummary?.subscriptionHistory.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="py-4 text-center text-slate-500">
+                            No subscription lifecycle history recorded.
+                          </td>
+                        </tr>
+                      ) : (
+                        inspectSummary?.subscriptionHistory.map((h) => (
+                          <tr key={h.id}>
+                            <td className="py-2 px-3 font-mono text-slate-500 whitespace-nowrap">
+                              {new Date(h.timestamp).toLocaleString()}
+                            </td>
+                            <td className="py-2 px-3 font-mono font-semibold text-[#0032A0]">{h.action}</td>
+                            <td className="py-2 px-3 font-mono">
+                              {h.fromPlanCode || '—'} → {h.toPlanCode || '—'} ({h.toStatus || '—'})
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">{h.reason}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : inspectTab === 'TRIALS' ? (
+              <div className="border border-[#E2E8F0] rounded-lg overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-[#E2E8F0] font-mono text-[11px] text-slate-500">
+                    <tr>
+                      <th className="py-2 px-3">Timestamp</th>
+                      <th className="py-2 px-3">Action</th>
+                      <th className="py-2 px-3">Expiry Window</th>
+                      <th className="py-2 px-3">Policy &amp; Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {inspectSummary?.trialHistory.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="py-6 text-center text-slate-500">
+                          No trial events recorded for this organization.
+                        </td>
+                      </tr>
+                    ) : (
+                      inspectSummary?.trialHistory.map((t) => (
+                        <tr key={t.id}>
+                          <td className="py-2 px-3 font-mono text-slate-500 whitespace-nowrap">
+                            {new Date(t.timestamp).toLocaleString()}
+                          </td>
+                          <td className="py-2 px-3 font-mono font-semibold text-[#0032A0]">{t.action}</td>
+                          <td className="py-2 px-3 font-mono">
+                            {t.fromExpiryDate ? t.fromExpiryDate.slice(0, 10) : '—'} →{' '}
+                            {t.toExpiryDate ? t.toExpiryDate.slice(0, 10) : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">
+                            {t.policy ? `[${t.policy}] ` : ''}
+                            {t.notes}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : inspectTab === 'LOGINS' ? (
+              <div className="border border-[#E2E8F0] rounded-lg overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-[#E2E8F0] font-mono text-[11px] text-slate-500">
+                    <tr>
+                      <th className="py-2 px-3">Time</th>
+                      <th className="py-2 px-3">Role / Account</th>
+                      <th className="py-2 px-3">IP</th>
+                      <th className="py-2 px-3">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {inspectSummary?.loginActivity.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="py-6 text-center text-slate-500">
+                          No login activity recorded yet for this client.
+                        </td>
+                      </tr>
+                    ) : (
+                      inspectSummary?.loginActivity.map((ev) => (
+                        <tr key={ev.id}>
+                          <td className="py-2 px-3 font-mono text-slate-500 whitespace-nowrap">
+                            {new Date(ev.timestamp).toLocaleString()}
+                          </td>
+                          <td className="py-2 px-3">
+                            <span className="font-mono font-semibold text-[#0F172A]">{ev.role}</span> · {ev.userEmail}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-slate-500">{ev.ip}</td>
+                          <td className="py-2 px-3 font-mono font-semibold">
+                            <span
+                              className={
+                                ev.status === 'SUCCESS'
+                                  ? 'text-emerald-700'
+                                  : ev.status === 'BLOCKED'
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                              }
+                            >
+                              {ev.status}
+                            </span>
+                            {ev.reason ? <span className="block font-sans font-normal text-slate-500">{ev.reason}</span> : null}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <form
+                  onSubmit={handleResetAdminPassword}
+                  className="p-4 rounded-lg bg-slate-50 border border-[#E2E8F0] space-y-2.5"
+                >
+                  <label className="block text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-[#0032A0]" />
+                    Reset Client Admin Gate Passcode
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    Hashes a fresh PBKDF2-SHA256 passcode into this tenant&apos;s isolated security gate.
+                  </p>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <input
+                      type="text"
+                      value={newClientPasscode}
+                      onChange={(e) => setNewClientPasscode(e.target.value)}
+                      placeholder="New admin passcode (min 6 chars)"
+                      className="flex-1 px-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={passcodeSaving}
+                      className="px-4 py-2 text-xs font-semibold bg-[#0F172A] text-white rounded-lg hover:bg-slate-800 disabled:opacity-60 shrink-0"
+                    >
+                      {passcodeSaving ? 'Resetting...' : 'Reset Admin Passcode'}
+                    </button>
+                  </div>
+                </form>
+
+                {selectedOrg.id !== 'SALAR-ORG-00001' && (
+                  <form
+                    onSubmit={handleResetStudentPassword}
+                    className="p-4 rounded-lg bg-slate-50 border border-[#E2E8F0] space-y-2.5"
+                  >
+                    <label className="block text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+                      <UserCheck className="w-3.5 h-3.5 text-[#0032A0]" />
+                      Reset Student Portal Account Password
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {inspectSummary && inspectSummary.students.length > 0 ? (
+                        <select
+                          value={studentIdentifier}
+                          onChange={(e) => setStudentIdentifier(e.target.value)}
+                          className="px-3 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white"
+                        >
+                          <option value="">Select tenant student...</option>
+                          {inspectSummary.students.map((st) => (
+                            <option key={st.id} value={st.uid || st.email}>
+                              {st.name} ({st.email})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={studentIdentifier}
+                          onChange={(e) => setStudentIdentifier(e.target.value)}
+                          placeholder="Student Email or UID"
+                          className="px-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg bg-white"
+                        />
+                      )}
+                      <input
+                        type="text"
+                        value={newStudentPassword}
+                        onChange={(e) => setNewStudentPassword(e.target.value)}
+                        placeholder="New student password (min 6 chars)"
+                        className="px-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg bg-white"
+                      />
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={passcodeSaving}
+                        className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a] disabled:opacity-60"
+                      >
+                        {passcodeSaving ? 'Updating...' : 'Reset Student Password'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             )}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E2E8F0]">
               <div className="flex flex-wrap items-center gap-2">
                 <a
                   href={`/api/owner/organizations/${encodeURIComponent(selectedOrg.id)}/export`}
@@ -1650,6 +2466,18 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   <Download className="w-3.5 h-3.5" />
                   Export Tenant JSON
                 </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const o = selectedOrg;
+                    setSelectedOrg(null);
+                    handleOpenEditOrg(o);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-slate-700"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit Client
+                </button>
                 {!isProtectedOrg(selectedOrg) && (
                   <button
                     type="button"
@@ -1811,7 +2639,6 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
               );
             })()}
 
-            {/* Mode Selector Tabs */}
             <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-lg">
               <button
                 type="button"
@@ -1821,9 +2648,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   setValidityEnd(addDaysStr(validityStart || todayStr(), 14));
                 }}
                 className={`px-2.5 py-2 text-xs font-semibold rounded-md transition-colors ${
-                  validityMode === 'TRIAL'
-                    ? 'bg-white text-[#0032A0] shadow-xs'
-                    : 'text-slate-600 hover:text-[#0F172A]'
+                  validityMode === 'TRIAL' ? 'bg-white text-[#0032A0] shadow-xs' : 'text-slate-600 hover:text-[#0F172A]'
                 }`}
               >
                 Assign Trial
@@ -1832,9 +2657,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                 type="button"
                 onClick={() => {
                   setValidityMode('CUSTOM_DATE');
-                  setValidityCycle(
-                    validityOrg.billingCycle === 'TRIAL' ? 'CUSTOM' : validityOrg.billingCycle
-                  );
+                  setValidityCycle(validityOrg.billingCycle === 'TRIAL' ? 'CUSTOM' : validityOrg.billingCycle);
                 }}
                 className={`px-2.5 py-2 text-xs font-semibold rounded-md transition-colors ${
                   validityMode === 'CUSTOM_DATE'
