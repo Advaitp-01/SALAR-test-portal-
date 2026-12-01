@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { ROOT_DIR } from './runtimePaths.ts';
 import type {
@@ -49,6 +49,48 @@ function readAppletConfig(): FirebaseAppletConfig | null {
   }
 }
 
+function parseServiceAccountFromEnv(): ServiceAccount | null {
+  const rawJson =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
+    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON?.trim() ||
+    '';
+  if (rawJson) {
+    const decoded = rawJson.startsWith('{')
+      ? rawJson
+      : Buffer.from(rawJson, 'base64').toString('utf-8');
+    const parsed = JSON.parse(decoded) as {
+      project_id?: string;
+      projectId?: string;
+      client_email?: string;
+      clientEmail?: string;
+      private_key?: string;
+      privateKey?: string;
+    };
+    const clientEmail = parsed.client_email || parsed.clientEmail || '';
+    const privateKey = (parsed.private_key || parsed.privateKey || '').replace(/\\n/g, '\n');
+    const projectId = parsed.project_id || parsed.projectId || '';
+    if (clientEmail && privateKey) {
+      return {
+        projectId: projectId || undefined,
+        clientEmail,
+        privateKey,
+      };
+    }
+  }
+
+  const envEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+  const envKey = process.env.FIREBASE_PRIVATE_KEY?.trim().replace(/\\n/g, '\n');
+  if (envEmail && envKey) {
+    return {
+      projectId: process.env.FIREBASE_PROJECT_ID?.trim() || undefined,
+      clientEmail: envEmail,
+      privateKey: envKey,
+    };
+  }
+
+  return null;
+}
+
 export function isFirestoreSyncDisabled(): boolean {
   if (process.env.SALAR_DISABLE_FIRESTORE_SYNC === '1') return true;
   if (process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT !== undefined) return true;
@@ -65,7 +107,14 @@ export function getFirestoreAdminDb(): Firestore | null {
   if (!cfg) return null;
 
   try {
-    const app = getApps().length > 0 ? getApp() : initializeApp({ projectId: cfg.projectId });
+    const svcAccount = parseServiceAccountFromEnv();
+    const projectId = svcAccount?.projectId || cfg.projectId;
+    const app =
+      getApps().length > 0
+        ? getApp()
+        : svcAccount
+        ? initializeApp({ credential: cert(svcAccount), projectId })
+        : initializeApp({ projectId });
     cachedFirestore = cfg.firestoreDatabaseId
       ? getFirestore(app, cfg.firestoreDatabaseId)
       : getFirestore(app);

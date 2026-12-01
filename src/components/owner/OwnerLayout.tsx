@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   BarChart3,
   Bell,
@@ -242,7 +243,33 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
         </header>
 
         <main className="flex-1 p-3.5 sm:p-6 overflow-x-hidden">
-          <div className="max-w-7xl mx-auto">{children}</div>
+          <div className="max-w-7xl mx-auto">
+            {data.infrastructure.persistenceStatus && !data.infrastructure.persistenceStatus.persistent && (
+              <div className="mb-4 p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="font-bold">
+                      Temporary Storage Active ({data.infrastructure.persistenceStatus.mode}) — Changes Will Reset on Container Restart
+                    </p>
+                    <p className="text-amber-900 mt-0.5">
+                      Add <span className="font-mono font-semibold">FIREBASE_SERVICE_ACCOUNT_JSON</span> (or{' '}
+                      <span className="font-mono font-semibold">BLOB_READ_WRITE_TOKEN</span> /{' '}
+                      <span className="font-mono font-semibold">UPSTASH_REDIS_REST_URL</span>) in Vercel Environment Variables and redeploy so edits persist permanently.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectModule('infrastructure')}
+                  className="px-3 py-1.5 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950 shrink-0 self-start sm:self-center"
+                >
+                  Setup Cloud Storage
+                </button>
+              </div>
+            )}
+            {children}
+          </div>
         </main>
       </div>
     </div>

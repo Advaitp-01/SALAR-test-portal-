@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { collection, doc, getDoc, getDocs, query, where } from './lib/tenantDb';
 import { Clock, FileText, Play, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -10,38 +10,89 @@ import { db } from './lib/firebase';
 import { salarApi } from './lib/salarApi';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPortal } from './components/PublicPortal';
-import { DirectCbtEntry } from './components/DirectCbtEntry';
-import { PublicParentResultView } from './components/PublicParentResultView';
-import { AdminGateModal } from './components/AdminGateModal';
-import { CBTExamInterface } from './components/CBTExamInterface';
-import { AdminLayout } from './components/admin/AdminLayout';
-import { DashboardView } from './components/admin/DashboardView';
-import { StudentsView } from './components/admin/StudentsView';
-import { FacultyView } from './components/admin/FacultyView';
-import { BatchesView } from './components/admin/BatchesView';
-import { QuestionBankView } from './components/admin/QuestionBankView';
-import { ExamsView } from './components/admin/ExamsView';
-import { AttendanceView } from './components/admin/AttendanceView';
-import { StudyMaterialView } from './components/admin/StudyMaterialView';
-import { NotificationsView } from './components/admin/NotificationsView';
-import { ResultsView } from './components/admin/ResultsView';
-import { EvaluationView } from './components/admin/EvaluationView';
-import { PaymentsView } from './components/admin/PaymentsView';
-import { SubscriptionBillingView } from './components/admin/SubscriptionBillingView';
-import { CoursesView } from './components/admin/CoursesView';
-import { TestSeriesView } from './components/admin/TestSeriesView';
-import { SettingsView } from './components/admin/SettingsView';
-import { StudentLayout } from './components/student/StudentLayout';
-import { StudentDashboardView } from './components/student/StudentDashboardView';
-import { StudentExamsView } from './components/student/StudentExamsView';
-import { StudentCoursesView } from './components/student/StudentCoursesView';
-import { StudentTestSeriesView } from './components/student/StudentTestSeriesView';
-import { StudentPurchasesView } from './components/student/StudentPurchasesView';
-import { StudentProfileView } from './components/student/StudentProfileView';
-import { OwnerLoginView } from './components/owner/OwnerLoginView';
-import { OwnerDashboardShell } from './components/owner/OwnerDashboardShell';
-import { ClientManualPayView } from './components/owner/ClientManualPayView';
 import type { AdminModule, Exam, StudentModule } from './types/portal';
+
+const DirectCbtEntry = lazy(() => import('./components/DirectCbtEntry').then((m) => ({ default: m.DirectCbtEntry })));
+const PublicParentResultView = lazy(() =>
+  import('./components/PublicParentResultView').then((m) => ({ default: m.PublicParentResultView }))
+);
+const AdminGateModal = lazy(() => import('./components/AdminGateModal').then((m) => ({ default: m.AdminGateModal })));
+const CBTExamInterface = lazy(() =>
+  import('./components/CBTExamInterface').then((m) => ({ default: m.CBTExamInterface }))
+);
+const AdminLayout = lazy(() => import('./components/admin/AdminLayout').then((m) => ({ default: m.AdminLayout })));
+const DashboardView = lazy(() =>
+  import('./components/admin/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const StudentsView = lazy(() => import('./components/admin/StudentsView').then((m) => ({ default: m.StudentsView })));
+const FacultyView = lazy(() => import('./components/admin/FacultyView').then((m) => ({ default: m.FacultyView })));
+const BatchesView = lazy(() => import('./components/admin/BatchesView').then((m) => ({ default: m.BatchesView })));
+const QuestionBankView = lazy(() =>
+  import('./components/admin/QuestionBankView').then((m) => ({ default: m.QuestionBankView }))
+);
+const ExamsView = lazy(() => import('./components/admin/ExamsView').then((m) => ({ default: m.ExamsView })));
+const AttendanceView = lazy(() =>
+  import('./components/admin/AttendanceView').then((m) => ({ default: m.AttendanceView }))
+);
+const StudyMaterialView = lazy(() =>
+  import('./components/admin/StudyMaterialView').then((m) => ({ default: m.StudyMaterialView }))
+);
+const NotificationsView = lazy(() =>
+  import('./components/admin/NotificationsView').then((m) => ({ default: m.NotificationsView }))
+);
+const ResultsView = lazy(() => import('./components/admin/ResultsView').then((m) => ({ default: m.ResultsView })));
+const EvaluationView = lazy(() =>
+  import('./components/admin/EvaluationView').then((m) => ({ default: m.EvaluationView }))
+);
+const PaymentsView = lazy(() => import('./components/admin/PaymentsView').then((m) => ({ default: m.PaymentsView })));
+const SubscriptionBillingView = lazy(() =>
+  import('./components/admin/SubscriptionBillingView').then((m) => ({ default: m.SubscriptionBillingView }))
+);
+const CoursesView = lazy(() => import('./components/admin/CoursesView').then((m) => ({ default: m.CoursesView })));
+const TestSeriesView = lazy(() =>
+  import('./components/admin/TestSeriesView').then((m) => ({ default: m.TestSeriesView }))
+);
+const SettingsView = lazy(() => import('./components/admin/SettingsView').then((m) => ({ default: m.SettingsView })));
+
+const StudentLayout = lazy(() =>
+  import('./components/student/StudentLayout').then((m) => ({ default: m.StudentLayout }))
+);
+const StudentDashboardView = lazy(() =>
+  import('./components/student/StudentDashboardView').then((m) => ({ default: m.StudentDashboardView }))
+);
+const StudentExamsView = lazy(() =>
+  import('./components/student/StudentExamsView').then((m) => ({ default: m.StudentExamsView }))
+);
+const StudentCoursesView = lazy(() =>
+  import('./components/student/StudentCoursesView').then((m) => ({ default: m.StudentCoursesView }))
+);
+const StudentTestSeriesView = lazy(() =>
+  import('./components/student/StudentTestSeriesView').then((m) => ({ default: m.StudentTestSeriesView }))
+);
+const StudentPurchasesView = lazy(() =>
+  import('./components/student/StudentPurchasesView').then((m) => ({ default: m.StudentPurchasesView }))
+);
+const StudentProfileView = lazy(() =>
+  import('./components/student/StudentProfileView').then((m) => ({ default: m.StudentProfileView }))
+);
+
+const OwnerLoginView = lazy(() =>
+  import('./components/owner/OwnerLoginView').then((m) => ({ default: m.OwnerLoginView }))
+);
+const OwnerDashboardShell = lazy(() =>
+  import('./components/owner/OwnerDashboardShell').then((m) => ({ default: m.OwnerDashboardShell }))
+);
+const ClientManualPayView = lazy(() =>
+  import('./components/owner/ClientManualPayView').then((m) => ({ default: m.ClientManualPayView }))
+);
+
+const RouteLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Loading module...' }) => (
+  <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+    <div className="bg-white border border-[#E2E8F0] rounded-xl px-6 py-4 text-xs font-mono text-slate-600">
+      {label}
+    </div>
+  </div>
+);
 
 function normalizePath(pathname: string): string {
   const clean = pathname.replace(/\/+$/, '');
@@ -245,7 +296,11 @@ const PortalShell: React.FC = () => {
   // Client Manual Payment Submission Route (/pay?org=... or /p/:slug/pay)
   if (isPayRoute) {
     const backPath = paySlugMatch ? `/p/${paySlugMatch[1]}` : tenantContext?.portalPath || '/';
-    return <ClientManualPayView onBackToPortal={(portalPath) => navigateTo(paySlugMatch ? `/p/${paySlugMatch[1]}` : portalPath || backPath)} />;
+    return (
+      <Suspense fallback={<RouteLoadingFallback label="Loading payment console..." />}>
+        <ClientManualPayView onBackToPortal={(portalPath) => navigateTo(paySlugMatch ? `/p/${paySlugMatch[1]}` : portalPath || backPath)} />
+      </Suspense>
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -253,35 +308,33 @@ const PortalShell: React.FC = () => {
   // -------------------------------------------------------------------------
   if (isOwnerRoute) {
     if (!ownerAuthChecked) {
-      return (
-        <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-          <div className="bg-white border border-[#E2E8F0] rounded-xl px-6 py-4 text-xs font-mono text-slate-600">
-            Verifying SALAR Tech Owner Governance Session...
-          </div>
-        </div>
-      );
+      return <RouteLoadingFallback label="Verifying SALAR Tech Owner Governance Session..." />;
     }
 
     if (ownerAuthenticated && pathname === '/owner/dashboard') {
       return (
-        <OwnerDashboardShell
-          onBackToClientPortal={() => navigateTo('/')}
-          onSessionExpired={() => {
-            setOwnerAuthenticated(false);
-            navigateTo('/owner', true);
-          }}
-        />
+        <Suspense fallback={<RouteLoadingFallback label="Loading SALAR Tech Owner Control Room..." />}>
+          <OwnerDashboardShell
+            onBackToClientPortal={() => navigateTo('/')}
+            onSessionExpired={() => {
+              setOwnerAuthenticated(false);
+              navigateTo('/owner', true);
+            }}
+          />
+        </Suspense>
       );
     }
 
     return (
-      <OwnerLoginView
-        onBackToClientPortal={() => navigateTo('/')}
-        onAuthenticated={() => {
-          setOwnerAuthenticated(true);
-          navigateTo('/owner/dashboard');
-        }}
-      />
+      <Suspense fallback={<RouteLoadingFallback label="Loading Owner Sign-In..." />}>
+        <OwnerLoginView
+          onBackToClientPortal={() => navigateTo('/')}
+          onAuthenticated={() => {
+            setOwnerAuthenticated(true);
+            navigateTo('/owner/dashboard');
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -351,49 +404,57 @@ const PortalShell: React.FC = () => {
   if (isSharedResultRoute) {
     const portalHome = tenantContext?.portalPath || (activeSlugParam ? `/p/${activeSlugParam}` : '/');
     return (
-      <PublicParentResultView
-        shareId={sharedResultId}
-        shareToken={sharedResultToken}
-        orgId={sharedOrgParam || tenantContext?.organizationId}
-        portalSlug={activeSlugParam || tenantContext?.portalSlug}
-        onOpenPortal={() => navigateTo(portalHome)}
-      />
+      <Suspense fallback={<RouteLoadingFallback label="Loading Scorecard..." />}>
+        <PublicParentResultView
+          shareId={sharedResultId}
+          shareToken={sharedResultToken}
+          orgId={sharedOrgParam || tenantContext?.organizationId}
+          portalSlug={activeSlugParam || tenantContext?.portalSlug}
+          onOpenPortal={() => navigateTo(portalHome)}
+        />
+      </Suspense>
     );
   }
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="bg-white border border-[#E2E8F0] rounded-xl px-6 py-4 text-xs font-mono text-slate-600">
-          Initializing {tenantContext?.instituteName || 'Examination'} Portal...
-        </div>
-      </div>
+      <RouteLoadingFallback label={`Initializing ${tenantContext?.instituteName || 'Examination'} Portal...`} />
     );
   }
 
   // Admin Console (SUPER_ADMIN or unlocked via Secure Faculty Gate)
   if (role === 'SUPER_ADMIN' || isAdminUnlocked) {
     return (
-      <AdminLayout activeModule={adminModule} onSelectModule={setAdminModule}>
-        <React.Fragment key={firebaseUser?.uid || 'passcode'}>
-          {adminModule === 'dashboard' && <DashboardView onNavigate={setAdminModule} />}
-          {adminModule === 'students' && <StudentsView />}
-          {adminModule === 'faculty' && <FacultyView />}
-          {adminModule === 'batches' && <BatchesView />}
-          {adminModule === 'question-bank' && <QuestionBankView />}
-          {adminModule === 'exams' && <ExamsView />}
-          {adminModule === 'attendance' && <AttendanceView />}
-          {adminModule === 'study-material' && <StudyMaterialView />}
-          {adminModule === 'notifications' && <NotificationsView />}
-          {adminModule === 'results' && <ResultsView />}
-          {adminModule === 'evaluation' && <EvaluationView />}
-          {adminModule === 'payments' && <PaymentsView />}
-          {adminModule === 'subscription' && <SubscriptionBillingView />}
-          {adminModule === 'courses' && <CoursesView />}
-          {adminModule === 'test-series' && <TestSeriesView />}
-          {adminModule === 'settings' && <SettingsView />}
-        </React.Fragment>
-      </AdminLayout>
+      <Suspense fallback={<RouteLoadingFallback label="Loading Admin Console..." />}>
+        <AdminLayout activeModule={adminModule} onSelectModule={setAdminModule}>
+          <Suspense
+            fallback={
+              <div className="bg-white border border-[#E2E8F0] rounded-xl px-6 py-8 text-xs font-mono text-slate-500">
+                Loading admin module...
+              </div>
+            }
+          >
+            <React.Fragment key={firebaseUser?.uid || 'passcode'}>
+              {adminModule === 'dashboard' && <DashboardView onNavigate={setAdminModule} />}
+              {adminModule === 'students' && <StudentsView />}
+              {adminModule === 'faculty' && <FacultyView />}
+              {adminModule === 'batches' && <BatchesView />}
+              {adminModule === 'question-bank' && <QuestionBankView />}
+              {adminModule === 'exams' && <ExamsView />}
+              {adminModule === 'attendance' && <AttendanceView />}
+              {adminModule === 'study-material' && <StudyMaterialView />}
+              {adminModule === 'notifications' && <NotificationsView />}
+              {adminModule === 'results' && <ResultsView />}
+              {adminModule === 'evaluation' && <EvaluationView />}
+              {adminModule === 'payments' && <PaymentsView />}
+              {adminModule === 'subscription' && <SubscriptionBillingView />}
+              {adminModule === 'courses' && <CoursesView />}
+              {adminModule === 'test-series' && <TestSeriesView />}
+              {adminModule === 'settings' && <SettingsView />}
+            </React.Fragment>
+          </Suspense>
+        </AdminLayout>
+      </Suspense>
     );
   }
 
@@ -401,22 +462,25 @@ const PortalShell: React.FC = () => {
   if (role === 'STUDENT' && firebaseUser) {
     if (activeCbtExam) {
       return (
-        <CBTExamInterface
-          exam={activeCbtExam}
-          onExit={() => {
-            setActiveCbtExam(null);
-            setOverviewExam(null);
-            if (window.location.search.includes('exam=') || window.location.search.includes('cbt=')) {
-              window.history.replaceState({}, '', window.location.pathname);
-            }
-          }}
-        />
+        <Suspense fallback={<RouteLoadingFallback label="Launching CBT Examination Engine..." />}>
+          <CBTExamInterface
+            exam={activeCbtExam}
+            onExit={() => {
+              setActiveCbtExam(null);
+              setOverviewExam(null);
+              if (window.location.search.includes('exam=') || window.location.search.includes('cbt=')) {
+                window.history.replaceState({}, '', window.location.pathname);
+              }
+            }}
+          />
+        </Suspense>
       );
     }
 
     if (overviewExam) {
       return (
-        <StudentLayout activeModule={studentModule} onSelectModule={setStudentModule}>
+        <Suspense fallback={<RouteLoadingFallback label="Loading Student Portal..." />}>
+          <StudentLayout activeModule={studentModule} onSelectModule={setStudentModule}>
           <div className="max-w-2xl mx-auto bg-white border border-[#E2E8F0] rounded-xl p-6 sm:p-8 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
               <span className="px-2.5 py-1 bg-blue-50 border border-blue-200 rounded font-bold text-[#0032A0]">
@@ -484,20 +548,31 @@ const PortalShell: React.FC = () => {
             </div>
           </div>
         </StudentLayout>
+        </Suspense>
       );
     }
 
     return (
-      <StudentLayout activeModule={studentModule} onSelectModule={setStudentModule}>
-        {studentModule === 'dashboard' && (
-          <StudentDashboardView onNavigate={setStudentModule} onLaunchExam={setActiveCbtExam} />
-        )}
-        {studentModule === 'exams' && <StudentExamsView onLaunchExam={setActiveCbtExam} />}
-        {studentModule === 'courses' && <StudentCoursesView onLaunchExam={setActiveCbtExam} />}
-        {studentModule === 'test-series' && <StudentTestSeriesView onLaunchExam={setActiveCbtExam} />}
-        {studentModule === 'purchases' && <StudentPurchasesView />}
-        {studentModule === 'profile' && <StudentProfileView />}
-      </StudentLayout>
+      <Suspense fallback={<RouteLoadingFallback label="Loading Student Portal..." />}>
+        <StudentLayout activeModule={studentModule} onSelectModule={setStudentModule}>
+          <Suspense
+            fallback={
+              <div className="bg-white border border-[#E2E8F0] rounded-xl px-6 py-8 text-xs font-mono text-slate-500">
+                Loading student module...
+              </div>
+            }
+          >
+            {studentModule === 'dashboard' && (
+              <StudentDashboardView onNavigate={setStudentModule} onLaunchExam={setActiveCbtExam} />
+            )}
+            {studentModule === 'exams' && <StudentExamsView onLaunchExam={setActiveCbtExam} />}
+            {studentModule === 'courses' && <StudentCoursesView onLaunchExam={setActiveCbtExam} />}
+            {studentModule === 'test-series' && <StudentTestSeriesView onLaunchExam={setActiveCbtExam} />}
+            {studentModule === 'purchases' && <StudentPurchasesView />}
+            {studentModule === 'profile' && <StudentProfileView />}
+          </Suspense>
+        </StudentLayout>
+      </Suspense>
     );
   }
 
@@ -508,22 +583,24 @@ const PortalShell: React.FC = () => {
 
   if ((directCbtParam || directExamParam) && !isOwnerRoute) {
     return (
-      <DirectCbtEntry
-        codeOrId={directCbtParam || directExamParam}
-        isIdLookup={!directCbtParam && Boolean(directExamParam)}
-        orgId={tenantContext?.organizationId}
-        portalSlug={tenantContext?.portalSlug}
-        fallbackInstituteName={
-          isIsolatedTenant
-            ? tenantContext?.instituteName || settings.instituteName
-            : settings.instituteName
-        }
-        logoUrl={settings.logoUrl}
-        onExitToPortal={() => {
-          window.history.replaceState({}, '', window.location.pathname);
-          window.dispatchEvent(new Event('salar-route-change'));
-        }}
-      />
+      <Suspense fallback={<RouteLoadingFallback label="Loading CBT Test Link..." />}>
+        <DirectCbtEntry
+          codeOrId={directCbtParam || directExamParam}
+          isIdLookup={!directCbtParam && Boolean(directExamParam)}
+          orgId={tenantContext?.organizationId}
+          portalSlug={tenantContext?.portalSlug}
+          fallbackInstituteName={
+            isIsolatedTenant
+              ? tenantContext?.instituteName || settings.instituteName
+              : settings.instituteName
+          }
+          logoUrl={settings.logoUrl}
+          onExitToPortal={() => {
+            window.history.replaceState({}, '', window.location.pathname);
+            window.dispatchEvent(new Event('salar-route-change'));
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -536,14 +613,18 @@ const PortalShell: React.FC = () => {
         tenantOrgId={tenantContext?.organizationId}
         pendingExamCode={pendingExamCode}
       />
-      <AdminGateModal
-        isOpen={adminGateOpen}
-        onClose={() => setAdminGateOpen(false)}
-        onSuccess={() => {
-          setAdminGateOpen(false);
-          setAdminModule('dashboard');
-        }}
-      />
+      {adminGateOpen && (
+        <Suspense fallback={null}>
+          <AdminGateModal
+            isOpen={adminGateOpen}
+            onClose={() => setAdminGateOpen(false)}
+            onSuccess={() => {
+              setAdminGateOpen(false);
+              setAdminModule('dashboard');
+            }}
+          />
+        </Suspense>
+      )}
     </>
   );
 };

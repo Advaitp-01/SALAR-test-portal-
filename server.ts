@@ -31,8 +31,24 @@ async function startServer() {
     } else {
       const distDir = path.resolve(ROOT_DIR, 'dist');
       const staticRouter = express.Router();
-      staticRouter.use(express.static(distDir));
+      staticRouter.use(
+        '/assets',
+        express.static(path.join(distDir, 'assets'), {
+          maxAge: '365d',
+          immutable: true,
+        })
+      );
+      staticRouter.use(
+        express.static(distDir, {
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('.html')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
       staticRouter.get('*', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distDir, 'index.html'));
       });
       activeMiddleware = staticRouter;

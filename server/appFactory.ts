@@ -12,6 +12,7 @@ import { ADMIN_CRED_FILE, ROOT_DIR, UPLOADS_DIR } from './runtimePaths.ts';
 import { verifyFirebaseAdminIdToken } from './firebaseAdminVerify.ts';
 import {
   cloudPersistenceMiddleware,
+  ensureCloudHydrated,
   loadUploadedFileFromCloud,
   markCloudDirty,
   persistUploadedFileToCloud,
@@ -228,6 +229,10 @@ export function createApiApp(): Express {
   app.use(express.json({ limit: '25mb' }));
   app.use('/api', cloudPersistenceMiddleware);
   app.use(telemetryMiddleware);
+
+  if (process.env.NODE_ENV !== 'test') {
+    void ensureCloudHydrated();
+  }
 
   // Admin Gate Auth Endpoints
   app.use('/api/auth/admin', (_req: Request, res: Response, next: NextFunction) => {

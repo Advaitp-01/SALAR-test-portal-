@@ -46,6 +46,9 @@ const deletedTenants = new Set<string>();
 
 let hydratePromise: Promise<void> | null = null;
 let flushPromise: Promise<void> | null = null;
+let hasHydratedOnce = false;
+let lastCloudHydrateCheckMs = 0;
+const HYDRATE_TTL_MS = IS_VERCEL ? 1_000 : 5_000;
 let onKeysReloaded: (() => void) | null = null;
 
 export function registerKeysReloadHook(fn: () => void): void {
@@ -609,10 +612,20 @@ function getLocalPaths() {
   };
 }
 
-export async function ensureCloudHydrated(): Promise<void> {
+export async function ensureCloudHydrated(force = false): Promise<void> {
   const remote = getRemoteConfig();
   const fsDisabled = isFirestoreSyncDisabled();
   if (!remote && fsDisabled) return;
+
+  if (
+    !force &&
+    hasHydratedOnce &&
+    fs.existsSync(SAAS_DB_PATH) &&
+    Date.now() - lastCloudHydrateCheckMs < HYDRATE_TTL_MS
+  ) {
+    return;
+  }
+
   if (hydratePromise) return hydratePromise;
 
   hydratePromise = (async () => {
@@ -674,6 +687,8 @@ export async function ensureCloudHydrated(): Promise<void> {
           readUtf8IfExists,
         });
       }
+      hasHydratedOnce = true;
+      lastCloudHydrateCheckMs = Date.now();
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Cloud hydration failed';
       console.error('[cloudPersistence] hydration error:', lastError);
@@ -729,6 +744,8 @@ export async function flushCloudWrites(): Promise<void> {
       if (fsOk) {
         lastSyncedAt = new Date().toISOString();
         lastError = null;
+        hasHydratedOnce = true;
+        lastCloudHydrateCheckMs = Date.now();
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Cloud flush failed';
@@ -773,7 +790,8 @@ export function cloudPersistenceMiddleware(req: Request, res: Response, next: Ne
     return origSend(body);
   }) as typeof res.send;
 
-  void ensureCloudHydrated().finally(() => next());
+  const forceSyncBeforeWrite = IS_VERCEL && req.method !== 'GET' && req.method !== 'HEAD';
+  void ensureCloudHydrated(forceSyncBeforeWrite).finally(() => next());
 }
 
 export async function persistUploadedFileToCloud(

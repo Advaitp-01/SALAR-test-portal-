@@ -202,40 +202,56 @@ export const OwnerInfrastructureView: React.FC<OwnerInfrastructureViewProps> = (
 
           {liveInfra.persistenceStatus && (
             <div
-              className={`mt-4 p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              className={`mt-4 p-4 rounded-xl border space-y-3 ${
                 liveInfra.persistenceStatus.persistent
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
                   : 'bg-amber-50 border-amber-300 text-amber-950'
               }`}
             >
-              <div className="flex items-start gap-2.5 text-xs">
-                <Cloud className="w-4 h-4 mt-0.5 shrink-0" />
-                <div>
-                  <p className="font-bold">
-                    Platform Registry Persistence: {liveInfra.persistenceStatus.mode}
-                  </p>
-                  <p className="mt-0.5">{liveInfra.persistenceStatus.providerLabel}</p>
-                  {liveInfra.persistenceStatus.lastError && (
-                    <p className="mt-0.5 text-red-700 font-mono">Error: {liveInfra.persistenceStatus.lastError}</p>
-                  )}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs">
+                  <Cloud className="w-4 h-4 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="font-bold">
+                      Platform Registry Persistence: {liveInfra.persistenceStatus.mode}
+                    </p>
+                    <p className="mt-0.5">{liveInfra.persistenceStatus.providerLabel}</p>
+                    {liveInfra.persistenceStatus.lastError && (
+                      <p className="mt-0.5 text-red-700 font-mono">Error: {liveInfra.persistenceStatus.lastError}</p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleExportBundle}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Snapshot
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0032A0] text-white rounded-lg text-xs font-semibold hover:bg-[#00257a] cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    Restore Snapshot
+                    <input type="file" accept="application/json,.json" onChange={handleImportBundle} className="hidden" />
+                  </label>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleExportBundle}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 hover:bg-slate-50"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Export Snapshot
-                </button>
-                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0032A0] text-white rounded-lg text-xs font-semibold hover:bg-[#00257a] cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" />
-                  Restore Snapshot
-                  <input type="file" accept="application/json,.json" onChange={handleImportBundle} className="hidden" />
-                </label>
-              </div>
+              {!liveInfra.persistenceStatus.persistent && (
+                <div className="p-3 rounded-lg bg-white/80 border border-amber-200 text-xs text-slate-800 space-y-1">
+                  <p className="font-semibold text-amber-950">How to make Vercel changes permanent:</p>
+                  <p>
+                    1. In Firebase Console → Project Settings → Service Accounts, click <span className="font-semibold">Generate new private key</span> (JSON).
+                  </p>
+                  <p>
+                    2. In Vercel → Project Settings → Environment Variables, add{' '}
+                    <code className="px-1 py-0.5 bg-amber-100 rounded font-mono text-[11px]">FIREBASE_SERVICE_ACCOUNT_JSON</code> with that JSON content (or add{' '}
+                    <code className="px-1 py-0.5 bg-amber-100 rounded font-mono text-[11px]">BLOB_READ_WRITE_TOKEN</code>).
+                  </p>
+                  <p>3. Redeploy Vercel so all serverless instances read &amp; write to the same cloud database.</p>
+                </div>
+              )}
             </div>
           )}
           {msg && (

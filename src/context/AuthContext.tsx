@@ -21,7 +21,6 @@ import {
   googleAuthProvider,
   isAuthorizedAdminEmail,
   PRIMARY_ADMIN_EMAIL,
-  testFirestoreConnection,
 } from '../lib/firebase';
 import {
   clearLinkedCloudDeviceMeta,
@@ -208,12 +207,15 @@ const NEUTRAL_INITIAL_SETTINGS: InstituteSettings = {
   },
 };
 
+function isDedicatedSystemRoute(pathname: string): boolean {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  return clean === '/owner' || clean === '/owner/dashboard' || clean === '/pay';
+}
+
 function isDedicatedPortalOrSystemPath(pathname: string): boolean {
   const clean = pathname.replace(/\/+$/, '') || '/';
   return (
-    clean === '/owner' ||
-    clean === '/owner/dashboard' ||
-    clean === '/pay' ||
+    isDedicatedSystemRoute(clean) ||
     clean === '/test' ||
     clean.startsWith('/p/')
   );
@@ -223,6 +225,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [routeKey, setRouteKey] = useState<string>(
     () => `${window.location.pathname}${window.location.search}`
   );
+  const currentPathClean = (routeKey.split('?')[0] || '/').replace(/\/+$/, '') || '/';
+  const isSystemRoute = isDedicatedSystemRoute(currentPathClean);
   const [tenantResolved, setTenantResolved] = useState(false);
   const [tenantContext, setTenantContext] = useState<TenantContextResponse | null>(null);
   const [tenantNotFound, setTenantNotFound] = useState(false);
@@ -462,6 +466,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Restore Admin session cookie or Bearer token (primary root OR isolated secondary tenant)
   useEffect(() => {
     if (!tenantResolved) return;
+    if (isSystemRoute) {
+      setAdminSessionChecked(true);
+      return;
+    }
     let active = true;
 
     const storedRootBearer = (() => {
@@ -520,23 +528,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       active = false;
     };
-  }, [tenantResolved, isIsolatedTenant, activeOrgId]);
-
-  // Check Firestore / Tenant connection once on boot
-  useEffect(() => {
-    if (!tenantResolved) return;
-    if (isIsolatedTenant) {
-      setSyncStatus('SYNCED');
-      return;
-    }
-    testFirestoreConnection().then((res) => {
-      setSyncStatus(res.ok ? 'SYNCED' : 'OFFLINE');
-    });
-  }, [tenantResolved, isIsolatedTenant]);
+  }, [tenantResolved, isIsolatedTenant, activeOrgId, isSystemRoute]);
 
   // Listen to active Institute Settings (root Firestore OR isolated tenant DB)
   useEffect(() => {
-    if (!tenantResolved) return;
+    if (!tenantResolved || isSystemRoute) return;
+    if (isIsolatedTenant) {
+      setSyncStatus('SYNCED');
+    }
     const unsub = onSnapshot(
       doc(db, 'settings', 'institute'),
       (snap) => {
@@ -579,7 +578,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     );
     return () => unsub();
-  }, [tenantResolved, isIsolatedTenant, activeOrgId]);
+  }, [tenantResolved, isIsolatedTenant, activeOrgId, isSystemRoute]);
 
   const syncStudentDoc = async (user: User, extra?: Partial<StudentProfile>) => {
     const studentRef = doc(db, 'students', user.uid);
@@ -628,6 +627,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Student auth state (Firebase Auth for root portal, isolated cookie session for secondary tenants)
   useEffect(() => {
     if (!tenantResolved) return;
+    if (isSystemRoute) {
+      setFirebaseAuthChecked(true);
+      return;
+    }
 
     if (isIsolatedTenant) {
       let active = true;
@@ -716,54 +719,60 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let unsub: (() => void) | null = null;
 
     const initFirebaseAuth = async () => {
-      await ensureLocalPersistence();
-
+      let pendingRedirectRole: UserRole | null = null;
       try {
-        const cred = await getRedirectResult(auth);
-        let intendedRole: UserRole | null = null;
+        pendingRedirectRole = window.sessionStorage.getItem(REDIRECT_ROLE_KEY) as UserRole | null;
+      } catch {
+        // ignore
+      }
+
+      if (pendingRedirectRole) {
+        await ensureLocalPersistence();
         try {
-          intendedRole = window.sessionStorage.getItem(REDIRECT_ROLE_KEY) as UserRole | null;
-          window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
-        } catch {
-          // ignore
-        }
-        if (active && cred?.user) {
-          const user = cred.user;
-          const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
-          let isAdminDoc = false;
-          if (!isPrimary) {
-            try {
-              const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-              isAdminDoc = adminSnap.exists();
-            } catch {
-              isAdminDoc = false;
+          const cred = await getRedirectResult(auth);
+          try {
+            window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
+          } catch {
+            // ignore
+          }
+          if (active && cred?.user) {
+            const user = cred.user;
+            const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
+            let isAdminDoc = false;
+            if (!isPrimary) {
+              try {
+                const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+                isAdminDoc = adminSnap.exists();
+              } catch {
+                isAdminDoc = false;
+              }
+            }
+            if (pendingRedirectRole === 'SUPER_ADMIN' && !isPrimary && !isAdminDoc) {
+              await signOut(auth);
+              setCloudLinkError(
+                `Account ${user.email} does not hold Super Admin authorization. Sign in with gurukulclassestech@gmail.com.`
+              );
+            } else if (isPrimary || isAdminDoc) {
+              setAdminGateLocked(false);
+              setIsVerifiedCloudAdmin(true);
+              setRole('SUPER_ADMIN');
+              setCloudAuthNeeded(false);
+              setCloudLinkError('');
+              const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
+              setLinkedCloudDevice(meta);
+              if (isPrimary) {
+                void syncFirebaseAdminToServer(user, true);
+              }
             }
           }
-          if (intendedRole === 'SUPER_ADMIN' && !isPrimary && !isAdminDoc) {
-            await signOut(auth);
-            setCloudLinkError(
-              `Account ${user.email} does not hold Super Admin authorization. Sign in with gurukulclassestech@gmail.com.`
-            );
-          } else if (isPrimary || isAdminDoc) {
-            setAdminGateLocked(false);
-            setIsVerifiedCloudAdmin(true);
-            setRole('SUPER_ADMIN');
-            setCloudAuthNeeded(false);
-            setCloudLinkError('');
-            const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
-            setLinkedCloudDevice(meta);
-            if (isPrimary) {
-              void syncFirebaseAdminToServer(user, true);
-            }
+        } catch (err) {
+          try {
+            window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
+          } catch {
+            // ignore
           }
+          if (active) setCloudLinkError(mapFirebaseAuthError(err));
         }
-      } catch (err) {
-        try {
-          window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
-        } catch {
-          // ignore
-        }
-        if (active) setCloudLinkError(mapFirebaseAuthError(err));
       }
 
       if (!active) return;
@@ -838,7 +847,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       active = false;
       unsub?.();
     };
-  }, [tenantResolved, isIsolatedTenant, activeOrgId]);
+  }, [tenantResolved, isIsolatedTenant, activeOrgId, isSystemRoute]);
 
   const mapFirebaseAuthError = (err: unknown): string => {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code || '') : '';
