@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRightLeft, BarChart3, CheckCircle2, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import {
   Bar,
@@ -27,6 +27,12 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (data.organizations.length > 0 && !data.organizations.some((o) => o.id === orgId)) {
+      setOrgId(data.organizations[0].id);
+    }
+  }, [data.organizations, orgId]);
 
   const handleAddDomain = async (e: React.FormEvent) => {
     e.preventDefault();

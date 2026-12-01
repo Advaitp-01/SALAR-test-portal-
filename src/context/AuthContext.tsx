@@ -11,6 +11,7 @@ import {
   signOut,
   updateProfile,
 } from 'firebase/auth';
+import { doc as fsDoc, onSnapshot as fsOnSnapshot } from 'firebase/firestore';
 import { doc, getDoc, onSnapshot, setDoc, subscribeCloudAuthNeeded } from '../lib/tenantDb';
 import { DEFAULT_ROOT_ORG_ID, setActiveTenantOrgId } from '../lib/tenantDb';
 import {
@@ -117,8 +118,20 @@ function mergeFrontendConfig(
 }
 
 function makeTenantFallbackSettings(ctx: TenantContextResponse | null): InstituteSettings {
-  if (!ctx || !ctx.instituteName || ctx.organizationId === DEFAULT_ROOT_ORG_ID) {
+  if (!ctx || !ctx.instituteName) {
     return DEFAULT_INSTITUTE_SETTINGS;
+  }
+  if (ctx.organizationId === DEFAULT_ROOT_ORG_ID) {
+    return {
+      ...DEFAULT_INSTITUTE_SETTINGS,
+      instituteName: ctx.instituteName || DEFAULT_INSTITUTE_SETTINGS.instituteName,
+      logoUrl: ctx.logoUrl || DEFAULT_INSTITUTE_SETTINGS.logoUrl,
+      address: ctx.address || DEFAULT_INSTITUTE_SETTINGS.address,
+      phone: ctx.phone || DEFAULT_INSTITUTE_SETTINGS.phone,
+      whatsapp: ctx.phone || DEFAULT_INSTITUTE_SETTINGS.whatsapp,
+      email: ctx.email || DEFAULT_INSTITUTE_SETTINGS.email,
+      website: ctx.website || DEFAULT_INSTITUTE_SETTINGS.website,
+    };
   }
   const defaultFrontend = buildDefaultFrontendConfig(ctx.instituteName);
   return {
@@ -148,6 +161,26 @@ function makeTenantFallbackSettings(ctx: TenantContextResponse | null): Institut
       storageProvider: `SALAR Isolated Vault (${ctx.tenantId || ctx.organizationId})`,
       frontend: defaultFrontend,
     },
+  };
+}
+
+function overlayCtxOntoSettings(
+  prev: InstituteSettings,
+  ctx: TenantContextResponse | null
+): InstituteSettings {
+  if (!ctx || !ctx.found || !ctx.instituteName) return prev;
+  const ctxStamp = ctx.updatedAt || ctx.lastSyncedAt || '';
+  const ctxIsNewer = !prev.updatedAt || (ctxStamp ? ctxStamp >= prev.updatedAt : false);
+  const nextName = ctxIsNewer ? ctx.instituteName : prev.instituteName || ctx.instituteName;
+  return {
+    ...prev,
+    instituteName: nextName,
+    logoUrl: ctxIsNewer && ctx.logoUrl ? ctx.logoUrl : prev.logoUrl || ctx.logoUrl || '',
+    email: ctxIsNewer && ctx.email ? ctx.email : prev.email || ctx.email || '',
+    phone: ctxIsNewer && ctx.phone ? ctx.phone : prev.phone || ctx.phone || '',
+    whatsapp: ctxIsNewer && ctx.phone ? ctx.phone : prev.whatsapp || ctx.phone || '',
+    website: ctxIsNewer && ctx.website ? ctx.website : prev.website || ctx.website || '',
+    address: ctxIsNewer && ctx.address ? ctx.address : prev.address || ctx.address || '',
   };
 }
 
@@ -217,6 +250,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const activeOrgRef = useRef<string | null>(null);
   const adminGateTokenRef = useRef<string | null>(null);
   adminGateTokenRef.current = adminGateToken;
+  const tenantContextRef = useRef<TenantContextResponse | null>(null);
+  tenantContextRef.current = tenantContext;
 
   const activeOrgId = tenantContext?.organizationId || DEFAULT_ROOT_ORG_ID;
   const isIsolatedTenant = Boolean(
@@ -327,18 +362,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     try {
       const ctx = await salarApi.getTenantContext();
-      if (ctx?.found) {
-        setTenantContext(ctx);
-        setTenantNotFound(false);
-        return ctx;
+      if (!ctx || !ctx.found) {
+        setTenantContext(null);
+        setTenantNotFound(pathClean.startsWith('/p/') || pathClean === '/test');
+        return null;
       }
-      return null;
+      if (ctx.redirectToPath && window.location.pathname.replace(/\/+$/, '') !== ctx.redirectToPath) {
+        window.history.replaceState({}, '', ctx.redirectToPath);
+        window.dispatchEvent(new Event('salar-route-change'));
+      }
+      const prevCtx = tenantContextRef.current;
+      const changed =
+        !prevCtx ||
+        prevCtx.configVersion !== ctx.configVersion ||
+        prevCtx.instituteName !== ctx.instituteName ||
+        prevCtx.status !== ctx.status ||
+        prevCtx.accessMode !== ctx.accessMode ||
+        (prevCtx.accessBlocked ?? prevCtx.blocked) !== (ctx.accessBlocked ?? ctx.blocked) ||
+        prevCtx.readOnly !== ctx.readOnly ||
+        prevCtx.planCode !== ctx.planCode ||
+        prevCtx.billingCycle !== ctx.billingCycle ||
+        (prevCtx.licenseExpirationDate ?? prevCtx.expirationDate) !== (ctx.licenseExpirationDate ?? ctx.expirationDate) ||
+        (prevCtx.updatedAt ?? prevCtx.lastSyncedAt) !== (ctx.updatedAt ?? ctx.lastSyncedAt);
+      tenantContextRef.current = ctx;
+      setTenantContext(ctx);
+      setTenantNotFound(false);
+      if (changed) {
+        setSettings((prev) => overlayCtxOntoSettings(prev, ctx));
+        setLastSyncedAt(new Date());
+        window.dispatchEvent(new CustomEvent('salar:tenant-context-updated', { detail: ctx }));
+      }
+      return ctx;
     } catch {
       return null;
     }
   };
 
-  // Live Owner -> Client Portal synchronization (10s polling when visible + focus/visibility/manual sync event)
+  // Live Owner -> Client Portal synchronization (10s polling when visible + focus/visibility/manual sync + Firestore push)
   useEffect(() => {
     const pathClean = window.location.pathname.replace(/\/+$/, '') || '/';
     if (pathClean === '/owner' || pathClean === '/owner/dashboard' || pathClean === '/pay') return;
@@ -365,6 +425,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       window.removeEventListener('salar:portal-sync', onManualSync);
     };
   }, [routeKey]);
+
+  // Real-time Firestore listener on sanitized portalPublicStates/{activeOrgId} (non-blocking alongside API polling)
+  useEffect(() => {
+    if (!tenantResolved || !activeOrgId) return;
+    const pathClean = window.location.pathname.replace(/\/+$/, '') || '/';
+    if (pathClean === '/owner' || pathClean === '/owner/dashboard' || pathClean === '/pay') return;
+
+    let unsub: (() => void) | null = null;
+    try {
+      unsub = fsOnSnapshot(
+        fsDoc(db, 'portalPublicStates', activeOrgId),
+        (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data() as { configVersion?: number; instituteName?: string; updatedAt?: string };
+          const curVer = tenantContextRef.current?.configVersion ?? 0;
+          if (
+            (typeof data.configVersion === 'number' && data.configVersion > curVer) ||
+            (data.updatedAt && data.updatedAt !== (tenantContextRef.current?.updatedAt || tenantContextRef.current?.lastSyncedAt))
+          ) {
+            void refreshTenantContext();
+          }
+        },
+        () => {
+          // Non-fatal: 10s backend API polling continues automatically
+        }
+      );
+    } catch {
+      // Ignore listener setup failures in offline/test mode
+    }
+    return () => {
+      unsub?.();
+    };
+  }, [tenantResolved, activeOrgId, routeKey]);
 
   // Restore Admin session cookie or Bearer token (primary root OR isolated secondary tenant)
   useEffect(() => {
@@ -447,15 +540,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const unsub = onSnapshot(
       doc(db, 'settings', 'institute'),
       (snap) => {
+        const latestCtx = tenantContextRef.current;
         if (snap.exists()) {
           const data = snap.data() as Partial<InstituteSettings>;
-          const base = makeTenantFallbackSettings(tenantContext);
+          const base = makeTenantFallbackSettings(latestCtx);
           const normalizedName = isIsolatedTenant
             ? data.instituteName || base.instituteName
             : !data.instituteName || data.instituteName === 'GYANSAI Maths IIT Center'
-            ? DEFAULT_INSTITUTE_SETTINGS.instituteName
+            ? base.instituteName
             : data.instituteName;
-          setSettings({
+          const nextSettings: InstituteSettings = {
             ...base,
             ...data,
             instituteName: normalizedName,
@@ -469,13 +563,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               allowGoogleAuth: isIsolatedTenant ? false : (data.portalConfig?.allowGoogleAuth ?? true),
               frontend: mergeFrontendConfig(normalizedName, data.portalConfig?.frontend),
             },
-          });
+          };
+          setSettings(overlayCtxOntoSettings(nextSettings, latestCtx));
+        } else if (latestCtx) {
+          setSettings(makeTenantFallbackSettings(latestCtx));
         }
         setLastSyncedAt(new Date());
         setSyncStatus('SYNCED');
       },
       () => {
-        // Fallback silently to defaults if uninitialized
+        // Fallback cleanly to latest resolved tenant context if listener temporarily blocked
+        if (tenantContextRef.current) {
+          setSettings((prev) => overlayCtxOntoSettings(prev, tenantContextRef.current));
+        }
       }
     );
     return () => unsub();

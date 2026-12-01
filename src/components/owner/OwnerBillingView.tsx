@@ -110,7 +110,10 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
     if (data.organizations.length > 0 && !data.organizations.some((o) => o.id === invOrgId)) {
       setInvOrgId(data.organizations[0].id);
     }
-  }, [data.organizations, invOrgId]);
+    if (data.organizations.length > 0 && !data.organizations.some((o) => o.id === manualOrgId)) {
+      setManualOrgId(data.organizations[0].id);
+    }
+  }, [data.organizations, invOrgId, manualOrgId]);
 
   const openInvoices = useMemo(
     () =>

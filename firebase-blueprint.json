@@ -436,6 +436,42 @@
         "enrolledAt": { "type": "string", "format": "date-time" }
       },
       "required": ["studentUid", "itemType", "itemId", "itemTitle", "status", "enrolledAt"]
+    },
+    "PortalPublicState": {
+      "title": "PortalPublicState",
+      "description": "Public-safe real-time organization branding, subscription status, license summary, trial policy, plans pricing, and payment gateway details synced by Platform Owner (Admin SDK only writes)",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "configVersion": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "instituteName": { "type": "string", "maxLength": 150 },
+        "portalSlug": { "type": "string", "maxLength": 120 },
+        "portalPath": { "type": "string", "maxLength": 150 },
+        "status": { "type": "string" },
+        "planCode": { "type": "string" },
+        "billingCycle": { "type": "string" },
+        "accessMode": { "type": "string" },
+        "blocked": { "type": "boolean" },
+        "readOnly": { "type": "boolean" }
+      },
+      "required": ["organizationId", "tenantId", "configVersion", "updatedAt"]
+    },
+    "OrganizationConfig": {
+      "title": "OrganizationConfig",
+      "description": "Authoritative per-module Owner-to-Client configuration record persisted server-side via Admin SDK",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "configurationType": { "type": "string", "maxLength": 64 },
+        "configurationData": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "version": { "type": "integer" }
+      },
+      "required": ["organizationId", "tenantId", "configurationType", "configurationData", "updatedAt", "updatedBy", "version"]
     }
   },
   "firestore": {
@@ -446,6 +482,14 @@
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/InstituteSettings" },
       "description": "Institute settings document"
+    },
+    "/portalPublicStates/{organizationId}": {
+      "schema": { "$ref": "#/entities/PortalPublicState" },
+      "description": "Public-safe real-time synced portal state snapshot (server-side Admin SDK writes only)"
+    },
+    "/organizationConfigs/{configId}": {
+      "schema": { "$ref": "#/entities/OrganizationConfig" },
+      "description": "Server-side authoritative per-module organization configuration records (Admin SDK access only)"
     },
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/StudentProfile" },

@@ -2,8 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 import { ADMIN_CRED_FILE, DATA_DIR, IS_VERCEL, TENANTS_DIR, UPLOADS_DIR } from './runtimePaths.ts';
+import {
+  flushToFirestoreCloud,
+  getFirestoreAdminStatus,
+  hydrateFromFirestoreCloud,
+  isFirestoreSyncDisabled,
+  loadUploadFromFirestore,
+  persistUploadToFirestore,
+} from './firestoreSync.ts';
 
-export type PersistenceMode = 'UPSTASH_KV' | 'VERCEL_BLOB' | 'LOCAL_DISK' | 'EPHEMERAL_TMP';
+export type PersistenceMode = 'FIRESTORE' | 'UPSTASH_KV' | 'VERCEL_BLOB' | 'LOCAL_DISK' | 'EPHEMERAL_TMP';
 
 export interface CloudPersistenceStatus {
   mode: PersistenceMode;
@@ -12,6 +20,9 @@ export interface CloudPersistenceStatus {
   isVercel: boolean;
   lastSyncedAt: string | null;
   lastError: string | null;
+  firestoreConnected?: boolean;
+  firestoreLastSyncedAt?: string | null;
+  firestoreError?: string | null;
 }
 
 const SAAS_DB_PATH = path.join(DATA_DIR, 'salar-saas-db.json');
@@ -77,6 +88,21 @@ function getRemoteConfig(): RemoteConfig {
 
 export function getCloudPersistenceStatus(): CloudPersistenceStatus {
   const remote = getRemoteConfig();
+  const fsStatus = getFirestoreAdminStatus();
+
+  if (fsStatus.connected) {
+    return {
+      mode: 'FIRESTORE',
+      persistent: true,
+      providerLabel: `Firebase Firestore Authoritative (${fsStatus.projectId} / ${fsStatus.databaseId})`,
+      isVercel: IS_VERCEL,
+      lastSyncedAt: fsStatus.lastSyncedAt || lastSyncedAt,
+      lastError: lastError || fsStatus.lastError,
+      firestoreConnected: fsStatus.connected,
+      firestoreLastSyncedAt: fsStatus.lastSyncedAt,
+      firestoreError: fsStatus.lastError,
+    };
+  }
   if (remote?.kind === 'UPSTASH_KV') {
     return {
       mode: 'UPSTASH_KV',
@@ -85,6 +111,9 @@ export function getCloudPersistenceStatus(): CloudPersistenceStatus {
       isVercel: IS_VERCEL,
       lastSyncedAt,
       lastError,
+      firestoreConnected: fsStatus.connected,
+      firestoreLastSyncedAt: fsStatus.lastSyncedAt,
+      firestoreError: fsStatus.lastError,
     };
   }
   if (remote?.kind === 'VERCEL_BLOB') {
@@ -95,25 +124,38 @@ export function getCloudPersistenceStatus(): CloudPersistenceStatus {
       isVercel: IS_VERCEL,
       lastSyncedAt,
       lastError,
+      firestoreConnected: fsStatus.connected,
+      firestoreLastSyncedAt: fsStatus.lastSyncedAt,
+      firestoreError: fsStatus.lastError,
     };
   }
   if (IS_VERCEL) {
     return {
       mode: 'EPHEMERAL_TMP',
       persistent: false,
-      providerLabel: 'Vercel Ephemeral /tmp (Resets on cold start or container switch)',
+      providerLabel: fsStatus.configured
+        ? `Vercel /tmp Fallback (Firestore Error: ${fsStatus.lastError || 'Connecting...'})`
+        : 'Vercel Ephemeral /tmp (Resets on cold start or container switch)',
       isVercel: true,
       lastSyncedAt,
-      lastError,
+      lastError: lastError || fsStatus.lastError,
+      firestoreConnected: fsStatus.connected,
+      firestoreLastSyncedAt: fsStatus.lastSyncedAt,
+      firestoreError: fsStatus.lastError,
     };
   }
   return {
     mode: 'LOCAL_DISK',
     persistent: true,
-    providerLabel: 'Local Persistent Filesystem (.runtime_auth)',
+    providerLabel: fsStatus.configured && fsStatus.lastError
+      ? `Local Filesystem (.runtime_auth) · Firestore pending IAM/ADC`
+      : 'Local Persistent Filesystem (.runtime_auth)',
     isVercel: false,
-    lastSyncedAt,
-    lastError,
+    lastSyncedAt: lastSyncedAt || fsStatus.lastSyncedAt,
+    lastError: lastError || fsStatus.lastError,
+    firestoreConnected: fsStatus.connected,
+    firestoreLastSyncedAt: fsStatus.lastSyncedAt,
+    firestoreError: fsStatus.lastError,
   };
 }
 
@@ -558,17 +600,79 @@ async function flushBundleToBlob(cfg: BlobConfig): Promise<void> {
   clearDirtyFlags();
 }
 
+function getLocalPaths() {
+  return {
+    saasDbPath: SAAS_DB_PATH,
+    keysPath: KEYS_PATH,
+    adminCredPath: ADMIN_CRED_FILE,
+    tenantsDir: TENANTS_DIR,
+  };
+}
+
 export async function ensureCloudHydrated(): Promise<void> {
   const remote = getRemoteConfig();
-  if (!remote) return;
+  const fsDisabled = isFirestoreSyncDisabled();
+  if (!remote && fsDisabled) return;
   if (hydratePromise) return hydratePromise;
 
   hydratePromise = (async () => {
     try {
-      if (remote.kind === 'UPSTASH_KV') {
-        await hydrateFromKv(remote);
-      } else if (remote.kind === 'VERCEL_BLOB') {
-        await hydrateFromBlob(remote);
+      let hydratedFromFirestore = false;
+      let firestoreEmpty = false;
+
+      if (!fsDisabled) {
+        const fsRes = await hydrateFromFirestoreCloud({
+          paths: getLocalPaths(),
+          saasDbDirty,
+          keysDirty,
+          adminGateDirty,
+          dirtyTenants,
+          deletedTenants,
+          listLocalTenantIds,
+          atomicWriteUtf8,
+          readUtf8IfExists,
+          onKeysReloaded,
+        });
+        hydratedFromFirestore = fsRes.hydrated;
+        firestoreEmpty = fsRes.emptyRemote;
+        if (hydratedFromFirestore) {
+          lastSyncedAt = new Date().toISOString();
+          lastError = null;
+        }
+      }
+
+      if (!hydratedFromFirestore && remote) {
+        if (remote.kind === 'UPSTASH_KV') {
+          await hydrateFromKv(remote);
+        } else if (remote.kind === 'VERCEL_BLOB') {
+          await hydrateFromBlob(remote);
+        }
+        // If Firestore was empty on first boot but KV/Blob had data, seed Firestore once
+        if (firestoreEmpty && !fsDisabled && fs.existsSync(SAAS_DB_PATH)) {
+          await flushToFirestoreCloud({
+            paths: getLocalPaths(),
+            flushAll: true,
+            saasDbDirty: true,
+            keysDirty: true,
+            adminGateDirty: true,
+            dirtyTenants,
+            deletedTenants,
+            listLocalTenantIds,
+            readUtf8IfExists,
+          });
+        }
+      } else if (firestoreEmpty && !fsDisabled && fs.existsSync(SAAS_DB_PATH)) {
+        await flushToFirestoreCloud({
+          paths: getLocalPaths(),
+          flushAll: true,
+          saasDbDirty: true,
+          keysDirty: true,
+          adminGateDirty: true,
+          dirtyTenants,
+          deletedTenants,
+          listLocalTenantIds,
+          readUtf8IfExists,
+        });
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Cloud hydration failed';
@@ -583,8 +687,12 @@ export async function ensureCloudHydrated(): Promise<void> {
 
 export async function flushCloudWrites(): Promise<void> {
   const remote = getRemoteConfig();
-  if (!remote || !hasPendingCloudWrites()) {
-    if (!remote) clearDirtyFlags();
+  const fsDisabled = isFirestoreSyncDisabled();
+  if (!hasPendingCloudWrites()) {
+    return;
+  }
+  if (!remote && fsDisabled) {
+    clearDirtyFlags();
     return;
   }
   if (flushPromise) {
@@ -594,10 +702,33 @@ export async function flushCloudWrites(): Promise<void> {
 
   flushPromise = (async () => {
     try {
-      if (remote.kind === 'UPSTASH_KV') {
-        await flushToKv(remote);
-      } else if (remote.kind === 'VERCEL_BLOB') {
-        await flushBundleToBlob(remote);
+      let fsOk = false;
+      if (!fsDisabled) {
+        fsOk = await flushToFirestoreCloud({
+          paths: getLocalPaths(),
+          saasDbDirty,
+          keysDirty,
+          adminGateDirty,
+          dirtyTenants,
+          deletedTenants,
+          listLocalTenantIds,
+          readUtf8IfExists,
+        });
+      }
+
+      if (remote) {
+        if (remote.kind === 'UPSTASH_KV') {
+          await flushToKv(remote);
+        } else if (remote.kind === 'VERCEL_BLOB') {
+          await flushBundleToBlob(remote);
+        }
+      } else if (fsOk || !IS_VERCEL) {
+        clearDirtyFlags();
+      }
+
+      if (fsOk) {
+        lastSyncedAt = new Date().toISOString();
+        lastError = null;
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Cloud flush failed';
@@ -654,8 +785,12 @@ export async function persistUploadedFileToCloud(
     return { persistent: false };
   }
   const remote = getRemoteConfig();
+  let fsOk = false;
+  if (!isFirestoreSyncDisabled()) {
+    fsOk = await persistUploadToFirestore(safeName, buffer, mimeType);
+  }
   if (!remote) {
-    return { persistent: !IS_VERCEL };
+    return { persistent: fsOk || !IS_VERCEL };
   }
 
   try {
@@ -676,15 +811,14 @@ export async function persistUploadedFileToCloud(
       if (!resp.ok) {
         const txt = await resp.text().catch(() => '');
         console.error(`[cloudPersistence] blob upload failed HTTP ${resp.status}: ${txt.slice(0, 160)}`);
-        return { persistent: false };
+        return { persistent: fsOk };
       }
       return { persistent: true };
     }
 
     if (remote.kind === 'UPSTASH_KV') {
-      // Keep Upstash single-key payload reasonable (< 4 MB raw binary)
       if (buffer.length > 4 * 1024 * 1024) {
-        return { persistent: false };
+        return { persistent: fsOk };
       }
       const payload = JSON.stringify({
         mimeType,
@@ -696,7 +830,7 @@ export async function persistUploadedFileToCloud(
   } catch (err) {
     console.error('[cloudPersistence] upload persist error:', err);
   }
-  return { persistent: false };
+  return { persistent: fsOk };
 }
 
 export async function loadUploadedFileFromCloud(
@@ -706,13 +840,21 @@ export async function loadUploadedFileFromCloud(
     return null;
   }
   const remote = getRemoteConfig();
-  if (!remote) return null;
+  let buffer: Buffer | null = null;
+  let mimeType: string | undefined;
+
+  if (!isFirestoreSyncDisabled()) {
+    const fsFile = await loadUploadFromFirestore(safeName);
+    if (fsFile && fsFile.buffer.length > 0) {
+      buffer = fsFile.buffer;
+      mimeType = fsFile.mimeType;
+    }
+  }
+
+  if (!buffer && !remote) return null;
 
   try {
-    let buffer: Buffer | null = null;
-    let mimeType: string | undefined;
-
-    if (remote.kind === 'VERCEL_BLOB') {
+    if (!buffer && remote?.kind === 'VERCEL_BLOB') {
       const targetPathname = `salar-uploads/${safeName}`;
       const listResp = await fetch(
         `https://blob.vercel-storage.com?prefix=${encodeURIComponent(targetPathname)}`,
@@ -748,7 +890,7 @@ export async function loadUploadedFileFromCloud(
       const arrBuf = await fileResp.arrayBuffer();
       buffer = Buffer.from(arrBuf);
       mimeType = fileResp.headers.get('content-type') || undefined;
-    } else if (remote.kind === 'UPSTASH_KV') {
+    } else if (!buffer && remote?.kind === 'UPSTASH_KV') {
       const res = await kvPipeline(remote, [['GET', `${KV_PREFIX}file:${safeName}`]]);
       const raw = typeof res[0]?.result === 'string' ? res[0].result : null;
       if (!raw) return null;

@@ -46,6 +46,20 @@ export interface OwnerSession {
 export type ClientAccessPolicy = 'BLOCK_ALL' | 'READ_ONLY' | 'GRACE_PERIOD';
 export type VerificationSource = 'MANUAL_OWNER' | 'CLIENT_SUBMITTED' | 'GATEWAY_VERIFIED';
 
+export interface AccessEvaluation {
+  effectiveLicenseStatus: LicenseStatus;
+  accessPolicy: ClientAccessPolicy;
+  accessMode: 'FULL' | 'READ_ONLY' | 'GRACE_PERIOD' | 'BLOCKED';
+  blocked: boolean;
+  readOnly: boolean;
+  inGracePeriod: boolean;
+  graceDaysRemaining: number;
+  trialDaysRemaining: number;
+  isTrial: boolean;
+  isExpiredByDate: boolean;
+  blockReason: string | null;
+}
+
 export interface Organization {
   id: string; // e.g. SALAR-ORG-00001
   instituteName: string;
@@ -82,9 +96,35 @@ export interface Organization {
   suspendedAt?: string;
   suspendReason?: string;
   archivedAt?: string;
+  configVersion?: number;
+  lastSyncedBy?: string;
   status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED' | 'PENDING';
   createdAt: string;
   updatedAt: string;
+}
+
+export type OrganizationConfigurationType =
+  | 'ORG_PROFILE'
+  | 'TRIAL'
+  | 'SUBSCRIPTION'
+  | 'LICENSE'
+  | 'PORTAL_ALLOCATION'
+  | 'PLAN_PRICING'
+  | 'BILLING_INVOICES'
+  | 'PAYMENT_GATEWAY'
+  | 'ACCESS_USERS'
+  | 'SUPPORT_TICKETS'
+  | 'INFRA_DOMAINS_SECURITY'
+  | 'PORTAL_SETTINGS';
+
+export interface OrganizationConfigurationRecord {
+  organizationId: string;
+  tenantId: string;
+  configurationType: OrganizationConfigurationType;
+  configurationData: Record<string, unknown>;
+  updatedAt: string;
+  updatedBy: string;
+  version: number;
 }
 
 export interface OrganizationUser {
@@ -555,7 +595,7 @@ export interface OwnerNotification {
 export interface AuditLogEntry {
   id: string;
   actor: string;
-  actorType: 'OWNER' | 'SYSTEM' | 'WEBHOOK';
+  actorType: 'OWNER' | 'SYSTEM' | 'WEBHOOK' | 'CLIENT_ADMIN';
   action: string;
   resourceType: string;
   resourceId: string;
@@ -586,6 +626,7 @@ export interface SystemSettings {
 }
 
 export interface SalarDatabaseSchema {
+  stateVersion?: number;
   ownerUsers: OwnerUser[];
   ownerSessions: OwnerSession[];
   organizations: Organization[];

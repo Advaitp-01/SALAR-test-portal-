@@ -103,14 +103,42 @@ export interface TenantContextResponse {
   inGracePeriod?: boolean;
   graceDaysRemaining?: number;
   pendingBalance?: number;
+  configVersion?: number;
   lastSyncedAt?: string;
+  updatedAt?: string;
   deploymentType?: DeploymentType;
   studentCapacity?: number;
   examCapacity?: number;
   status?: string;
   licenseStatus?: LicenseStatus;
+  expirationDate?: string;
   accessBlocked?: boolean;
+  blocked?: boolean;
   blockReason?: string | null;
+}
+
+export type OrganizationConfigurationType =
+  | 'ORG_PROFILE'
+  | 'TRIAL'
+  | 'SUBSCRIPTION'
+  | 'LICENSE'
+  | 'PORTAL_ALLOCATION'
+  | 'PLAN_PRICING'
+  | 'BILLING_INVOICES'
+  | 'PAYMENT_GATEWAY'
+  | 'ACCESS_USERS'
+  | 'SUPPORT_TICKETS'
+  | 'INFRA_DOMAINS_SECURITY'
+  | 'PORTAL_SETTINGS';
+
+export interface OrganizationConfigurationRecord {
+  organizationId: string;
+  tenantId: string;
+  configurationType: OrganizationConfigurationType;
+  configurationData: Record<string, unknown>;
+  updatedAt: string;
+  updatedBy: string;
+  version: number;
 }
 
 export interface Organization {
@@ -149,6 +177,8 @@ export interface Organization {
   suspendedAt?: string;
   suspendReason?: string;
   archivedAt?: string;
+  configVersion?: number;
+  lastSyncedBy?: string;
   status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED' | 'PENDING';
   createdAt: string;
   updatedAt: string;
@@ -611,7 +641,7 @@ export interface OwnerNotification {
 export interface AuditLogEntry {
   id: string;
   actor: string;
-  actorType: 'OWNER' | 'SYSTEM' | 'WEBHOOK';
+  actorType: 'OWNER' | 'SYSTEM' | 'WEBHOOK' | 'CLIENT_ADMIN';
   action: string;
   resourceType: string;
   resourceId: string;
@@ -743,12 +773,15 @@ export interface InfrastructureSnapshot {
 }
 
 export interface CloudPersistenceStatus {
-  mode: 'UPSTASH_KV' | 'VERCEL_BLOB' | 'LOCAL_DISK' | 'EPHEMERAL_TMP';
+  mode: 'FIRESTORE' | 'UPSTASH_KV' | 'VERCEL_BLOB' | 'LOCAL_DISK' | 'EPHEMERAL_TMP';
   persistent: boolean;
   providerLabel: string;
   isVercel: boolean;
   lastSyncedAt: string | null;
   lastError: string | null;
+  firestoreConnected?: boolean;
+  firestoreLastSyncedAt?: string | null;
+  firestoreError?: string | null;
 }
 
 export interface OwnerBootstrapData {

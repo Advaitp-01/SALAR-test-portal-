@@ -697,6 +697,34 @@ service cloud.firestore {
       allow delete: if isValidId(enrollmentId) && isAdmin();
     }
 
+    // Public-safe real-time synced portal state (Admin SDK writes only, read-only single document get)
+    match /portalPublicStates/{orgId} {
+      allow get: if isValidId(orgId);
+      allow list, write: if false;
+    }
+
+    // Server-side authoritative per-module organization configs (Admin SDK only)
+    match /organizationConfigs/{configId} {
+      allow read, write: if false;
+    }
+
+    // Server-side SALAR chunked persistence collections (Admin SDK only)
+    match /salar_platform_meta/{docId} {
+      allow read, write: if false;
+    }
+    match /salar_platform_chunks/{docId} {
+      allow read, write: if false;
+    }
+    match /salar_tenant_meta/{docId} {
+      allow read, write: if false;
+    }
+    match /salar_tenant_chunks/{docId} {
+      allow read, write: if false;
+    }
+    match /salar_uploads/{docId} {
+      allow read, write: if false;
+    }
+
     // Multi-Tenant Isolated Institute Namespaces
     match /tenants/{tenantId} {
       allow read, write: if false;

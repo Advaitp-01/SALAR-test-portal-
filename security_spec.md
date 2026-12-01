@@ -6,6 +6,7 @@
 3. **Terminal Attempt Locking**: Once an `ExamAttempt` transitions from `IN_PROGRESS` to `SUBMITTED` or `EVALUATED`, students can never modify answers, timestamps, or scores. Only `SUPER_ADMIN` can perform manual evaluation overrides (recorded in immutable `/evaluationLogs`).
 4. **Payment Integrity**: Students may only submit payments with `status == "PENDING"`. Unverified UTRs never grant enrollments. Only `SUPER_ADMIN` can transition payments to `APPROVED` or `REJECTED` and issue `/enrollments`.
 5. **PII Isolation**: Student emails, mobile/WhatsApp numbers, faculty contacts, and payment UTRs are restricted strictly to `SUPER_ADMIN` or the owning student (`uid == request.auth.uid`).
+6. **Owner-to-Client Synchronization Isolation**: Server-side cloud storage chunks (`/salar_platform_*`, `/salar_tenant_*`, `/salar_uploads`), full `/organizationConfigs/{configId}` records, and Owner credentials are strictly denied to client SDKs (`allow read, write: if false`). Only sanitized non-PII `/portalPublicStates/{organizationId}` summaries support `allow get: if isValidId(organizationId)` with zero listing or client writes; full client/billing data is served only over authenticated backend routes.
 
 ## 2. The "Dirty Dozen" Attack Payloads (Must Return PERMISSION_DENIED)
 1. **Unauthenticated Student Read**: Anonymous client attempts `getDocs(collection(db, "students"))`.

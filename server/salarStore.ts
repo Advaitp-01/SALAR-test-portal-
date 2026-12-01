@@ -1053,6 +1053,10 @@ export function readSalarDb(): SalarDatabaseSchema {
           }
           changed = true;
         }
+        if (typeof org.configVersion !== 'number' || org.configVersion < 1) {
+          org.configVersion = 1;
+          changed = true;
+        }
         const t = parsed.tenants?.find((item) => item.id === org.tenantId);
         if (t && !t.databaseId) {
           t.databaseId = org.databaseId;
@@ -1060,6 +1064,10 @@ export function readSalarDb(): SalarDatabaseSchema {
         }
       });
       parsed.counters.dbSeq = nextSeq;
+    }
+    if (typeof parsed.stateVersion !== 'number' || parsed.stateVersion < 1) {
+      parsed.stateVersion = 1;
+      changed = true;
     }
     if (Array.isArray(parsed.payments)) {
       parsed.payments.forEach((pay, idx) => {
@@ -1103,6 +1111,7 @@ export function readSalarDb(): SalarDatabaseSchema {
 }
 
 export function writeSalarDb(data: SalarDatabaseSchema): void {
+  data.stateVersion = (Number(data.stateVersion) || 0) + 1;
   const tempFile = `${DB_FILE}.tmp.${process.pid}`;
   fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tempFile, DB_FILE);

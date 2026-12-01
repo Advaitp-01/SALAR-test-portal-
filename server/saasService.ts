@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import { flushCloudWrites } from './cloudPersistence.ts';
 import {
+  ALL_ORG_CONFIG_TYPES,
+  buildOrganizationConfigRecords,
+  buildPortalPublicState,
+  publishOrganizationSyncToFirestore,
+} from './firestoreSync.ts';
+import {
   addPeriodToIso,
   appendAuditLog,
   appendLicenseEvent,
@@ -11,6 +17,7 @@ import {
   signLicensePayload,
 } from './salarStore.ts';
 import type {
+  AccessEvaluation,
   BillingCycle,
   ClientAccessPolicy,
   ClientLoginEvent,
@@ -19,6 +26,8 @@ import type {
   LicenseStatus,
   ManualPaymentMode,
   Organization,
+  OrganizationConfigurationRecord,
+  OrganizationConfigurationType,
   PaymentReceiptData,
   PlanCode,
   SaasPaymentRecord,
@@ -31,6 +40,8 @@ import type {
   VerificationSource,
 } from './salarTypes.ts';
 
+export type { AccessEvaluation } from './salarTypes.ts';
+
 export class DomainHttpError extends Error {
   status: number;
   extra?: Record<string, unknown>;
@@ -39,20 +50,6 @@ export class DomainHttpError extends Error {
     this.status = status;
     this.extra = extra;
   }
-}
-
-export interface AccessEvaluation {
-  effectiveLicenseStatus: LicenseStatus;
-  accessPolicy: ClientAccessPolicy;
-  accessMode: 'FULL' | 'READ_ONLY' | 'GRACE_PERIOD' | 'BLOCKED';
-  blocked: boolean;
-  readOnly: boolean;
-  inGracePeriod: boolean;
-  graceDaysRemaining: number;
-  trialDaysRemaining: number;
-  isTrial: boolean;
-  isExpiredByDate: boolean;
-  blockReason: string | null;
 }
 
 const PLAN_TIER_RANK: Record<PlanCode, number> = {
@@ -1870,3 +1867,123 @@ export function checkOrgAccessGuard(orgId: string): {
     evalResult: evaluateOrganizationAccess(db, org),
   };
 }
+
+const orgConfigRegistry = new Map<string, OrganizationConfigurationRecord>();
+const portalPublicStateRegistry = new Map<string, Record<string, unknown>>();
+
+export function getOrganizationConfigRecords(
+  orgId: string,
+  types?: OrganizationConfigurationType[]
+): OrganizationConfigurationRecord[] {
+  const db = readSalarDb();
+  const org = db.organizations.find((o) => o.id === orgId);
+  if (!org) return [];
+  const requested = types && types.length > 0 ? types : ALL_ORG_CONFIG_TYPES;
+  const evalResult = evaluateOrganizationAccess(db, org);
+  return buildOrganizationConfigRecords(db, org, requested, org.lastSyncedBy || 'OWNER', evalResult);
+}
+
+export function getCachedPortalPublicState(orgId: string): Record<string, unknown> | null {
+  return portalPublicStateRegistry.get(orgId) || null;
+}
+
+export interface SyncedTxOptions {
+  actor?: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  orgIds?: string[] | 'ALL' | ((result: any, db: SalarDatabaseSchema) => Array<string | undefined | null> | 'ALL');
+  configTypes: OrganizationConfigurationType[];
+  syncRootInstitute?: boolean;
+  expectedOrgId?: string;
+  expectedVersion?: number;
+}
+
+/**
+ * Executes a serialized atomic database mutation, increments organization config versions,
+ * persists state to durable cloud storage + centralized Firestore organizationConfigs/portalPublicStates,
+ * and ensures all caches/listeners are invalidated before returning.
+ */
+export async function runSyncedTransaction<T>(
+  opts: SyncedTxOptions,
+  fn: (db: SalarDatabaseSchema) => T | Promise<T>
+): Promise<T> {
+  const recordsToPublish: OrganizationConfigurationRecord[] = [];
+  const publicStatesToPublish: Array<Record<string, unknown>> = [];
+  let rootInstitutePatch: {
+    instituteName: string;
+    email?: string;
+    phone?: string;
+    address?: string;
+    website?: string;
+    logoUrl?: string;
+    updatedAt: string;
+  } | null = null;
+
+  const result = await runSalarTransaction(async (db) => {
+    if (opts.expectedOrgId && typeof opts.expectedVersion === 'number') {
+      const targetOrg = db.organizations.find((o) => o.id === opts.expectedOrgId);
+      if (targetOrg && (targetOrg.configVersion || 1) !== opts.expectedVersion) {
+        throw new DomainHttpError(
+          409,
+          'Configuration was updated by another session. Refresh before saving.',
+          { currentVersion: targetOrg.configVersion || 1 }
+        );
+      }
+    }
+
+    const txResult = await fn(db);
+
+    const resolvedIdsSpec =
+      typeof opts.orgIds === 'function' ? opts.orgIds(txResult, db) : opts.orgIds || [];
+
+    const targetOrgs: Organization[] =
+      resolvedIdsSpec === 'ALL'
+        ? db.organizations
+        : Array.from(new Set(resolvedIdsSpec.filter((id): id is string => Boolean(id))))
+            .map((id) => db.organizations.find((o) => o.id === id))
+            .filter((o): o is Organization => Boolean(o));
+
+    const actor = (opts.actor || 'OWNER').trim() || 'OWNER';
+    const nowIso = new Date().toISOString();
+
+    for (const org of targetOrgs) {
+      org.configVersion = (Number(org.configVersion) || 1) + 1;
+      org.lastSyncedBy = actor;
+      const evalResult = evaluateOrganizationAccess(db, org);
+      const recs = buildOrganizationConfigRecords(db, org, opts.configTypes, actor, evalResult);
+      const pub = buildPortalPublicState(db, org, evalResult);
+
+      recs.forEach((rec) => {
+        orgConfigRegistry.set(`${rec.organizationId}__${rec.configurationType}`, rec);
+        recordsToPublish.push(rec);
+      });
+      portalPublicStateRegistry.set(org.id, pub);
+      publicStatesToPublish.push(pub);
+
+      if (opts.syncRootInstitute && org.id === 'SALAR-ORG-00001') {
+        rootInstitutePatch = {
+          instituteName: org.instituteName,
+          email: org.email || '',
+          phone: org.mobile || '',
+          address: [org.address, org.city, org.state, org.country].filter(Boolean).join(', '),
+          website: org.website || '',
+          logoUrl: org.logoUrl || '',
+          updatedAt: nowIso,
+        };
+      }
+    }
+
+    return txResult;
+  });
+
+  await flushCloudWrites();
+  if (recordsToPublish.length > 0 || publicStatesToPublish.length > 0 || rootInstitutePatch) {
+    await publishOrganizationSyncToFirestore({
+      records: recordsToPublish,
+      publicStates: publicStatesToPublish,
+      rootInstitutePatch,
+    });
+  }
+
+  return result;
+}
+

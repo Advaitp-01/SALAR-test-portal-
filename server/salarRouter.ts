@@ -37,18 +37,24 @@ import {
   createSupportTicketTx,
   DomainHttpError,
   evaluateOrganizationAccess,
+  findPrimaryLicense,
+  getOrganizationConfigRecords,
   logClientLoginActivity,
   manageSubscriptionTx,
   manageTrialTx,
   pushOwnerNotification,
   recordPaymentTx,
   resolveOrganizationFromRequestParams,
+  runSyncedTransaction,
   updatePaymentStatusTx,
 } from './saasService.ts';
+import { ALL_ORG_CONFIG_TYPES } from './firestoreSync.ts';
 import {
   applyFullPlatformBundle,
   exportFullPlatformBundle,
+  flushCloudWrites,
   getCloudPersistenceStatus,
+  markCloudDirty,
 } from './cloudPersistence.ts';
 import {
   applyTenantPayloadPatch,
@@ -66,6 +72,7 @@ import {
   registerTenantStudent,
   resetTenantStudentPassword,
   setTenantAdminPasscode,
+  syncOrganizationToTenantSettings,
   verifyTenantAdminPasscode,
   writeTenantStore,
 } from './tenantRuntimeStore.ts';
@@ -510,7 +517,7 @@ export function createSalarRouter(): express.Router {
       ensureTenantStore(org);
     }
 
-    const license = db.licenses.find((l) => l.id === org.licenseId);
+    const license = findPrimaryLicense(db, org);
     const tenant = db.tenants.find((t) => t.id === org.tenantId);
     const sub = db.subscriptions.find((s) => s.organizationId === org.id);
     const orgDomains = db.tenantDomains.filter((d) => d.organizationId === org.id);
@@ -572,6 +579,7 @@ export function createSalarRouter(): express.Router {
       inGracePeriod: evalRes.inGracePeriod,
       graceDaysRemaining: evalRes.graceDaysRemaining,
       pendingBalance,
+      configVersion: Math.max(1, Number(org.configVersion || 1)),
       lastSyncedAt: new Date().toISOString(),
       deploymentType: org.deploymentType,
       studentCapacity: org.studentCapacity,
@@ -612,6 +620,117 @@ export function createSalarRouter(): express.Router {
     res.json(buildTenantContextPayload(db, org, resolved.redirectToPath));
   });
 
+  router.get('/public/organization-config', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const db = readSalarDb();
+    const orgParam = typeof req.query.org === 'string' ? req.query.org.trim() : '';
+    const slugParam = typeof req.query.slug === 'string' ? req.query.slug.trim().toLowerCase() : '';
+    const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '')
+      .toString()
+      .split(',')[0]
+      .split(':')[0]
+      .trim()
+      .toLowerCase();
+
+    const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
+    const org = resolved.org || (!orgParam && !slugParam ? db.organizations[0] : undefined);
+    if (!org) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+
+    const publicTypes: Array<import('./salarTypes.ts').OrganizationConfigurationType> = [
+      'ORG_PROFILE',
+      'TRIAL',
+      'SUBSCRIPTION',
+      'LICENSE',
+      'PLAN_PRICING',
+      'PAYMENT_GATEWAY',
+      'PORTAL_SETTINGS',
+    ];
+    const records = getOrganizationConfigRecords(org.id, publicTypes);
+    res.json({
+      organizationId: org.id,
+      tenantId: org.tenantId,
+      configVersion: Math.max(1, Number(org.configVersion || 1)),
+      configs: records,
+      lastSyncedAt: new Date().toISOString(),
+    });
+  });
+
+  router.post('/client/sync-settings', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+      return;
+    }
+    try {
+      const b = req.body || {};
+      const orgIdParam = typeof b.organizationId === 'string' && b.organizationId.trim() ? b.organizationId.trim() : 'SALAR-ORG-00001';
+      const dbSnap = readSalarDb();
+      const orgTarget = dbSnap.organizations.find((o) => o.id === orgIdParam);
+      if (!orgTarget) {
+        res.status(404).json({ error: 'Organization not found.' });
+        return;
+      }
+      if (!(await isCbtAdminAuthorized(req, orgTarget))) {
+        res.status(401).json({ error: 'Client Admin authorization required.' });
+        return;
+      }
+
+      const updated = await runSyncedTransaction(
+        {
+          actor: String(b.email || orgTarget.email || 'CLIENT_ADMIN'),
+          orgIds: [orgTarget.id],
+          configTypes: ['ORG_PROFILE', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgTarget.id);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          const now = new Date().toISOString();
+          if (typeof b.instituteName === 'string' && b.instituteName.trim()) {
+            org.instituteName = b.instituteName.trim();
+            db.subscriptions.forEach((s) => {
+              if (s.organizationId === org.id) s.organizationName = org.instituteName;
+            });
+            db.subscriptionInvoices.forEach((i) => {
+              if (i.organizationId === org.id) i.organizationName = org.instituteName;
+            });
+            db.payments.forEach((p) => {
+              if (p.organizationId === org.id) p.organizationName = org.instituteName;
+            });
+          }
+          if (typeof b.email === 'string' && b.email.trim()) org.email = b.email.trim().toLowerCase();
+          if (typeof b.phone === 'string') org.mobile = b.phone.trim();
+          if (typeof b.website === 'string') org.website = b.website.trim();
+          if (typeof b.logoUrl === 'string') org.logoUrl = b.logoUrl.trim();
+          if (typeof b.address === 'string' && b.address.trim()) org.address = b.address.trim();
+          org.updatedAt = now;
+          return org;
+        }
+      );
+
+      // Keep isolated tenant store settings/institute consistent as well
+      const tenantStore = ensureTenantStore(updated);
+      if (!tenantStore.collections.settings) tenantStore.collections.settings = {};
+      const existingInst = tenantStore.collections.settings.institute || {};
+      tenantStore.collections.settings.institute = applyTenantPayloadPatch(existingInst, {
+        instituteName: updated.instituteName,
+        email: updated.email,
+        phone: updated.mobile,
+        website: updated.website,
+        logoUrl: updated.logoUrl,
+        address: updated.address,
+        updatedAt: updated.updatedAt,
+      });
+      writeTenantStore(updated.tenantId, tenantStore);
+      await flushCloudWrites();
+
+      res.json({ ok: true, organization: updated, configVersion: updated.configVersion });
+    } catch (err) {
+      handleDomainError(res, err);
+    }
+  });
+
   // Public Manual Payment Gateway Details & Submission Queue for Client Institutes
   router.get('/public/manual-payment-info', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, max-age=0');
@@ -640,7 +759,7 @@ export function createSalarRouter(): express.Router {
       (inv) => inv.status === 'PENDING' || inv.status === 'PARTIAL' || inv.status === 'OVERDUE'
     );
     const recentPayments = db.payments.filter((p) => p.organizationId === org!.id).slice(0, 25);
-    const lic = db.licenses.find((l) => l.id === org!.licenseId || l.organizationId === org!.id);
+    const lic = findPrimaryLicense(db, org!);
     const sub = db.subscriptions.find((s) => s.organizationId === org!.id);
     const billingCycle = lic?.billingCycle || sub?.billingCycle || org.billingCycle;
     const evalRes = evaluateOrganizationAccess(db, org);
@@ -674,35 +793,42 @@ export function createSalarRouter(): express.Router {
     }
     const b = req.body || {};
     try {
-      const result = await runSalarTransaction((db) => {
-        if (!db.systemSettings.manualGateway?.enabled) {
-          throw new DomainHttpError(403, 'Manual Payment Gateway is currently disabled by Platform Owner.');
-        }
-        const orgParam =
-          typeof b.organizationId === 'string' && b.organizationId.trim()
-            ? b.organizationId.trim()
-            : typeof req.query.org === 'string'
-            ? req.query.org.trim()
-            : '';
-        const slugParam = typeof req.query.slug === 'string' ? req.query.slug.trim().toLowerCase() : '';
-        const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '')
-          .toString()
-          .split(',')[0]
-          .split(':')[0]
-          .trim()
-          .toLowerCase();
-        const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
-        const org = resolved.org || (!orgParam && !slugParam ? db.organizations[0] : undefined);
-        if (!org) throw new DomainHttpError(404, 'Organization not found.');
+      const result = await runSyncedTransaction(
+        {
+          actor: 'CLIENT_PORTAL',
+          orgIds: (txRes: { invoice: { organizationId: string } }) => [txRes.invoice.organizationId],
+          configTypes: ['BILLING_INVOICES', 'PLAN_PRICING', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          if (!db.systemSettings.manualGateway?.enabled) {
+            throw new DomainHttpError(403, 'Manual Payment Gateway is currently disabled by Platform Owner.');
+          }
+          const orgParam =
+            typeof b.organizationId === 'string' && b.organizationId.trim()
+              ? b.organizationId.trim()
+              : typeof req.query.org === 'string'
+              ? req.query.org.trim()
+              : '';
+          const slugParam = typeof req.query.slug === 'string' ? req.query.slug.trim().toLowerCase() : '';
+          const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '')
+            .toString()
+            .split(',')[0]
+            .split(':')[0]
+            .trim()
+            .toLowerCase();
+          const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
+          const org = resolved.org || (!orgParam && !slugParam ? db.organizations[0] : undefined);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
 
-        return createClientUpgradeInvoiceTx(db, {
-          organizationId: org.id,
-          planCode: String(b.planCode || 'PRO').toUpperCase() as PlanCode,
-          billingCycle: String(b.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle,
-          actor: org.email || org.id,
-          ip: getClientIp(req),
-        });
-      });
+          return createClientUpgradeInvoiceTx(db, {
+            organizationId: org.id,
+            planCode: String(b.planCode || 'PRO').toUpperCase() as PlanCode,
+            billingCycle: String(b.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle,
+            actor: org.email || org.id,
+            ip: getClientIp(req),
+          });
+        }
+      );
       res.status(result.reused ? 200 : 201).json(result);
     } catch (err) {
       handleDomainError(res, err);
@@ -732,7 +858,7 @@ export function createSalarRouter(): express.Router {
 
     const tenantContext = buildTenantContextPayload(db, org, resolved.redirectToPath);
     const sub = db.subscriptions.find((s) => s.organizationId === org!.id) || null;
-    const lic = db.licenses.find((l) => l.id === org!.licenseId || l.organizationId === org!.id) || null;
+    const lic = findPrimaryLicense(db, org!) || null;
     const invoices = db.subscriptionInvoices.filter((i) => i.organizationId === org!.id);
     const payments = db.payments.filter((p) => p.organizationId === org!.id);
     const subscriptionHistory = (db.subscriptionHistory || []).filter((h) => h.organizationId === org!.id);
@@ -824,17 +950,23 @@ export function createSalarRouter(): express.Router {
       return;
     }
     try {
-      const ticket = await runSalarTransaction((db) =>
-        createSupportTicketTx(db, {
-          organizationId: orgId,
-          submittedByEmail: String(b.submittedByEmail || ''),
-          submittedByName: String(b.submittedByName || ''),
-          category: b.category,
-          priority: b.priority,
-          subject: String(b.subject || ''),
-          message: String(b.message || ''),
-          ip: getClientIp(req),
-        })
+      const ticket = await runSyncedTransaction(
+        {
+          actor: String(b.submittedByEmail || orgId),
+          orgIds: [orgId],
+          configTypes: ['SUPPORT_TICKETS'],
+        },
+        (db) =>
+          createSupportTicketTx(db, {
+            organizationId: orgId,
+            submittedByEmail: String(b.submittedByEmail || ''),
+            submittedByName: String(b.submittedByName || ''),
+            category: b.category,
+            priority: b.priority,
+            subject: String(b.subject || ''),
+            message: String(b.message || ''),
+            ip: getClientIp(req),
+          })
       );
       res.status(201).json({ ticket });
     } catch (err) {
@@ -849,51 +981,58 @@ export function createSalarRouter(): express.Router {
     }
     const b = req.body || {};
     try {
-      const result = await runSalarTransaction((db) => {
-        if (!db.systemSettings.manualGateway?.enabled) {
-          throw new DomainHttpError(403, 'Manual Payment Gateway is currently disabled by Platform Owner.');
-        }
-        const receiptUrl = typeof b.receiptUrl === 'string' ? b.receiptUrl.trim().slice(0, 1000) : '';
-        if (db.systemSettings.manualGateway.requireReceiptUpload && !receiptUrl) {
-          throw new DomainHttpError(400, 'Receipt screenshot/proof upload is required by Owner settings.');
-        }
-        const org = db.organizations.find((o) => o.id === String(b.organizationId || '').trim());
-        if (!org) throw new DomainHttpError(404, 'Organization not found.');
+      const result = await runSyncedTransaction(
+        {
+          actor: 'CLIENT_PORTAL',
+          orgIds: (txRes: { payment: { organizationId: string } }) => [txRes.payment.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          if (!db.systemSettings.manualGateway?.enabled) {
+            throw new DomainHttpError(403, 'Manual Payment Gateway is currently disabled by Platform Owner.');
+          }
+          const receiptUrl = typeof b.receiptUrl === 'string' ? b.receiptUrl.trim().slice(0, 1000) : '';
+          if (db.systemSettings.manualGateway.requireReceiptUpload && !receiptUrl) {
+            throw new DomainHttpError(400, 'Receipt screenshot/proof upload is required by Owner settings.');
+          }
+          const org = db.organizations.find((o) => o.id === String(b.organizationId || '').trim());
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
 
-        let targetInvoiceId = String(b.invoiceId || '').trim();
-        let inv = targetInvoiceId
-          ? db.subscriptionInvoices.find((i) => i.id === targetInvoiceId && i.organizationId === org.id)
-          : undefined;
+          let targetInvoiceId = String(b.invoiceId || '').trim();
+          let inv = targetInvoiceId
+            ? db.subscriptionInvoices.find((i) => i.id === targetInvoiceId && i.organizationId === org.id)
+            : undefined;
 
-        if (!inv && b.planCode && b.billingCycle) {
-          const upgrade = createClientUpgradeInvoiceTx(db, {
+          if (!inv && b.planCode && b.billingCycle) {
+            const upgrade = createClientUpgradeInvoiceTx(db, {
+              organizationId: org.id,
+              planCode: String(b.planCode).toUpperCase() as PlanCode,
+              billingCycle: String(b.billingCycle).toUpperCase() as BillingCycle,
+              actor: org.email || org.id,
+              ip: getClientIp(req),
+            });
+            inv = upgrade.invoice;
+            targetInvoiceId = inv.id;
+          }
+          if (!inv) throw new DomainHttpError(404, 'Invoice not found for this organization.');
+
+          return recordPaymentTx(db, {
+            invoiceId: inv.id,
             organizationId: org.id,
-            planCode: String(b.planCode).toUpperCase() as PlanCode,
-            billingCycle: String(b.billingCycle).toUpperCase() as BillingCycle,
+            paymentMode: String(b.paymentMode || 'UPI').toUpperCase() as ManualPaymentMode,
+            utrOrReference: String(b.utrOrReference || ''),
+            payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
+            paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
+            receiptUrl,
+            notes: typeof b.notes === 'string' ? b.notes.slice(0, 500) : undefined,
+            submittedBy: 'CLIENT_PORTAL',
+            verificationSource: 'CLIENT_SUBMITTED',
             actor: org.email || org.id,
             ip: getClientIp(req),
+            extendSubscription: false,
           });
-          inv = upgrade.invoice;
-          targetInvoiceId = inv.id;
         }
-        if (!inv) throw new DomainHttpError(404, 'Invoice not found for this organization.');
-
-        return recordPaymentTx(db, {
-          invoiceId: inv.id,
-          organizationId: org.id,
-          paymentMode: String(b.paymentMode || 'UPI').toUpperCase() as ManualPaymentMode,
-          utrOrReference: String(b.utrOrReference || ''),
-          payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
-          paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
-          receiptUrl,
-          notes: typeof b.notes === 'string' ? b.notes.slice(0, 500) : undefined,
-          submittedBy: 'CLIENT_PORTAL',
-          verificationSource: 'CLIENT_SUBMITTED',
-          actor: org.email || org.id,
-          ip: getClientIp(req),
-          extendSubscription: false,
-        });
-      });
+      );
       res.json({ payment: result.payment, invoice: result.invoice });
     } catch (err) {
       handleDomainError(res, err);
@@ -1367,7 +1506,13 @@ export function createSalarRouter(): express.Router {
       const graceDays =
         Number.isFinite(graceDaysRaw) && graceDaysRaw >= 0 && graceDaysRaw <= 60 ? Math.floor(graceDaysRaw) : 7;
 
-      const created = await runSalarTransaction((db) => {
+      const created = await runSyncedTransaction(
+        {
+          actor: req.ownerUsername || 'OWNER',
+          orgIds: (txRes: { newOrg: { id: string } }) => [txRes.newOrg.id],
+          configTypes: ALL_ORG_CONFIG_TYPES,
+        },
+        (db) => {
         const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
         let allocation = allocationId
           ? db.portalAllocations.find((a) => a.id === allocationId)
@@ -1507,6 +1652,8 @@ export function createSalarRouter(): express.Router {
           licenseId: licId,
           previousPortalSlugs: [],
           status: 'ACTIVE',
+          configVersion: 1,
+          lastSyncedBy: req.ownerUsername || 'OWNER',
           createdAt: now,
           updatedAt: now,
         };
@@ -1736,6 +1883,7 @@ export function createSalarRouter(): express.Router {
       if (initialPass.length >= 6 && initialPass.length <= 128) {
         setTenantAdminPasscode(created.newOrg, initialPass, true);
       }
+      await flushCloudWrites();
 
       res.status(201).json({
         organization: created.newOrg,
@@ -1748,227 +1896,269 @@ export function createSalarRouter(): express.Router {
     }
   });
 
-  router.post('/owner/organizations/:id/admin-passcode', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const org = db.organizations.find((o) => o.id === req.params.id);
-    if (!org) {
-      res.status(404).json({ error: 'Organization not found.' });
-      return;
-    }
-    if (org.id === 'SALAR-ORG-00001') {
-      res.status(400).json({ error: 'Primary root portal passcode is managed via server ADMIN_PASSCODE settings.' });
-      return;
-    }
-    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-    if (passcode.length < 6 || passcode.length > 128) {
-      res.status(400).json({ error: 'Admin passcode must be between 6 and 128 characters.' });
-      return;
-    }
-    setTenantAdminPasscode(org, passcode, true);
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'CLIENT_ADMIN_PASSCODE_SET',
-      resourceType: 'Organization',
-      resourceId: org.id,
-      ip: getClientIp(req),
-      details: `Updated isolated Admin Gate passcode for ${org.instituteName} (${org.portalPath}).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ ok: true, organizationId: org.id });
-  });
-
-  router.post('/owner/organizations/:id/change-domain', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const org = db.organizations.find((o) => o.id === req.params.id);
-    if (!org) {
-      res.status(404).json({ error: 'Organization not found.' });
-      return;
-    }
-    const b = req.body || {};
-    const now = new Date().toISOString();
-    const nextSlugRaw = typeof b.portalSlug === 'string' ? b.portalSlug.trim().toLowerCase() : '';
-    const nextSubdomain = typeof b.subdomain === 'string' ? b.subdomain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] : '';
-    const nextCustomDomain = typeof b.customDomain === 'string' ? b.customDomain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] : undefined;
-    const keepOldRedirect = b.keepOldRedirect !== false;
-
-    if (nextSlugRaw && org.id !== 'SALAR-ORG-00001') {
-      const cleanSlug = nextSlugRaw.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
-      if (cleanSlug.length < 2) {
-        res.status(400).json({ error: 'Portal slug must be at least 2 alphanumeric characters.' });
+  router.post('/owner/organizations/:id/admin-passcode', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const orgId = String(req.params.id || '').trim();
+      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+      if (orgId === 'SALAR-ORG-00001') {
+        res.status(400).json({ error: 'Primary root portal passcode is managed via server ADMIN_PASSCODE settings.' });
         return;
       }
-      const conflict = db.organizations.find(
-        (o) => o.id !== org.id && (o.portalSlug.toLowerCase() === cleanSlug || (o.previousPortalSlugs || []).includes(cleanSlug))
+      if (passcode.length < 6 || passcode.length > 128) {
+        res.status(400).json({ error: 'Admin passcode must be between 6 and 128 characters.' });
+        return;
+      }
+      const actor = req.ownerUsername || 'OWNER';
+      const orgUpdated = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['ACCESS_USERS'],
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          setTenantAdminPasscode(org, passcode, true);
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'CLIENT_ADMIN_PASSCODE_SET',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: `Updated isolated Admin Gate passcode for ${org.instituteName} (${org.portalPath}).`,
+            status: 'SUCCESS',
+          });
+          return org;
+        }
       );
-      if (conflict) {
-        res.status(409).json({ error: `Portal slug "${cleanSlug}" is already assigned to ${conflict.instituteName}.` });
-        return;
-      }
-      if (cleanSlug !== org.portalSlug) {
-        if (keepOldRedirect) {
-          org.previousPortalSlugs = Array.from(new Set([...(org.previousPortalSlugs || []), org.portalSlug]));
-        }
-        org.portalSlug = cleanSlug;
-        org.portalPath = `/p/${cleanSlug}`;
-        const alloc = db.portalAllocations.find((a) => a.id === org.portalAllocationId);
-        if (alloc) {
-          alloc.endpointUrl = org.portalPath;
-          alloc.updatedAt = now;
-        }
-      }
+      await flushCloudWrites();
+      res.json({ ok: true, organizationId: orgUpdated.id });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-
-    if (nextSubdomain) {
-      if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(nextSubdomain)) {
-        res.status(400).json({ error: 'Enter a valid subdomain (e.g. apex.salartech.com).' });
-        return;
-      }
-      if (db.tenantDomains.some((d) => d.organizationId !== org.id && d.isActive && d.domain === nextSubdomain)) {
-        res.status(409).json({ error: `Subdomain ${nextSubdomain} is already bound to another client.` });
-        return;
-      }
-      const oldSub = org.subdomain;
-      org.subdomain = nextSubdomain;
-      if (oldSub && oldSub !== nextSubdomain) {
-        const oldDom = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === oldSub);
-        if (oldDom) {
-          oldDom.redirectToDomain = keepOldRedirect ? nextSubdomain : undefined;
-          if (!keepOldRedirect) oldDom.isActive = false;
-        }
-      }
-      const existingNewSub = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === nextSubdomain);
-      if (!existingNewSub) {
-        const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
-        const isWildcardMatch = Boolean(wildcardBase && nextSubdomain.endsWith(`.${wildcardBase}`));
-        db.tenantDomains.unshift({
-          id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-          organizationId: org.id,
-          tenantId: org.tenantId,
-          domain: nextSubdomain,
-          type: 'SUBDOMAIN',
-          dnsTarget: wildcardBase ? `cname.${wildcardBase}` : 'cname.salartech.com',
-          dnsVerified: isWildcardMatch,
-          sslStatus: isWildcardMatch ? 'ACTIVE' : 'PENDING',
-          sslExpiresAt: isWildcardMatch ? addPeriodToIso(now, 'YEARLY') : undefined,
-          lastCheckedAt: now,
-          verificationNotes: isWildcardMatch
-            ? `Wildcard subdomain verified on *.${wildcardBase}.`
-            : 'Pending DNS & TLS verification.',
-          isActive: isWildcardMatch,
-          createdAt: now,
-        });
-      }
-    }
-
-    if (nextCustomDomain !== undefined) {
-      if (nextCustomDomain && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(nextCustomDomain)) {
-        res.status(400).json({ error: 'Enter a valid custom domain (e.g. portal.institute.in).' });
-        return;
-      }
-      if (
-        nextCustomDomain &&
-        db.tenantDomains.some((d) => d.organizationId !== org.id && d.isActive && d.domain === nextCustomDomain)
-      ) {
-        res.status(409).json({ error: `Domain ${nextCustomDomain} is already bound to another client.` });
-        return;
-      }
-      const oldCustom = org.customDomain;
-      org.customDomain = nextCustomDomain;
-      if (oldCustom && oldCustom !== nextCustomDomain) {
-        const oldRec = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === oldCustom);
-        if (oldRec) {
-          oldRec.redirectToDomain = keepOldRedirect && nextCustomDomain ? nextCustomDomain : undefined;
-          if (!keepOldRedirect || !nextCustomDomain) oldRec.isActive = false;
-        }
-      }
-      if (nextCustomDomain && !db.tenantDomains.some((d) => d.organizationId === org.id && d.domain === nextCustomDomain)) {
-        db.tenantDomains.unshift({
-          id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-          organizationId: org.id,
-          tenantId: org.tenantId,
-          domain: nextCustomDomain,
-          type: 'CUSTOM_DOMAIN',
-          dnsTarget: 'cname.salartech.com',
-          dnsVerified: false,
-          sslStatus: 'PENDING',
-          lastCheckedAt: now,
-          verificationNotes: 'Awaiting DNS CNAME/A and SSL verification before activation.',
-          isActive: false,
-          createdAt: now,
-        });
-      }
-    }
-
-    org.updatedAt = now;
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'CLIENT_DOMAIN_UPDATED',
-      resourceType: 'Organization',
-      resourceId: org.id,
-      ip: getClientIp(req),
-      details: `Updated domain routing for ${org.instituteName}: path=${org.portalPath}, subdomain=${org.subdomain}, custom=${org.customDomain || 'none'}.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ organization: org, tenantDomains: db.tenantDomains.filter((d) => d.organizationId === org.id) });
   });
 
-  router.post('/owner/organizations/:id/admin-invitation', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const org = db.organizations.find((o) => o.id === req.params.id);
-    if (!org) {
-      res.status(404).json({ error: 'Organization not found.' });
-      return;
+  router.post('/owner/organizations/:id/change-domain', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const orgId = String(req.params.id || '').trim();
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const ip = getClientIp(req);
+
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['ORG_PROFILE', 'INFRA_DOMAINS_SECURITY', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          const prevOrgSnapshot = { ...org };
+          const now = new Date().toISOString();
+          const nextSlugRaw = typeof b.portalSlug === 'string' ? b.portalSlug.trim().toLowerCase() : '';
+          const nextSubdomain = typeof b.subdomain === 'string' ? b.subdomain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] : '';
+          const nextCustomDomain = typeof b.customDomain === 'string' ? b.customDomain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] : undefined;
+          const keepOldRedirect = b.keepOldRedirect !== false;
+
+          if (nextSlugRaw && org.id !== 'SALAR-ORG-00001') {
+            const cleanSlug = nextSlugRaw.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+            if (cleanSlug.length < 2) {
+              throw new DomainHttpError(400, 'Portal slug must be at least 2 alphanumeric characters.');
+            }
+            const conflict = db.organizations.find(
+              (o) => o.id !== org.id && (o.portalSlug.toLowerCase() === cleanSlug || (o.previousPortalSlugs || []).includes(cleanSlug))
+            );
+            if (conflict) {
+              throw new DomainHttpError(409, `Portal slug "${cleanSlug}" is already assigned to ${conflict.instituteName}.`);
+            }
+            if (cleanSlug !== org.portalSlug) {
+              if (keepOldRedirect) {
+                org.previousPortalSlugs = Array.from(new Set([...(org.previousPortalSlugs || []), org.portalSlug]));
+              }
+              org.portalSlug = cleanSlug;
+              org.portalPath = `/p/${cleanSlug}`;
+              const alloc = db.portalAllocations.find((a) => a.id === org.portalAllocationId);
+              if (alloc) {
+                alloc.endpointUrl = org.portalPath;
+                alloc.updatedAt = now;
+              }
+            }
+          }
+
+          if (nextSubdomain) {
+            if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(nextSubdomain)) {
+              throw new DomainHttpError(400, 'Enter a valid subdomain (e.g. apex.salartech.com).');
+            }
+            if (db.tenantDomains.some((d) => d.organizationId !== org.id && d.isActive && d.domain === nextSubdomain)) {
+              throw new DomainHttpError(409, `Subdomain ${nextSubdomain} is already bound to another client.`);
+            }
+            const oldSub = org.subdomain;
+            org.subdomain = nextSubdomain;
+            if (oldSub && oldSub !== nextSubdomain) {
+              const oldDom = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === oldSub);
+              if (oldDom) {
+                oldDom.redirectToDomain = keepOldRedirect ? nextSubdomain : undefined;
+                if (!keepOldRedirect) oldDom.isActive = false;
+              }
+            }
+            const existingNewSub = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === nextSubdomain);
+            if (!existingNewSub) {
+              const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
+              const isWildcardMatch = Boolean(wildcardBase && nextSubdomain.endsWith(`.${wildcardBase}`));
+              db.tenantDomains.unshift({
+                id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+                organizationId: org.id,
+                tenantId: org.tenantId,
+                domain: nextSubdomain,
+                type: 'SUBDOMAIN',
+                dnsTarget: wildcardBase ? `cname.${wildcardBase}` : 'cname.salartech.com',
+                dnsVerified: isWildcardMatch,
+                sslStatus: isWildcardMatch ? 'ACTIVE' : 'PENDING',
+                sslExpiresAt: isWildcardMatch ? addPeriodToIso(now, 'YEARLY') : undefined,
+                lastCheckedAt: now,
+                verificationNotes: isWildcardMatch
+                  ? `Wildcard subdomain verified on *.${wildcardBase}.`
+                  : 'Pending DNS & TLS verification.',
+                isActive: isWildcardMatch,
+                createdAt: now,
+              });
+            }
+          }
+
+          if (nextCustomDomain !== undefined) {
+            if (nextCustomDomain && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(nextCustomDomain)) {
+              throw new DomainHttpError(400, 'Enter a valid custom domain (e.g. portal.institute.in).');
+            }
+            if (
+              nextCustomDomain &&
+              db.tenantDomains.some((d) => d.organizationId !== org.id && d.isActive && d.domain === nextCustomDomain)
+            ) {
+              throw new DomainHttpError(409, `Domain ${nextCustomDomain} is already bound to another client.`);
+            }
+            const oldCustom = org.customDomain;
+            org.customDomain = nextCustomDomain;
+            if (oldCustom && oldCustom !== nextCustomDomain) {
+              const oldRec = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === oldCustom);
+              if (oldRec) {
+                oldRec.redirectToDomain = keepOldRedirect && nextCustomDomain ? nextCustomDomain : undefined;
+                if (!keepOldRedirect || !nextCustomDomain) oldRec.isActive = false;
+              }
+            }
+            if (nextCustomDomain && !db.tenantDomains.some((d) => d.organizationId === org.id && d.domain === nextCustomDomain)) {
+              db.tenantDomains.unshift({
+                id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+                organizationId: org.id,
+                tenantId: org.tenantId,
+                domain: nextCustomDomain,
+                type: 'CUSTOM_DOMAIN',
+                dnsTarget: 'cname.salartech.com',
+                dnsVerified: false,
+                sslStatus: 'PENDING',
+                lastCheckedAt: now,
+                verificationNotes: 'Awaiting DNS CNAME/A and SSL verification before activation.',
+                isActive: false,
+                createdAt: now,
+              });
+            }
+          }
+
+          org.updatedAt = now;
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'CLIENT_DOMAIN_UPDATED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip,
+            details: `Updated domain routing for ${org.instituteName}: path=${org.portalPath}, subdomain=${org.subdomain}, custom=${org.customDomain || 'none'}.`,
+            status: 'SUCCESS',
+          });
+          return {
+            org,
+            prevOrgSnapshot,
+            tenantDomains: db.tenantDomains.filter((d) => d.organizationId === org.id),
+          };
+        }
+      );
+
+      syncOrganizationToTenantSettings(out.org, out.prevOrgSnapshot);
+      await flushCloudWrites();
+      res.json({ organization: out.org, tenantDomains: out.tenantDomains });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    const now = new Date().toISOString();
-    const lic = db.licenses.find((l) => l.id === org.licenseId);
-    const sub = db.subscriptions.find((s) => s.organizationId === org.id);
-    const isRoot = org.id === 'SALAR-ORG-00001';
-    const adminClaimed = isRoot ? isRootAdminConfigured() : isTenantAdminClaimed(org);
-    const inviteCode = `SALAR-INV-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-    const expiresAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+  });
 
-    org.lastInvitationAt = now;
-    org.updatedAt = now;
+  router.post('/owner/organizations/:id/admin-invitation', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const ip = getClientIp(req);
 
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'ADMIN_INVITATION_GENERATED',
-      resourceType: 'Organization',
-      resourceId: org.id,
-      ip: getClientIp(req),
-      details: `Generated onboarding invitation (${inviteCode}) for ${org.instituteName} (${org.email}).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
+      const invite = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['ACCESS_USERS'],
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          const now = new Date().toISOString();
+          const lic = findPrimaryLicense(db, org);
+          const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+          const isRoot = org.id === 'SALAR-ORG-00001';
+          const adminClaimed = isRoot ? isRootAdminConfigured() : isTenantAdminClaimed(org);
+          const inviteCode = `SALAR-INV-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+          const expiresAt = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
 
-    res.json({
-      organizationId: org.id,
-      instituteName: org.instituteName,
-      adminEmail: org.email,
-      portalPath: org.portalPath || (isRoot ? '/' : `/p/${org.portalSlug}`),
-      subdomain: org.subdomain,
-      licenseKey: lic?.licenseKey || '',
-      planCode: org.planCode,
-      expiryDate: lic?.expirationDate || '',
-      accountStatus: org.status,
-      subscriptionStatus: sub?.status || 'ACTIVE',
-      adminClaimed,
-      invitationCode: inviteCode,
-      expiresAt,
-      onboardingSteps: [
-        'Open your dedicated institute portal URL shown above.',
-        'Click "Admin Gate" in the top-right header of your institute portal.',
-        adminClaimed
-          ? `Sign in with your administrator email (${org.email}) and the passcode configured for your institute.`
-          : `Complete first-run administrator setup using your email (${org.email}) and choose a strong passcode (min 6 chars).`,
-        'Inside the Admin Console, update institute branding, add batches, upload questions, and publish exams.',
-      ],
-    });
+          org.lastInvitationAt = now;
+          org.updatedAt = now;
+
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'ADMIN_INVITATION_GENERATED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip,
+            details: `Generated onboarding invitation (${inviteCode}) for ${org.instituteName} (${org.email}).`,
+            status: 'SUCCESS',
+          });
+
+          return {
+            organizationId: org.id,
+            instituteName: org.instituteName,
+            adminEmail: org.email,
+            portalPath: org.portalPath || (isRoot ? '/' : `/p/${org.portalSlug}`),
+            subdomain: org.subdomain,
+            licenseKey: lic?.licenseKey || '',
+            planCode: org.planCode,
+            expiryDate: lic?.expirationDate || '',
+            accountStatus: org.status,
+            subscriptionStatus: sub?.status || 'ACTIVE',
+            adminClaimed,
+            invitationCode: inviteCode,
+            expiresAt,
+            onboardingSteps: [
+              'Open your dedicated institute portal URL shown above.',
+              'Click "Admin Gate" in the top-right header of your institute portal.',
+              adminClaimed
+                ? `Sign in with your administrator email (${org.email}) and the passcode configured for your institute.`
+                : `Complete first-run administrator setup using your email (${org.email}) and choose a strong passcode (min 6 chars).`,
+              'Inside the Admin Console, update institute branding, add batches, upload questions, and publish exams.',
+            ],
+          };
+        }
+      );
+
+      res.json(invite);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
   function sendRouteError(res: Response, err: unknown, fallbackMessage = 'Request failed.') {
@@ -1988,139 +2178,169 @@ export function createSalarRouter(): express.Router {
       const actor = req.ownerUsername || 'OWNER';
       const ip = getClientIp(req);
 
-      const updatedOrg = await runSalarTransaction((db) => {
-        const org = db.organizations.find((o) => o.id === orgId);
-        if (!org) throw new DomainHttpError(404, 'Organization not found.');
+      const { updatedOrg, prevOrgSnapshot } = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['ORG_PROFILE', 'PORTAL_ALLOCATION', 'LICENSE', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+          expectedOrgId: orgId,
+          expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
 
-        const now = new Date().toISOString();
-        const prevStatus = org.status;
+          const prevOrgSnapshot = { ...org };
+          const now = new Date().toISOString();
+          const prevStatus = org.status;
 
-        if (typeof body.instituteName === 'string' && body.instituteName.trim()) {
-          org.instituteName = body.instituteName.trim();
-        }
-        if (typeof body.contactPerson === 'string') org.contactPerson = body.contactPerson.trim();
-        if (typeof body.email === 'string' && body.email.trim()) org.email = body.email.trim().toLowerCase();
-        if (typeof body.mobile === 'string') org.mobile = body.mobile.trim();
-        if (typeof body.address === 'string') org.address = body.address;
-        if (typeof body.city === 'string') org.city = body.city;
-        if (typeof body.state === 'string') org.state = body.state;
-        if (typeof body.country === 'string') org.country = body.country;
-        if (typeof body.website === 'string') org.website = body.website;
-        if (typeof body.studentCapacity === 'number' && body.studentCapacity > 0) {
-          org.studentCapacity = Math.floor(body.studentCapacity);
-        }
-        if (typeof body.examCapacity === 'number' && body.examCapacity > 0) {
-          org.examCapacity = Math.floor(body.examCapacity);
-        }
-        if (typeof body.storageLimitMb === 'number' && body.storageLimitMb > 0) {
-          org.storageLimitMb = Math.floor(body.storageLimitMb);
-        }
-        if (body.customPrice !== undefined) {
-          org.customPrice = body.customPrice === null || body.customPrice === '' ? null : Number(body.customPrice);
-        }
-        if (
-          typeof body.clientAccessPolicy === 'string' &&
-          ['BLOCK_ALL', 'READ_ONLY', 'GRACE_PERIOD'].includes(body.clientAccessPolicy)
-        ) {
-          org.clientAccessPolicy = body.clientAccessPolicy as ClientAccessPolicy;
-        }
-        if (typeof body.graceDays === 'number' && body.graceDays >= 0 && body.graceDays <= 60) {
-          org.graceDays = Math.floor(body.graceDays);
-        }
-
-        // Propagate name/email updates across related records so billing/portal stay consistent
-        db.subscriptions.forEach((s) => {
-          if (s.organizationId === org.id) s.organizationName = org.instituteName;
-        });
-        db.subscriptionInvoices.forEach((i) => {
-          if (i.organizationId === org.id) i.organizationName = org.instituteName;
-        });
-        db.payments.forEach((p) => {
-          if (p.organizationId === org.id) p.organizationName = org.instituteName;
-        });
-        db.organizationUsers.forEach((u) => {
-          if (u.organizationId === org.id && u.role === 'CLIENT_SUPER_ADMIN') {
-            if (typeof body.contactPerson === 'string' && body.contactPerson.trim()) u.name = org.contactPerson;
-            if (typeof body.email === 'string' && body.email.trim()) u.email = org.email;
+          if (typeof body.instituteName === 'string' && body.instituteName.trim()) {
+            org.instituteName = body.instituteName.trim();
           }
-        });
-
-        const lic = db.licenses.find((l) => l.id === org.licenseId || l.organizationId === org.id);
-        if (lic) {
-          lic.studentLimit = org.studentCapacity;
-          lic.examLimit = org.examCapacity;
-          lic.storageLimitMb = org.storageLimitMb;
-          lic.updatedAt = now;
-        }
-
-        if (typeof body.status === 'string' && ['ACTIVE', 'SUSPENDED', 'ARCHIVED'].includes(body.status)) {
-          if (org.id === 'SALAR-ORG-00001' && body.status === 'ARCHIVED') {
-            throw new DomainHttpError(400, 'Primary Gurukul portal cannot be archived.');
+          if (typeof body.contactPerson === 'string') org.contactPerson = body.contactPerson.trim();
+          if (typeof body.email === 'string' && body.email.trim()) org.email = body.email.trim().toLowerCase();
+          if (typeof body.mobile === 'string') org.mobile = body.mobile.trim();
+          if (typeof body.address === 'string') org.address = body.address;
+          if (typeof body.city === 'string') org.city = body.city;
+          if (typeof body.state === 'string') org.state = body.state;
+          if (typeof body.country === 'string') org.country = body.country;
+          if (typeof body.website === 'string') org.website = body.website;
+          if (typeof body.logoUrl === 'string') org.logoUrl = body.logoUrl.trim();
+          if (typeof body.studentCapacity === 'number' && body.studentCapacity > 0) {
+            org.studentCapacity = Math.floor(body.studentCapacity);
           }
-          org.status = body.status as Organization['status'];
-          if (org.status === 'SUSPENDED') {
-            org.suspendedAt = now;
-            org.suspendReason = typeof body.suspendReason === 'string' && body.suspendReason.trim()
-              ? body.suspendReason.trim()
-              : 'Account suspended by Platform Owner.';
-          } else if (org.status === 'ARCHIVED') {
-            org.archivedAt = now;
-          } else {
-            org.suspendedAt = undefined;
-            org.suspendReason = undefined;
-            org.archivedAt = undefined;
+          if (typeof body.examCapacity === 'number' && body.examCapacity > 0) {
+            org.examCapacity = Math.floor(body.examCapacity);
+          }
+          if (typeof body.storageLimitMb === 'number' && body.storageLimitMb > 0) {
+            org.storageLimitMb = Math.floor(body.storageLimitMb);
+          }
+          if (body.customPrice !== undefined) {
+            org.customPrice = body.customPrice === null || body.customPrice === '' ? null : Number(body.customPrice);
+          }
+          if (
+            typeof body.clientAccessPolicy === 'string' &&
+            ['BLOCK_ALL', 'READ_ONLY', 'GRACE_PERIOD'].includes(body.clientAccessPolicy)
+          ) {
+            org.clientAccessPolicy = body.clientAccessPolicy as ClientAccessPolicy;
+          }
+          if (typeof body.graceDays === 'number' && body.graceDays >= 0 && body.graceDays <= 60) {
+            org.graceDays = Math.floor(body.graceDays);
           }
 
-          const tenant = db.tenants.find((t) => t.id === org.tenantId);
-          if (tenant) {
-            tenant.status = org.status === 'ACTIVE' ? 'ACTIVE' : org.status === 'ARCHIVED' ? 'ARCHIVED' : 'SUSPENDED';
-            tenant.updatedAt = now;
+          // Propagate name/email updates across related records so billing/portal stay consistent
+          db.subscriptions.forEach((s) => {
+            if (s.organizationId === org.id) s.organizationName = org.instituteName;
+          });
+          db.subscriptionInvoices.forEach((i) => {
+            if (i.organizationId === org.id) i.organizationName = org.instituteName;
+          });
+          db.payments.forEach((p) => {
+            if (p.organizationId === org.id) p.organizationName = org.instituteName;
+          });
+          db.organizationUsers.forEach((u) => {
+            if (u.organizationId === org.id && u.role === 'CLIENT_SUPER_ADMIN') {
+              if (typeof body.contactPerson === 'string' && body.contactPerson.trim()) u.name = org.contactPerson;
+              if (typeof body.email === 'string' && body.email.trim()) u.email = org.email;
+            }
+          });
+
+          const lic = findPrimaryLicense(db, org);
+          if (lic) {
+            lic.studentLimit = org.studentCapacity;
+            lic.examLimit = org.examCapacity;
+            lic.storageLimitMb = org.storageLimitMb;
+            lic.updatedAt = now;
           }
 
-          const sub = db.subscriptions.find((s) => s.organizationId === org.id);
-          if (sub && sub.status !== 'CANCELLED') {
-            sub.status = org.status === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED';
-            if (org.status === 'SUSPENDED') sub.suspendedAt = now;
-            else sub.suspendedAt = undefined;
-            sub.updatedAt = now;
-          }
+          if (typeof body.status === 'string' && ['ACTIVE', 'SUSPENDED', 'ARCHIVED'].includes(body.status)) {
+            if (org.id === 'SALAR-ORG-00001' && body.status === 'ARCHIVED') {
+              throw new DomainHttpError(400, 'Primary Gurukul portal cannot be archived.');
+            }
+            org.status = body.status as Organization['status'];
+            if (org.status === 'SUSPENDED') {
+              org.suspendedAt = now;
+              org.suspendReason = typeof body.suspendReason === 'string' && body.suspendReason.trim()
+                ? body.suspendReason.trim()
+                : 'Account suspended by Platform Owner.';
+            } else if (org.status === 'ARCHIVED') {
+              org.archivedAt = now;
+            } else {
+              org.suspendedAt = undefined;
+              org.suspendReason = undefined;
+              org.archivedAt = undefined;
+            }
 
-          if (lic && lic.status !== 'REVOKED') {
-            const nextLicStatus: LicenseStatus = org.status === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED';
-            if (canTransitionLicense(lic.status, nextLicStatus)) {
-              const from = lic.status;
-              lic.status = nextLicStatus;
-              lic.updatedAt = now;
-              appendLicenseEvent(db, {
-                licenseId: lic.id,
-                licenseKey: lic.licenseKey,
-                fromStatus: from,
-                toStatus: nextLicStatus,
-                actor,
-                reason: `Organization status changed from ${prevStatus} to ${org.status}.`,
-              });
+            const tenant = db.tenants.find((t) => t.id === org.tenantId);
+            if (tenant) {
+              tenant.status = org.status === 'ACTIVE' ? 'ACTIVE' : org.status === 'ARCHIVED' ? 'ARCHIVED' : 'SUSPENDED';
+              tenant.updatedAt = now;
+            }
+
+            const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+            if (sub && sub.status !== 'CANCELLED') {
+              sub.status = org.status === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED';
+              if (org.status === 'SUSPENDED') sub.suspendedAt = now;
+              else sub.suspendedAt = undefined;
+              sub.updatedAt = now;
+            }
+
+            if (lic && lic.status !== 'REVOKED') {
+              const nextLicStatus: LicenseStatus = org.status === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED';
+              if (canTransitionLicense(lic.status, nextLicStatus)) {
+                const from = lic.status;
+                lic.status = nextLicStatus;
+                lic.updatedAt = now;
+                appendLicenseEvent(db, {
+                  licenseId: lic.id,
+                  licenseKey: lic.licenseKey,
+                  fromStatus: from,
+                  toStatus: nextLicStatus,
+                  actor,
+                  reason: `Organization status changed from ${prevStatus} to ${org.status}.`,
+                });
+              }
             }
           }
+
+          org.updatedAt = now;
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'ORGANIZATION_UPDATED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip,
+            details: `Updated ${org.instituteName} (status=${org.status}, policy=${org.clientAccessPolicy || 'BLOCK_ALL'}).`,
+            status: 'SUCCESS',
+          });
+          return { updatedOrg: org, prevOrgSnapshot };
         }
+      );
 
-        org.updatedAt = now;
-        appendAuditLog(db, {
-          actor,
-          actorType: 'OWNER',
-          action: 'ORGANIZATION_UPDATED',
-          resourceType: 'Organization',
-          resourceId: org.id,
-          ip,
-          details: `Updated ${org.instituteName} (status=${org.status}, policy=${org.clientAccessPolicy || 'BLOCK_ALL'}).`,
-          status: 'SUCCESS',
-        });
-        return org;
-      });
-
+      syncOrganizationToTenantSettings(updatedOrg, prevOrgSnapshot);
+      await flushCloudWrites();
       res.json({ organization: updatedOrg });
     } catch (err) {
       sendRouteError(res, err);
     }
+  });
+
+  router.get('/owner/organizations/:id/sync-configs', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
+    const orgId = String(req.params.id || '').trim();
+    const db = readSalarDb();
+    const org = db.organizations.find((o) => o.id === orgId);
+    if (!org) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    res.json({
+      organizationId: org.id,
+      tenantId: org.tenantId,
+      configVersion: Math.max(1, Number(org.configVersion || 1)),
+      configs: getOrganizationConfigRecords(org.id),
+    });
   });
 
   router.get('/owner/organizations/:id/summary', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
@@ -2167,54 +2387,62 @@ export function createSalarRouter(): express.Router {
       const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
         ? req.body.reason.trim()
         : 'Archived safely by Platform Owner.';
-      const result = await runSalarTransaction((db) => {
-        const org = db.organizations.find((o) => o.id === orgId);
-        if (!org) throw new DomainHttpError(404, 'Organization not found.');
-        if (org.id === 'SALAR-ORG-00001' || org.id === 'SALAR-ORG-TEST') {
-          throw new DomainHttpError(400, 'Primary Gurukul portal and SALAR Test Sandbox cannot be archived.');
-        }
-        const now = new Date().toISOString();
-        org.status = 'ARCHIVED';
-        org.archivedAt = now;
-        org.suspendReason = reason;
-        org.updatedAt = now;
-        const tenant = db.tenants.find((t) => t.id === org.tenantId);
-        if (tenant) {
-          tenant.status = 'ARCHIVED';
-          tenant.updatedAt = now;
-        }
-        const sub = db.subscriptions.find((s) => s.organizationId === org.id);
-        if (sub && sub.status !== 'CANCELLED') {
-          sub.status = 'SUSPENDED';
-          sub.suspendedAt = now;
-          sub.updatedAt = now;
-        }
-        const lic = db.licenses.find((l) => l.id === org.licenseId);
-        if (lic && lic.status !== 'REVOKED') {
-          const prev = lic.status;
-          lic.status = 'SUSPENDED';
-          lic.updatedAt = now;
-          appendLicenseEvent(db, {
-            licenseId: lic.id,
-            licenseKey: lic.licenseKey,
-            fromStatus: prev,
-            toStatus: 'SUSPENDED',
-            actor,
-            reason,
-          });
-        }
-        appendAuditLog(db, {
+      const result = await runSyncedTransaction(
+        {
           actor,
-          actorType: 'OWNER',
-          action: 'ORGANIZATION_ARCHIVED',
-          resourceType: 'Organization',
-          resourceId: org.id,
-          ip: getClientIp(req),
-          details: `Safely archived ${org.instituteName} (${org.id}): ${reason}`,
-          status: 'SUCCESS',
-        });
-        return org;
-      });
+          orgIds: [orgId],
+          configTypes: ['ORG_PROFILE', 'ACCESS_USERS', 'SUBSCRIPTION', 'LICENSE', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          if (org.id === 'SALAR-ORG-00001' || org.id === 'SALAR-ORG-TEST') {
+            throw new DomainHttpError(400, 'Primary Gurukul portal and SALAR Test Sandbox cannot be archived.');
+          }
+          const now = new Date().toISOString();
+          org.status = 'ARCHIVED';
+          org.archivedAt = now;
+          org.suspendReason = reason;
+          org.updatedAt = now;
+          const tenant = db.tenants.find((t) => t.id === org.tenantId);
+          if (tenant) {
+            tenant.status = 'ARCHIVED';
+            tenant.updatedAt = now;
+          }
+          const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+          if (sub && sub.status !== 'CANCELLED') {
+            sub.status = 'SUSPENDED';
+            sub.suspendedAt = now;
+            sub.updatedAt = now;
+          }
+          const lic = findPrimaryLicense(db, org);
+          if (lic && lic.status !== 'REVOKED') {
+            const prev = lic.status;
+            lic.status = 'SUSPENDED';
+            lic.updatedAt = now;
+            appendLicenseEvent(db, {
+              licenseId: lic.id,
+              licenseKey: lic.licenseKey,
+              fromStatus: prev,
+              toStatus: 'SUSPENDED',
+              actor,
+              reason,
+            });
+          }
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'ORGANIZATION_ARCHIVED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: `Safely archived ${org.instituteName} (${org.id}): ${reason}`,
+            status: 'SUCCESS',
+          });
+          return org;
+        }
+      );
       res.json({ organization: result });
     } catch (err) {
       sendRouteError(res, err);
@@ -2225,55 +2453,65 @@ export function createSalarRouter(): express.Router {
     try {
       const orgId = String(req.params.id || '').trim();
       const actor = req.ownerUsername || 'OWNER';
-      const result = await runSalarTransaction((db) => {
-        const org = db.organizations.find((o) => o.id === orgId);
-        if (!org) throw new DomainHttpError(404, 'Organization not found.');
-        const now = new Date().toISOString();
-        org.status = 'ACTIVE';
-        org.archivedAt = undefined;
-        org.suspendedAt = undefined;
-        org.suspendReason = undefined;
-        org.updatedAt = now;
-
-        const tenant = db.tenants.find((t) => t.id === org.tenantId);
-        if (tenant) {
-          tenant.status = 'ACTIVE';
-          tenant.updatedAt = now;
-        }
-        const lic = db.licenses.find((l) => l.id === org.licenseId);
-        const notExpired = !lic?.expirationDate || new Date(lic.expirationDate).getTime() > Date.now();
-        if (lic && lic.status !== 'REVOKED') {
-          const prev = lic.status;
-          lic.status = notExpired ? 'ACTIVE' : 'EXPIRED';
-          lic.updatedAt = now;
-          appendLicenseEvent(db, {
-            licenseId: lic.id,
-            licenseKey: lic.licenseKey,
-            fromStatus: prev,
-            toStatus: lic.status,
-            actor,
-            reason: 'Organization restored by Platform Owner.',
-          });
-        }
-        const sub = db.subscriptions.find((s) => s.organizationId === org.id);
-        if (sub) {
-          sub.status = notExpired ? 'ACTIVE' : 'EXPIRED';
-          sub.suspendedAt = undefined;
-          sub.cancelledAt = undefined;
-          sub.updatedAt = now;
-        }
-        appendAuditLog(db, {
+      const result = await runSyncedTransaction(
+        {
           actor,
-          actorType: 'OWNER',
-          action: 'ORGANIZATION_RESTORED',
-          resourceType: 'Organization',
-          resourceId: org.id,
-          ip: getClientIp(req),
-          details: `Restored ${org.instituteName} (${org.id}) to active pool.`,
-          status: 'SUCCESS',
-        });
-        return org;
-      });
+          orgIds: [orgId],
+          configTypes: ['ORG_PROFILE', 'ACCESS_USERS', 'SUBSCRIPTION', 'LICENSE', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          const now = new Date().toISOString();
+          org.status = 'ACTIVE';
+          org.archivedAt = undefined;
+          org.suspendedAt = undefined;
+          org.suspendReason = undefined;
+          org.updatedAt = now;
+
+          const tenant = db.tenants.find((t) => t.id === org.tenantId);
+          if (tenant) {
+            tenant.status = 'ACTIVE';
+            tenant.updatedAt = now;
+          }
+          const lic = findPrimaryLicense(db, org);
+          const notExpired = !lic?.expirationDate || new Date(lic.expirationDate).getTime() > Date.now();
+          if (lic && lic.status !== 'REVOKED') {
+            const prev = lic.status;
+            lic.status = notExpired ? 'ACTIVE' : 'EXPIRED';
+            lic.updatedAt = now;
+            appendLicenseEvent(db, {
+              licenseId: lic.id,
+              licenseKey: lic.licenseKey,
+              fromStatus: prev,
+              toStatus: lic.status,
+              actor,
+              reason: 'Organization restored by Platform Owner.',
+            });
+          }
+          const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+          if (sub) {
+            sub.status = notExpired ? 'ACTIVE' : 'EXPIRED';
+            sub.suspendedAt = undefined;
+            sub.cancelledAt = undefined;
+            sub.updatedAt = now;
+          }
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'ORGANIZATION_RESTORED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: `Restored ${org.instituteName} (${org.id}) to active pool.`,
+            status: 'SUCCESS',
+          });
+          return org;
+        }
+      );
+      syncOrganizationToTenantSettings(result);
+      await flushCloudWrites();
       res.json({ organization: result });
     } catch (err) {
       sendRouteError(res, err);
@@ -2311,31 +2549,57 @@ export function createSalarRouter(): express.Router {
               'Primary portal admin passcode is locked by environment variable GURUKUL_ADMIN_PASSWORD.'
             );
           }
+          let existingRaw: Record<string, unknown> = {};
+          try {
+            if (fs.existsSync(ADMIN_CRED_FILE)) {
+              existingRaw = JSON.parse(fs.readFileSync(ADMIN_CRED_FILE, 'utf-8')) as Record<string, unknown>;
+            }
+          } catch {
+            existingRaw = {};
+          }
           const salt = crypto.randomBytes(16).toString('hex');
           const derived = crypto.scryptSync(newPassword, salt, 64).toString('hex');
           fs.writeFileSync(
             ADMIN_CRED_FILE,
-            JSON.stringify({ salt, hash: derived, createdAt: new Date().toISOString() }, null, 2),
+            JSON.stringify(
+              {
+                ...existingRaw,
+                salt,
+                hash: derived,
+                claimedAt: (existingRaw.claimedAt as string) || new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+              null,
+              2
+            ),
             'utf-8'
           );
+          markCloudDirty('admin_gate');
         } else {
           setTenantAdminPasscode(org, newPassword, true);
         }
         detailMsg = `Reset Client Super Admin passcode for ${org.instituteName} (${org.id}).`;
       }
 
-      await runSalarTransaction((db) => {
-        appendAuditLog(db, {
+      await runSyncedTransaction(
+        {
           actor,
-          actorType: 'OWNER',
-          action: target === 'STUDENT' ? 'CLIENT_STUDENT_PASSWORD_RESET' : 'CLIENT_ADMIN_PASSWORD_RESET',
-          resourceType: 'Organization',
-          resourceId: org.id,
-          ip: getClientIp(req),
-          details: detailMsg,
-          status: 'SUCCESS',
-        });
-      });
+          orgIds: [org.id],
+          configTypes: ['ACCESS_USERS'],
+        },
+        (db) => {
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: target === 'STUDENT' ? 'CLIENT_STUDENT_PASSWORD_RESET' : 'CLIENT_ADMIN_PASSWORD_RESET',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: detailMsg,
+            status: 'SUCCESS',
+          });
+        }
+      );
 
       res.json({ ok: true, message: detailMsg });
     } catch (err) {
@@ -2350,53 +2614,61 @@ export function createSalarRouter(): express.Router {
       const actor = req.ownerUsername || 'OWNER';
       const ip = getClientIp(req);
 
-      const out = await runSalarTransaction((db) => {
-        const org = db.organizations.find((o) => o.id === orgId);
-        if (!org) throw new DomainHttpError(404, 'Organization not found.');
-        if (typeof body.studentCapacity === 'number' && body.studentCapacity > 0) {
-          org.studentCapacity = Math.floor(body.studentCapacity);
-        }
-        if (typeof body.examCapacity === 'number' && body.examCapacity > 0) {
-          org.examCapacity = Math.floor(body.examCapacity);
-        }
-        const requestedCycle = String(
-          body.billingCycle || (body.mode === 'TRIAL' ? 'TRIAL' : org.billingCycle || 'CUSTOM')
-        )
-          .trim()
-          .toUpperCase() as BillingCycle;
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'BILLING_INVOICES', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) throw new DomainHttpError(404, 'Organization not found.');
+          if (typeof body.studentCapacity === 'number' && body.studentCapacity > 0) {
+            org.studentCapacity = Math.floor(body.studentCapacity);
+          }
+          if (typeof body.examCapacity === 'number' && body.examCapacity > 0) {
+            org.examCapacity = Math.floor(body.examCapacity);
+          }
+          const requestedCycle = String(
+            body.billingCycle || (body.mode === 'TRIAL' ? 'TRIAL' : org.billingCycle || 'CUSTOM')
+          )
+            .trim()
+            .toUpperCase() as BillingCycle;
 
-        if (requestedCycle === 'TRIAL') {
-          return manageTrialTx(db, {
+          if (requestedCycle === 'TRIAL') {
+            return manageTrialTx(db, {
+              organizationId: orgId,
+              action: body.startDate && body.expirationDate ? 'SET_DATES' : 'ACTIVATE',
+              days: Number(body.trialDays ?? body.days) || 14,
+              startDate: body.startDate,
+              expirationDate: body.expirationDate,
+              planCode: body.planCode,
+              accessPolicy: body.accessPolicy,
+              graceDays: body.graceDays,
+              notes: body.notes,
+              actor,
+              ip,
+            });
+          }
+
+          const hasExplicitDates = Boolean(body.startDate || body.expirationDate);
+          return manageSubscriptionTx(db, {
             organizationId: orgId,
-            action: body.startDate && body.expirationDate ? 'SET_DATES' : 'ACTIVATE',
-            days: Number(body.trialDays ?? body.days) || 14,
+            action: hasExplicitDates ? 'UPDATE_EXPIRY' : 'ASSIGN_PLAN',
+            planCode: body.planCode,
+            billingCycle: requestedCycle,
+            customPrice: body.customPrice,
+            extraDays: Number(body.customDays ?? body.days) || undefined,
             startDate: body.startDate,
             expirationDate: body.expirationDate,
-            planCode: body.planCode,
-            accessPolicy: body.accessPolicy,
-            graceDays: body.graceDays,
-            notes: body.notes,
+            reason: body.notes,
+            generateInvoice: body.generateInvoice === true,
             actor,
             ip,
           });
         }
-
-        const hasExplicitDates = Boolean(body.startDate || body.expirationDate);
-        return manageSubscriptionTx(db, {
-          organizationId: orgId,
-          action: hasExplicitDates ? 'UPDATE_EXPIRY' : 'ASSIGN_PLAN',
-          planCode: body.planCode,
-          billingCycle: requestedCycle,
-          customPrice: body.customPrice,
-          extraDays: Number(body.customDays ?? body.days) || undefined,
-          startDate: body.startDate,
-          expirationDate: body.expirationDate,
-          reason: body.notes,
-          generateInvoice: body.generateInvoice === true,
-          actor,
-          ip,
-        });
-      });
+      );
 
       res.json(out);
     } catch (err) {
@@ -2408,20 +2680,29 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/organizations/:id/trial/activate', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageTrialTx(db, {
-          organizationId: String(req.params.id || '').trim(),
-          action: 'ACTIVATE',
-          days: Number(b.days ?? b.trialDays) || 14,
-          startDate: b.startDate,
-          expirationDate: b.expirationDate,
-          planCode: b.planCode,
-          accessPolicy: b.accessPolicy,
-          graceDays: b.graceDays,
-          notes: b.notes,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'BILLING_INVOICES', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageTrialTx(db, {
+            organizationId: orgId,
+            action: 'ACTIVATE',
+            days: Number(b.days ?? b.trialDays) || 14,
+            startDate: b.startDate,
+            expirationDate: b.expirationDate,
+            planCode: b.planCode,
+            accessPolicy: b.accessPolicy,
+            graceDays: b.graceDays,
+            notes: b.notes,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -2432,15 +2713,24 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/organizations/:id/trial/extend', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageTrialTx(db, {
-          organizationId: String(req.params.id || '').trim(),
-          action: 'EXTEND',
-          days: Number(b.days ?? b.extraDays),
-          notes: b.notes,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageTrialTx(db, {
+            organizationId: orgId,
+            action: 'EXTEND',
+            days: Number(b.days ?? b.extraDays),
+            notes: b.notes,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -2451,16 +2741,25 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/organizations/:id/trial/end', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageTrialTx(db, {
-          organizationId: String(req.params.id || '').trim(),
-          action: 'END_IMMEDIATELY',
-          accessPolicy: b.accessPolicy,
-          graceDays: b.graceDays,
-          notes: b.notes,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageTrialTx(db, {
+            organizationId: orgId,
+            action: 'END_IMMEDIATELY',
+            accessPolicy: b.accessPolicy,
+            graceDays: b.graceDays,
+            notes: b.notes,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -2471,24 +2770,33 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/organizations/:id/trial/convert', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageTrialTx(db, {
-          organizationId: String(req.params.id || '').trim(),
-          action: 'CONVERT_TO_PAID',
-          planCode: b.planCode,
-          billingCycle: b.billingCycle,
-          customPrice: b.customPrice,
-          days: Number(b.days) || undefined,
-          startDate: b.startDate,
-          expirationDate: b.expirationDate,
-          generateInvoice: b.generateInvoice !== false,
-          markPaid: Boolean(b.markPaid),
-          paymentMode: b.paymentMode,
-          utrOrReference: b.utrOrReference,
-          notes: b.notes,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'BILLING_INVOICES', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageTrialTx(db, {
+            organizationId: orgId,
+            action: 'CONVERT_TO_PAID',
+            planCode: b.planCode,
+            billingCycle: b.billingCycle,
+            customPrice: b.customPrice,
+            days: Number(b.days) || undefined,
+            startDate: b.startDate,
+            expirationDate: b.expirationDate,
+            generateInvoice: b.generateInvoice !== false,
+            markPaid: Boolean(b.markPaid),
+            paymentMode: b.paymentMode,
+            utrOrReference: b.utrOrReference,
+            notes: b.notes,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -2499,16 +2807,25 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/organizations/:id/trial/policy', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageTrialTx(db, {
-          organizationId: String(req.params.id || '').trim(),
-          action: 'SET_POLICY',
-          accessPolicy: b.accessPolicy,
-          graceDays: typeof b.graceDays === 'number' ? b.graceDays : undefined,
-          notes: b.notes,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageTrialTx(db, {
+            organizationId: orgId,
+            action: 'SET_POLICY',
+            accessPolicy: b.accessPolicy,
+            graceDays: typeof b.graceDays === 'number' ? b.graceDays : undefined,
+            notes: b.notes,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -2528,22 +2845,31 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/subscriptions', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageSubscriptionTx(db, {
-          organizationId: String(b.organizationId || '').trim(),
-          action: 'CREATE',
-          planCode: b.planCode,
-          billingCycle: b.billingCycle,
-          customPrice: b.customPrice,
-          extraDays: b.extraDays ? Number(b.extraDays) : undefined,
-          startDate: b.startDate,
-          expirationDate: b.expirationDate,
-          autoRenew: b.autoRenew,
-          reason: b.reason,
-          generateInvoice: b.generateInvoice !== false,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(b.organizationId || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'BILLING_INVOICES', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageSubscriptionTx(db, {
+            organizationId: orgId,
+            action: 'CREATE',
+            planCode: b.planCode,
+            billingCycle: b.billingCycle,
+            customPrice: b.customPrice,
+            extraDays: b.extraDays ? Number(b.extraDays) : undefined,
+            startDate: b.startDate,
+            expirationDate: b.expirationDate,
+            autoRenew: b.autoRenew,
+            reason: b.reason,
+            generateInvoice: b.generateInvoice !== false,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.status(201).json(out);
     } catch (err) {
@@ -2571,22 +2897,31 @@ export function createSalarRouter(): express.Router {
         return;
       }
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        manageSubscriptionTx(db, {
-          organizationId: String(req.params.organizationId || '').trim(),
-          action: mappedAction,
-          planCode: b.planCode,
-          billingCycle: b.billingCycle,
-          customPrice: b.customPrice,
-          extraDays: b.extraDays ? Number(b.extraDays) : b.days ? Number(b.days) : undefined,
-          startDate: b.startDate,
-          expirationDate: b.expirationDate,
-          autoRenew: typeof b.autoRenew === 'boolean' ? b.autoRenew : undefined,
-          reason: b.reason || b.notes,
-          generateInvoice: Boolean(b.generateInvoice),
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const orgId = String(req.params.organizationId || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [orgId],
+          configTypes: ['TRIAL', 'SUBSCRIPTION', 'LICENSE', 'BILLING_INVOICES', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          manageSubscriptionTx(db, {
+            organizationId: orgId,
+            action: mappedAction,
+            planCode: b.planCode,
+            billingCycle: b.billingCycle,
+            customPrice: b.customPrice,
+            extraDays: b.extraDays ? Number(b.extraDays) : b.days ? Number(b.days) : undefined,
+            startDate: b.startDate,
+            expirationDate: b.expirationDate,
+            autoRenew: typeof b.autoRenew === 'boolean' ? b.autoRenew : undefined,
+            reason: b.reason || b.notes,
+            generateInvoice: Boolean(b.generateInvoice),
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -2617,343 +2952,407 @@ export function createSalarRouter(): express.Router {
     res.json(exportBundle);
   });
 
-  router.delete('/owner/organizations/:id', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const orgId = String(req.params.id || '').trim();
-    const orgIdx = db.organizations.findIndex((o) => o.id === orgId);
-    if (orgIdx < 0) {
-      res.status(404).json({ error: 'Client organization not found.' });
-      return;
-    }
+  router.delete('/owner/organizations/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const orgId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const createBackup = Boolean(req.body?.createBackup) || String(req.query.backup || '') === 'true';
 
-    const org = db.organizations[orgIdx];
-    if (org.id === 'SALAR-ORG-00001' || org.id === 'SALAR-ORG-TEST') {
-      res.status(400).json({
-        error:
-          'Primary Gurukul portal and SALAR Test Sandbox cannot be deleted. You can suspend or update them instead.',
-      });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const createBackup = Boolean(req.body?.createBackup) || String(req.query.backup || '') === 'true';
-    let backupArchiveName = '';
-
-    if (createBackup) {
-      const bkp = createBackupArchive(db, {
-        scope: 'TENANT',
-        organizationId: org.id,
-        actor: req.ownerUsername || 'OWNER',
-      });
-      backupArchiveName = bkp.archiveName;
-      const oldTenant = db.tenants.find((t) => t.id === org.tenantId) || null;
-      db.archivedTenants.unshift({
-        archivedAt: now,
-        organizationId: org.id,
-        organizationName: org.instituteName,
-        tenantId: org.tenantId,
-        allocationId: org.portalAllocationId || '',
-        reason: 'Deleted by Platform Owner with pre-delete archive.',
-        exportArchiveName: bkp.archiveName,
-        snapshot: {
-          organization: { ...org },
-          tenant: oldTenant ? { ...oldTenant } : null,
-          domains: db.tenantDomains.filter((d) => d.organizationId === org.id),
-          licenses: db.licenses.filter((l) => l.organizationId === org.id),
-          usage: db.usageRecords.filter((u) => u.organizationId === org.id),
-          runtimeData: exportTenantRuntimeSnapshot(org.tenantId),
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [],
+          configTypes: ['ORG_PROFILE'],
         },
-      });
+        (db) => {
+          const orgIdx = db.organizations.findIndex((o) => o.id === orgId);
+          if (orgIdx < 0) {
+            throw new DomainHttpError(404, 'Client organization not found.');
+          }
+
+          const org = db.organizations[orgIdx];
+          if (org.id === 'SALAR-ORG-00001' || org.id === 'SALAR-ORG-TEST') {
+            throw new DomainHttpError(
+              400,
+              'Primary Gurukul portal and SALAR Test Sandbox cannot be deleted. You can suspend or update them instead.'
+            );
+          }
+
+          const now = new Date().toISOString();
+          let backupArchiveName = '';
+
+          if (createBackup) {
+            const bkp = createBackupArchive(db, {
+              scope: 'TENANT',
+              organizationId: org.id,
+              actor,
+            });
+            backupArchiveName = bkp.archiveName;
+            const oldTenant = db.tenants.find((t) => t.id === org.tenantId) || null;
+            db.archivedTenants.unshift({
+              archivedAt: now,
+              organizationId: org.id,
+              organizationName: org.instituteName,
+              tenantId: org.tenantId,
+              allocationId: org.portalAllocationId || '',
+              reason: 'Deleted by Platform Owner with pre-delete archive.',
+              exportArchiveName: bkp.archiveName,
+              snapshot: {
+                organization: { ...org },
+                tenant: oldTenant ? { ...oldTenant } : null,
+                domains: db.tenantDomains.filter((d) => d.organizationId === org.id),
+                licenses: db.licenses.filter((l) => l.organizationId === org.id),
+                usage: db.usageRecords.filter((u) => u.organizationId === org.id),
+                runtimeData: exportTenantRuntimeSnapshot(org.tenantId),
+              },
+            });
+          }
+
+          const freedAllocCodes: string[] = [];
+          db.portalAllocations.forEach((alloc) => {
+            if (alloc.currentOrganizationId === org.id || (org.portalAllocationId && alloc.id === org.portalAllocationId)) {
+              alloc.currentOrganizationId = null;
+              alloc.currentTenantId = null;
+              alloc.endpointUrl = '';
+              alloc.status = 'AVAILABLE';
+              alloc.updatedAt = now;
+              freedAllocCodes.push(alloc.code);
+            }
+          });
+
+          db.licenses.forEach((lic) => {
+            if (lic.organizationId === org.id && lic.status !== 'REVOKED') {
+              appendLicenseEvent(db, {
+                licenseId: lic.id,
+                licenseKey: lic.licenseKey,
+                fromStatus: lic.status,
+                toStatus: 'REVOKED',
+                actor,
+                reason: `Client organization ${org.instituteName} (${org.id}) deleted by Platform Owner.`,
+              });
+            }
+          });
+
+          db.organizations.splice(orgIdx, 1);
+          db.tenants = db.tenants.filter((t) => t.id !== org.tenantId && t.organizationId !== org.id);
+          db.organizationUsers = db.organizationUsers.filter((u) => u.organizationId !== org.id);
+          db.tenantDomains = db.tenantDomains.filter((d) => d.organizationId !== org.id);
+          db.licenseBindings = db.licenseBindings.filter((b) => b.organizationId !== org.id);
+          db.licenses = db.licenses.filter((l) => l.organizationId !== org.id);
+          db.subscriptions = db.subscriptions.filter((s) => s.organizationId !== org.id);
+          db.subscriptionInvoices = db.subscriptionInvoices.filter((i) => i.organizationId !== org.id);
+          db.payments = db.payments.filter((p) => p.organizationId !== org.id);
+          db.usageRecords = db.usageRecords.filter((u) => u.organizationId !== org.id);
+          db.portalDeployments = db.portalDeployments.filter(
+            (d) => d.organizationId !== org.id && d.tenantId !== org.tenantId
+          );
+
+          const tenantDbDeleted = deleteTenantStore(org.tenantId);
+
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'ORGANIZATION_DELETED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: `Deleted client ${org.instituteName} (${org.id}), database ${org.databaseId || org.tenantId} (storeRemoved=${tenantDbDeleted})${
+              freedAllocCodes.length ? `, freed allocation(s): ${freedAllocCodes.join(', ')}` : ''
+            }${backupArchiveName ? `, backup: ${backupArchiveName}` : ''}.`,
+            status: 'SUCCESS',
+          });
+
+          return {
+            ok: true,
+            deletedOrganizationId: org.id,
+            deletedInstituteName: org.instituteName,
+            freedAllocationId: org.portalAllocationId || null,
+            freedAllocCodes,
+            backupArchiveName: backupArchiveName || undefined,
+          };
+        }
+      );
+
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
     }
-
-    const freedAllocCodes: string[] = [];
-    db.portalAllocations.forEach((alloc) => {
-      if (alloc.currentOrganizationId === org.id || (org.portalAllocationId && alloc.id === org.portalAllocationId)) {
-        alloc.currentOrganizationId = null;
-        alloc.currentTenantId = null;
-        alloc.endpointUrl = '';
-        alloc.status = 'AVAILABLE';
-        alloc.updatedAt = now;
-        freedAllocCodes.push(alloc.code);
-      }
-    });
-
-    db.licenses.forEach((lic) => {
-      if (lic.organizationId === org.id && lic.status !== 'REVOKED') {
-        appendLicenseEvent(db, {
-          licenseId: lic.id,
-          licenseKey: lic.licenseKey,
-          fromStatus: lic.status,
-          toStatus: 'REVOKED',
-          actor: req.ownerUsername || 'OWNER',
-          reason: `Client organization ${org.instituteName} (${org.id}) deleted by Platform Owner.`,
-        });
-      }
-    });
-
-    db.organizations.splice(orgIdx, 1);
-    db.tenants = db.tenants.filter((t) => t.id !== org.tenantId && t.organizationId !== org.id);
-    db.organizationUsers = db.organizationUsers.filter((u) => u.organizationId !== org.id);
-    db.tenantDomains = db.tenantDomains.filter((d) => d.organizationId !== org.id);
-    db.licenseBindings = db.licenseBindings.filter((b) => b.organizationId !== org.id);
-    db.licenses = db.licenses.filter((l) => l.organizationId !== org.id);
-    db.subscriptions = db.subscriptions.filter((s) => s.organizationId !== org.id);
-    db.subscriptionInvoices = db.subscriptionInvoices.filter((i) => i.organizationId !== org.id);
-    db.payments = db.payments.filter((p) => p.organizationId !== org.id);
-    db.usageRecords = db.usageRecords.filter((u) => u.organizationId !== org.id);
-    db.portalDeployments = db.portalDeployments.filter((d) => d.organizationId !== org.id && d.tenantId !== org.tenantId);
-
-    const tenantDbDeleted = deleteTenantStore(org.tenantId);
-
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'ORGANIZATION_DELETED',
-      resourceType: 'Organization',
-      resourceId: org.id,
-      ip: getClientIp(req),
-      details: `Deleted client ${org.instituteName} (${org.id}), database ${org.databaseId || org.tenantId} (storeRemoved=${tenantDbDeleted})${
-        freedAllocCodes.length ? `, freed allocation(s): ${freedAllocCodes.join(', ')}` : ''
-      }${backupArchiveName ? `, backup: ${backupArchiveName}` : ''}.`,
-      status: 'SUCCESS',
-    });
-
-    writeSalarDb(db);
-    res.json({
-      ok: true,
-      deletedOrganizationId: org.id,
-      deletedInstituteName: org.instituteName,
-      freedAllocationId: org.portalAllocationId || null,
-      freedAllocCodes,
-      backupArchiveName: backupArchiveName || undefined,
-    });
   });
 
   // =========================================================================
   // 5. LICENSE ENGINE (/api/owner/licenses/*)
   // =========================================================================
-  router.post('/owner/licenses', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const body = req.body || {};
-    const orgId = typeof body.organizationId === 'string' ? body.organizationId.trim() : '';
-    const planCode = (String(body.planCode || 'PRO').toUpperCase() as PlanCode);
-    const billingCycle = (String(body.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle);
-    const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
-    const org = orgId ? db.organizations.find((o) => o.id === orgId) : undefined;
+  router.post('/owner/licenses', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const orgId = typeof body.organizationId === 'string' ? body.organizationId.trim() : '';
+      const planCode = (String(body.planCode || 'PRO').toUpperCase() as PlanCode);
+      const billingCycle = (String(body.billingCycle || 'MONTHLY').toUpperCase() as BillingCycle);
+      const actor = req.ownerUsername || 'OWNER';
 
-    const now = new Date().toISOString();
-    const expIso = addPeriodToIso(now, billingCycle, Number(body.customDays) || 30);
-    const shortCode = org?.shortCode || String(body.shortCode || 'GEN');
-    const licenseKey = generateLicenseKey(shortCode, plan.code);
-    const signature = signLicensePayload(licenseKey, org?.id || 'UNBOUND', plan.code, expIso);
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { license: { organizationId?: string } }) => (resObj.license.organizationId ? [resObj.license.organizationId] : []),
+          configTypes: ['LICENSE', 'SUBSCRIPTION', 'ORG_PROFILE', 'TRIAL', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
+          const org = orgId ? db.organizations.find((o) => o.id === orgId) : undefined;
+          if (orgId && !org) {
+            throw new DomainHttpError(404, 'Organization not found.');
+          }
 
-    const status: LicenseStatus = org ? 'ACTIVE' : 'AVAILABLE';
-    const lic: LicenseRecord = {
-      id: `lic-${crypto.randomBytes(5).toString('hex')}`,
-      licenseKey,
-      signature,
-      organizationId: org?.id || '',
-      tenantId: org?.tenantId || '',
-      planId: plan.id,
-      planCode: plan.code,
-      portalAllocationId: org?.portalAllocationId || '',
-      issueDate: now,
-      activationDate: org ? now : undefined,
-      expirationDate: expIso,
-      renewalDate: expIso,
-      billingCycle,
-      studentLimit: Number(body.studentLimit) || plan.studentLimit,
-      examLimit: Number(body.examLimit) || plan.examLimit,
-      storageLimitMb: Number(body.storageLimitMb) || plan.storageLimitMb,
-      priceAmount:
-        body.priceAmount !== undefined && body.priceAmount !== ''
-          ? Number(body.priceAmount)
-          : computePlanPrice(plan, billingCycle, org?.customPrice),
-      featurePermissions: plan.features,
-      status,
-      notes: String(body.notes || ''),
-      createdAt: now,
-      updatedAt: now,
-    };
+          const now = new Date().toISOString();
+          const expIso = addPeriodToIso(now, billingCycle, Number(body.customDays) || 30);
+          const shortCode = org?.shortCode || String(body.shortCode || 'GEN');
+          const licenseKey = generateLicenseKey(shortCode, plan.code);
+          const signature = signLicensePayload(licenseKey, org?.id || 'UNBOUND', plan.code, expIso);
 
-    db.licenses.unshift(lic);
-    if (org) {
-      org.licenseId = lic.id;
-      org.planId = plan.id;
-      org.planCode = plan.code;
-      org.updatedAt = now;
-      db.licenseBindings.forEach((b) => {
-        if (b.organizationId === org.id && b.active) {
-          b.active = false;
-          b.unboundAt = now;
+          const status: LicenseStatus = org ? 'ACTIVE' : 'AVAILABLE';
+          const lic: LicenseRecord = {
+            id: `lic-${crypto.randomBytes(5).toString('hex')}`,
+            licenseKey,
+            signature,
+            organizationId: org?.id || '',
+            tenantId: org?.tenantId || '',
+            planId: plan.id,
+            planCode: plan.code,
+            portalAllocationId: org?.portalAllocationId || '',
+            issueDate: now,
+            activationDate: org ? now : undefined,
+            expirationDate: expIso,
+            renewalDate: expIso,
+            billingCycle,
+            studentLimit: Number(body.studentLimit) || plan.studentLimit,
+            examLimit: Number(body.examLimit) || plan.examLimit,
+            storageLimitMb: Number(body.storageLimitMb) || plan.storageLimitMb,
+            priceAmount:
+              body.priceAmount !== undefined && body.priceAmount !== ''
+                ? Number(body.priceAmount)
+                : computePlanPrice(plan, billingCycle, org?.customPrice),
+            featurePermissions: plan.features,
+            status,
+            notes: String(body.notes || ''),
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          db.licenses.unshift(lic);
+          if (org) {
+            org.licenseId = lic.id;
+            org.planId = plan.id;
+            org.planCode = plan.code;
+            org.updatedAt = now;
+            db.licenseBindings.forEach((b) => {
+              if (b.organizationId === org.id && b.active) {
+                b.active = false;
+                b.unboundAt = now;
+              }
+            });
+            db.licenseBindings.unshift({
+              id: `bind-${crypto.randomBytes(4).toString('hex')}`,
+              licenseId: lic.id,
+              organizationId: org.id,
+              tenantId: org.tenantId,
+              portalAllocationId: org.portalAllocationId,
+              active: true,
+              boundAt: now,
+            });
+          }
+
+          appendLicenseEvent(db, {
+            licenseId: lic.id,
+            licenseKey,
+            fromStatus: 'CREATED',
+            toStatus: status,
+            actor,
+            reason: org ? `Generated & bound to ${org.instituteName}.` : 'Generated available license key.',
+          });
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'LICENSE_GENERATED',
+            resourceType: 'License',
+            resourceId: lic.licenseKey,
+            ip: getClientIp(req),
+            details: `Generated ${plan.code} key (${status}).`,
+            status: 'SUCCESS',
+          });
+          return { license: lic };
         }
-      });
-      db.licenseBindings.unshift({
-        id: `bind-${crypto.randomBytes(4).toString('hex')}`,
-        licenseId: lic.id,
-        organizationId: org.id,
-        tenantId: org.tenantId,
-        portalAllocationId: org.portalAllocationId,
-        active: true,
-        boundAt: now,
-      });
-    }
+      );
 
-    appendLicenseEvent(db, {
-      licenseId: lic.id,
-      licenseKey,
-      fromStatus: 'CREATED',
-      toStatus: status,
-      actor: req.ownerUsername || 'OWNER',
-      reason: org ? `Generated & bound to ${org.instituteName}.` : 'Generated available license key.',
-    });
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'LICENSE_GENERATED',
-      resourceType: 'License',
-      resourceId: lic.licenseKey,
-      ip: getClientIp(req),
-      details: `Generated ${plan.code} key (${status}).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ license: lic });
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
-  router.post('/owner/licenses/:id/transition', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const lic = db.licenses.find((l) => l.id === req.params.id);
-    if (!lic) {
-      res.status(404).json({ error: 'License not found.' });
-      return;
-    }
-    const targetStatus = String(req.body?.status || '').toUpperCase() as LicenseStatus;
-    const reason = String(req.body?.reason || `Owner transitioned license to ${targetStatus}`);
+  router.post('/owner/licenses/:id/transition', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const licId = String(req.params.id || '').trim();
+      const targetStatus = String(req.body?.status || '').toUpperCase() as LicenseStatus;
+      const reason = String(req.body?.reason || `Owner transitioned license to ${targetStatus}`);
+      const actor = req.ownerUsername || 'OWNER';
 
-    if (lic.status === 'REVOKED') {
-      res.status(409).json({ error: 'A REVOKED license is permanently terminated and can never become active again.' });
-      return;
-    }
-    if (!canTransitionLicense(lic.status, targetStatus)) {
-      res.status(400).json({ error: `Invalid license state transition from ${lic.status} to ${targetStatus}.` });
-      return;
-    }
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { license: { organizationId?: string } }) => (resObj.license.organizationId ? [resObj.license.organizationId] : []),
+          configTypes: ['LICENSE', 'SUBSCRIPTION', 'ORG_PROFILE', 'TRIAL', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const lic = db.licenses.find((l) => l.id === licId);
+          if (!lic) {
+            throw new DomainHttpError(404, 'License not found.');
+          }
+          if (lic.status === 'REVOKED') {
+            throw new DomainHttpError(409, 'A REVOKED license is permanently terminated and can never become active again.');
+          }
+          if (!canTransitionLicense(lic.status, targetStatus)) {
+            throw new DomainHttpError(400, `Invalid license state transition from ${lic.status} to ${targetStatus}.`);
+          }
 
-    const from = lic.status;
-    const now = new Date().toISOString();
-    lic.status = targetStatus;
-    lic.updatedAt = now;
-    if (targetStatus === 'ACTIVE' && !lic.activationDate) {
-      lic.activationDate = now;
-    }
+          const from = lic.status;
+          const now = new Date().toISOString();
+          lic.status = targetStatus;
+          lic.updatedAt = now;
+          if (targetStatus === 'ACTIVE' && !lic.activationDate) {
+            lic.activationDate = now;
+          }
 
-    if (lic.organizationId) {
-      const org = db.organizations.find((o) => o.id === lic.organizationId);
-      if (org && org.licenseId === lic.id) {
-        if (targetStatus === 'SUSPENDED' || targetStatus === 'REVOKED' || targetStatus === 'EXPIRED') {
-          org.status = 'SUSPENDED';
-        } else if (targetStatus === 'ACTIVE') {
-          org.status = 'ACTIVE';
+          if (lic.organizationId) {
+            const org = db.organizations.find((o) => o.id === lic.organizationId);
+            if (org && (org.licenseId === lic.id || findPrimaryLicense(db, org)?.id === lic.id)) {
+              if (targetStatus === 'SUSPENDED' || targetStatus === 'REVOKED' || targetStatus === 'EXPIRED') {
+                org.status = 'SUSPENDED';
+              } else if (targetStatus === 'ACTIVE') {
+                org.status = 'ACTIVE';
+              }
+              org.updatedAt = now;
+            }
+          }
+
+          appendLicenseEvent(db, {
+            licenseId: lic.id,
+            licenseKey: lic.licenseKey,
+            fromStatus: from,
+            toStatus: targetStatus,
+            actor,
+            reason,
+          });
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: `LICENSE_${targetStatus}`,
+            resourceType: 'License',
+            resourceId: lic.licenseKey,
+            ip: getClientIp(req),
+            details: `${from} -> ${targetStatus}: ${reason}`,
+            status: 'SUCCESS',
+          });
+          return { license: lic };
         }
-        org.updatedAt = now;
-      }
-    }
+      );
 
-    appendLicenseEvent(db, {
-      licenseId: lic.id,
-      licenseKey: lic.licenseKey,
-      fromStatus: from,
-      toStatus: targetStatus,
-      actor: req.ownerUsername || 'OWNER',
-      reason,
-    });
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: `LICENSE_${targetStatus}`,
-      resourceType: 'License',
-      resourceId: lic.licenseKey,
-      ip: getClientIp(req),
-      details: `${from} -> ${targetStatus}: ${reason}`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ license: lic });
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
-  router.post('/owner/licenses/:id/renew', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const lic = db.licenses.find((l) => l.id === req.params.id);
-    if (!lic) {
-      res.status(404).json({ error: 'License not found.' });
-      return;
-    }
-    if (lic.status === 'REVOKED') {
-      res.status(409).json({ error: 'Revoked licenses cannot be renewed. Issue a fresh license key.' });
-      return;
-    }
+  router.post('/owner/licenses/:id/renew', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const licId = String(req.params.id || '').trim();
+      const extraDays = Number(req.body?.extraDays) || 0;
+      const hasPrice = req.body?.priceAmount !== undefined;
+      const priceAmount = Number(req.body?.priceAmount);
+      const actor = req.ownerUsername || 'OWNER';
 
-    const now = new Date().toISOString();
-    const baseStart =
-      new Date(lic.expirationDate).getTime() > Date.now() ? lic.expirationDate : now;
-    const extraDays = Number(req.body?.extraDays) || 0;
-    const nextExp =
-      extraDays > 0
-        ? addPeriodToIso(baseStart, 'CUSTOM', extraDays)
-        : addPeriodToIso(baseStart, lic.billingCycle);
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { license: { organizationId?: string } }) => (resObj.license.organizationId ? [resObj.license.organizationId] : []),
+          configTypes: ['LICENSE', 'SUBSCRIPTION', 'ORG_PROFILE', 'TRIAL', 'ACCESS_USERS', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const lic = db.licenses.find((l) => l.id === licId);
+          if (!lic) {
+            throw new DomainHttpError(404, 'License not found.');
+          }
+          if (lic.status === 'REVOKED') {
+            throw new DomainHttpError(409, 'Revoked licenses cannot be renewed. Issue a fresh license key.');
+          }
 
-    const from = lic.status;
-    lic.expirationDate = nextExp;
-    lic.renewalDate = nextExp;
-    lic.status = 'ACTIVE';
-    lic.signature = signLicensePayload(lic.licenseKey, lic.organizationId || 'UNBOUND', lic.planCode, nextExp);
-    lic.updatedAt = now;
+          const now = new Date().toISOString();
+          const baseStart =
+            new Date(lic.expirationDate).getTime() > Date.now() ? lic.expirationDate : now;
+          const nextExp =
+            extraDays > 0
+              ? addPeriodToIso(baseStart, 'CUSTOM', extraDays)
+              : addPeriodToIso(baseStart, lic.billingCycle);
 
-    if (req.body?.priceAmount !== undefined) {
-      lic.priceAmount = Number(req.body.priceAmount);
-    }
+          const from = lic.status;
+          lic.expirationDate = nextExp;
+          lic.renewalDate = nextExp;
+          lic.status = 'ACTIVE';
+          lic.signature = signLicensePayload(lic.licenseKey, lic.organizationId || 'UNBOUND', lic.planCode, nextExp);
+          lic.updatedAt = now;
 
-    if (lic.organizationId) {
-      const org = db.organizations.find((o) => o.id === lic.organizationId);
-      if (org && org.status !== 'ARCHIVED') {
-        org.status = 'ACTIVE';
-        org.updatedAt = now;
-        const tenant = db.tenants.find((t) => t.id === org.tenantId);
-        if (tenant) {
-          tenant.status = 'ACTIVE';
-          tenant.updatedAt = now;
+          if (hasPrice && Number.isFinite(priceAmount)) {
+            lic.priceAmount = priceAmount;
+          }
+
+          if (lic.organizationId) {
+            const org = db.organizations.find((o) => o.id === lic.organizationId);
+            if (org && org.status !== 'ARCHIVED') {
+              org.status = 'ACTIVE';
+              org.updatedAt = now;
+              const tenant = db.tenants.find((t) => t.id === org.tenantId);
+              if (tenant) {
+                tenant.status = 'ACTIVE';
+                tenant.updatedAt = now;
+              }
+              const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+              if (sub) {
+                sub.status = 'ACTIVE';
+                sub.currentPeriodStart = now;
+                sub.currentPeriodEnd = nextExp;
+                sub.updatedAt = now;
+              }
+            }
+          }
+
+          appendLicenseEvent(db, {
+            licenseId: lic.id,
+            licenseKey: lic.licenseKey,
+            fromStatus: from,
+            toStatus: 'ACTIVE',
+            actor,
+            reason: `Renewed until ${nextExp.slice(0, 10)} and restored active portal access.`,
+          });
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'LICENSE_RENEWED',
+            resourceType: 'License',
+            resourceId: lic.licenseKey,
+            ip: getClientIp(req),
+            details: `Extended validity to ${nextExp.slice(0, 10)} and ensured active portal state.`,
+            status: 'SUCCESS',
+          });
+          return { license: lic };
         }
-        const sub = db.subscriptions.find((s) => s.organizationId === org.id);
-        if (sub) {
-          sub.status = 'ACTIVE';
-          sub.currentPeriodStart = now;
-          sub.currentPeriodEnd = nextExp;
-          sub.updatedAt = now;
-        }
-      }
-    }
+      );
 
-    appendLicenseEvent(db, {
-      licenseId: lic.id,
-      licenseKey: lic.licenseKey,
-      fromStatus: from,
-      toStatus: 'ACTIVE',
-      actor: req.ownerUsername || 'OWNER',
-      reason: `Renewed until ${nextExp.slice(0, 10)} and restored active portal access.`,
-    });
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'LICENSE_RENEWED',
-      resourceType: 'License',
-      resourceId: lic.licenseKey,
-      ip: getClientIp(req),
-      details: `Extended validity to ${nextExp.slice(0, 10)} and ensured active portal state.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ license: lic });
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
   router.post('/owner/licenses/verify', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
@@ -2979,765 +3378,923 @@ export function createSalarRouter(): express.Router {
   // =========================================================================
   // 6. PORTAL ALLOCATIONS & 18-STEP REASSIGNMENT ENGINE
   // =========================================================================
-  router.post('/owner/allocations', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const body = req.body || {};
-    const now = new Date().toISOString();
-    db.counters.allocSeq += 1;
-    const code = `ALLOC-${String(db.counters.allocSeq).padStart(3, '0')}`;
-    const alloc = {
-      id: `alloc-${String(db.counters.allocSeq).padStart(3, '0')}`,
-      code,
-      name: String(body.name || `Portal Allocation ${String(db.counters.allocSeq).padStart(3, '0')}`),
-      deploymentType: (String(body.deploymentType || 'SHARED_MULTI_TENANT') as DeploymentType),
-      region: String(body.region || 'asia-east1'),
-      environment: (String(body.environment || 'production') as EnvironmentStage),
-      capacityStudents: Number(body.capacityStudents) || 1500,
-      capacityExams: Number(body.capacityExams) || 500,
-      capacityStorageMb: Number(body.capacityStorageMb) || 20480,
-      currentOrganizationId: null,
-      currentTenantId: null,
-      status: 'AVAILABLE' as const,
-      healthStatus: 'HEALTHY' as const,
-      endpointUrl: '',
-      reassignmentCount: 0,
-      lastHealthCheckAt: now,
-      createdAt: now,
-      updatedAt: now,
-    };
-    db.portalAllocations.push(alloc);
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'PORTAL_ALLOCATION_CREATED',
-      resourceType: 'PortalAllocation',
-      resourceId: alloc.code,
-      ip: getClientIp(req),
-      details: `Added ${alloc.deploymentType} capacity (${alloc.capacityStudents} students).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ allocation: alloc });
-  });
-
-  router.post('/owner/allocations/:id/health-check', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const alloc = db.portalAllocations.find((a) => a.id === req.params.id);
-    if (!alloc) {
-      res.status(404).json({ error: 'Allocation not found.' });
-      return;
-    }
-    const infra = getRealInfrastructureSnapshot();
-    alloc.healthStatus = infra.serverHealth;
-    alloc.lastHealthCheckAt = infra.timestamp;
-    writeSalarDb(db);
-    res.json({ allocation: alloc, infrastructure: infra });
-  });
-
-  router.post('/owner/allocations/:id/reassign', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const alloc = db.portalAllocations.find((a) => a.id === req.params.id);
-    if (!alloc) {
-      res.status(404).json({ error: 'Portal allocation not found.' });
-      return;
-    }
-
-    const body = req.body || {};
-    const authorizedRelease = Boolean(body.authorizedRelease);
-    const forceWaiveDues = Boolean(body.forceWaiveDues);
-    const releaseReason = String(body.releaseReason || 'Contract terminated and authorized for reassignment.');
-    const targetMode = String(body.targetMode || 'NEW_CLIENT') as 'NEW_CLIENT' | 'EXISTING_CLIENT' | 'RELEASE_ONLY';
-
-    if (!authorizedRelease) {
-      res.status(400).json({ error: 'Transfer authorization confirmation is required before releasing portal capacity.' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const stepsReport: Array<{ step: number; name: string; status: 'PASSED'; detail: string }> = [];
-    const oldOrg = alloc.currentOrganizationId
-      ? db.organizations.find((o) => o.id === alloc.currentOrganizationId)
-      : undefined;
-
-    // Step 1: Verify old subscription & transfer authorization
-    stepsReport.push({
-      step: 1,
-      name: 'Verify old subscription & transfer authorization',
-      status: 'PASSED',
-      detail: oldOrg ? `Authorization confirmed for ${oldOrg.instituteName} (${oldOrg.id}).` : 'Allocation already unassigned; release verified.',
-    });
-
-    // Step 2: Check outstanding financial obligations
-    if (oldOrg) {
-      const dues = db.subscriptionInvoices.filter(
-        (i) => i.organizationId === oldOrg.id && (i.status === 'PENDING' || i.status === 'OVERDUE')
-      );
-      if (dues.length > 0 && !forceWaiveDues) {
-        res.status(409).json({
-          error: `${oldOrg.instituteName} has ${dues.length} unpaid/overdue invoice(s). Settle dues or confirm financial waiver to proceed.`,
-          pendingInvoices: dues.map((d) => d.invoiceNumber),
-        });
-        return;
-      }
-      if (dues.length > 0 && forceWaiveDues) {
-        dues.forEach((d) => {
-          d.status = 'VOID';
-        });
-      }
-      stepsReport.push({
-        step: 2,
-        name: 'Check outstanding financial obligations',
-        status: 'PASSED',
-        detail: dues.length > 0 ? `Waived/voided ${dues.length} open invoice(s) per Owner authorization.` : 'Zero outstanding dues verified.',
-      });
-    } else {
-      stepsReport.push({ step: 2, name: 'Check outstanding financial obligations', status: 'PASSED', detail: 'No prior billing entity.' });
-    }
-
-    // Step 3: Revoke old user sessions
-    let revokedUsersCount = 0;
-    if (oldOrg) {
-      db.organizationUsers.forEach((u) => {
-        if (u.organizationId === oldOrg.id && u.status === 'ACTIVE') {
-          u.status = 'REVOKED';
-          revokedUsersCount += 1;
-        }
-      });
-    }
-    stepsReport.push({
-      step: 3,
-      name: 'Revoke old user sessions & organization tokens',
-      status: 'PASSED',
-      detail: `Revoked ${revokedUsersCount} tenant user session credential(s).`,
-    });
-
-    // Step 4: Disable old license access
-    if (oldOrg) {
-      const oldLic = db.licenses.find((l) => l.id === oldOrg.licenseId);
-      if (oldLic && oldLic.status !== 'REVOKED') {
-        const from = oldLic.status;
-        oldLic.status = 'RELEASED';
-        oldLic.updatedAt = now;
-        appendLicenseEvent(db, {
-          licenseId: oldLic.id,
-          licenseKey: oldLic.licenseKey,
-          fromStatus: from,
-          toStatus: 'RELEASED',
-          actor: req.ownerUsername || 'OWNER',
-          reason: releaseReason,
-        });
-      }
-    }
-    stepsReport.push({
-      step: 4,
-      name: 'Disable old license access',
-      status: 'PASSED',
-      detail: oldOrg ? `Old license for ${oldOrg.id} transitioned to RELEASED.` : 'No active prior license.',
-    });
-
-    // Step 5 & 6 & 7: Archive old tenant data, provide data export, enforce retention policies
-    let exportArchiveName = '';
-    if (oldOrg) {
-      const oldTenant = db.tenants.find((t) => t.id === oldOrg.tenantId) || null;
-      if (oldTenant) {
-        oldTenant.status = 'ARCHIVED';
-        oldTenant.updatedAt = now;
-      }
-      oldOrg.status = 'ARCHIVED';
-      oldOrg.portalAllocationId = '';
-      oldOrg.previousPortalSlugs = [];
-      oldOrg.updatedAt = now;
-
-      const bkp = createBackupArchive(db, {
-        scope: 'TENANT',
-        organizationId: oldOrg.id,
-        actor: req.ownerUsername || 'OWNER',
-      });
-      exportArchiveName = bkp.archiveName;
-
-      db.archivedTenants.unshift({
-        archivedAt: now,
-        organizationId: oldOrg.id,
-        organizationName: oldOrg.instituteName,
-        tenantId: oldOrg.tenantId,
-        allocationId: alloc.id,
-        reason: releaseReason,
-        exportArchiveName: bkp.archiveName,
-        snapshot: {
-          organization: { ...oldOrg },
-          tenant: oldTenant ? { ...oldTenant } : null,
-          domains: db.tenantDomains.filter((d) => d.organizationId === oldOrg.id),
-          licenses: db.licenses.filter((l) => l.organizationId === oldOrg.id),
-          usage: db.usageRecords.filter((u) => u.organizationId === oldOrg.id),
-          runtimeData: exportTenantRuntimeSnapshot(oldOrg.tenantId),
+  router.post('/owner/allocations', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: [],
+          configTypes: ['PORTAL_SETTINGS'],
         },
-      });
-    }
-    stepsReport.push(
-      {
-        step: 5,
-        name: 'Archive old tenant data',
-        status: 'PASSED',
-        detail: oldOrg ? `Tenant ${oldOrg.tenantId} archived cleanly.` : 'No tenant snapshot needed.',
-      },
-      {
-        step: 6,
-        name: 'Generate tenant data export bundle',
-        status: 'PASSED',
-        detail: exportArchiveName ? `Export archive ${exportArchiveName} saved with SHA-256 checksum.` : 'No prior archive required.',
-      },
-      {
-        step: 7,
-        name: 'Enforce data retention policy',
-        status: 'PASSED',
-        detail: `Required backup retained for ${db.systemSettings.retentionDays} days (never deleted during reassignment).`,
-      }
-    );
-
-    // Step 8, 9, 10: Remove old portal binding, domain mappings, clear tenant config
-    let unboundDomains = 0;
-    if (oldOrg) {
-      db.licenseBindings.forEach((b) => {
-        if (b.portalAllocationId === alloc.id && b.active) {
-          b.active = false;
-          b.unboundAt = now;
+        (db) => {
+          const now = new Date().toISOString();
+          db.counters.allocSeq += 1;
+          const code = `ALLOC-${String(db.counters.allocSeq).padStart(3, '0')}`;
+          const alloc = {
+            id: `alloc-${String(db.counters.allocSeq).padStart(3, '0')}`,
+            code,
+            name: String(body.name || `Portal Allocation ${String(db.counters.allocSeq).padStart(3, '0')}`),
+            deploymentType: (String(body.deploymentType || 'SHARED_MULTI_TENANT') as DeploymentType),
+            region: String(body.region || 'asia-east1'),
+            environment: (String(body.environment || 'production') as EnvironmentStage),
+            capacityStudents: Number(body.capacityStudents) || 1500,
+            capacityExams: Number(body.capacityExams) || 500,
+            capacityStorageMb: Number(body.capacityStorageMb) || 20480,
+            currentOrganizationId: null,
+            currentTenantId: null,
+            status: 'AVAILABLE' as const,
+            healthStatus: 'HEALTHY' as const,
+            endpointUrl: '',
+            reassignmentCount: 0,
+            lastHealthCheckAt: now,
+            createdAt: now,
+            updatedAt: now,
+          };
+          db.portalAllocations.push(alloc);
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'PORTAL_ALLOCATION_CREATED',
+            resourceType: 'PortalAllocation',
+            resourceId: alloc.code,
+            ip: getClientIp(req),
+            details: `Added ${alloc.deploymentType} capacity (${alloc.capacityStudents} students).`,
+            status: 'SUCCESS',
+          });
+          return { allocation: alloc };
         }
-      });
-      db.tenantDomains.forEach((d) => {
-        if (d.organizationId === oldOrg.id && d.isActive) {
-          d.isActive = false;
-          d.sslStatus = 'EXPIRED';
-          unboundDomains += 1;
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  router.post('/owner/allocations/:id/health-check', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const allocId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { allocation: { currentOrganizationId?: string } }) =>
+            resObj.allocation.currentOrganizationId ? [resObj.allocation.currentOrganizationId] : [],
+          configTypes: ['INFRA_DOMAINS_SECURITY'],
+        },
+        (db) => {
+          const alloc = db.portalAllocations.find((a) => a.id === allocId);
+          if (!alloc) {
+            throw new DomainHttpError(404, 'Allocation not found.');
+          }
+          const infra = getRealInfrastructureSnapshot();
+          alloc.healthStatus = infra.serverHealth;
+          alloc.lastHealthCheckAt = infra.timestamp;
+          return { allocation: alloc, infrastructure: infra };
         }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  router.post('/owner/allocations/:id/reassign', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const allocId = String(req.params.id || '').trim();
+      const body = req.body || {};
+      const authorizedRelease = Boolean(body.authorizedRelease);
+      const forceWaiveDues = Boolean(body.forceWaiveDues);
+      const releaseReason = String(body.releaseReason || 'Contract terminated and authorized for reassignment.');
+      const targetMode = String(body.targetMode || 'NEW_CLIENT') as 'NEW_CLIENT' | 'EXISTING_CLIENT' | 'RELEASE_ONLY';
+      const actor = req.ownerUsername || 'OWNER';
+
+      if (!authorizedRelease) {
+        throw new DomainHttpError(400, 'Transfer authorization confirmation is required before releasing portal capacity.');
+      }
+
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { oldOrgId?: string; newOrganization?: { id: string } }) => [resObj.oldOrgId, resObj.newOrganization?.id],
+          configTypes: ALL_ORG_CONFIG_TYPES,
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const alloc = db.portalAllocations.find((a) => a.id === allocId);
+          if (!alloc) {
+            throw new DomainHttpError(404, 'Portal allocation not found.');
+          }
+
+          const now = new Date().toISOString();
+          const oldOrg = alloc.currentOrganizationId
+            ? db.organizations.find((o) => o.id === alloc.currentOrganizationId)
+            : undefined;
+
+          // Upfront validations BEFORE any mutations so failures are 100% atomic
+          let pendingDuesCount = 0;
+          if (oldOrg) {
+            const dues = db.subscriptionInvoices.filter(
+              (i) => i.organizationId === oldOrg.id && (i.status === 'PENDING' || i.status === 'OVERDUE')
+            );
+            pendingDuesCount = dues.length;
+            if (dues.length > 0 && !forceWaiveDues) {
+              throw new DomainHttpError(
+                409,
+                `${oldOrg.instituteName} has ${dues.length} unpaid/overdue invoice(s). Settle dues or confirm financial waiver to proceed.`,
+                { pendingInvoices: dues.map((d) => d.invoiceNumber) }
+              );
+            }
+          }
+
+          let existingTargetOrg: Organization | undefined;
+          let validatedWindow: { startIso: string; expIso: string } | null = null;
+          let resolvedTargetBillingCycle: BillingCycle = 'MONTHLY';
+
+          if (targetMode === 'EXISTING_CLIENT') {
+            const targetOrgId = String(body.targetOrganizationId || '').trim();
+            if (!targetOrgId) {
+              throw new DomainHttpError(400, 'Selected target organization ID is required.');
+            }
+            existingTargetOrg = db.organizations.find((o) => o.id === targetOrgId);
+            if (!existingTargetOrg) {
+              throw new DomainHttpError(404, 'Selected target organization not found.');
+            }
+            resolvedTargetBillingCycle = existingTargetOrg.billingCycle;
+          } else if (targetMode !== 'RELEASE_ONLY') {
+            const newName = String(body.newInstituteName || '').trim();
+            const newEmail = String(body.newEmail || '').trim();
+            if (!newName || !newEmail) {
+              throw new DomainHttpError(400, 'New institute name and email are required for reassignment.');
+            }
+            resolvedTargetBillingCycle = (String(body.newBillingCycle || 'MONTHLY').toUpperCase() as BillingCycle);
+          }
+
+          if (targetMode !== 'RELEASE_ONLY') {
+            const validityWindow = resolveValidityWindow({
+              billingCycle: resolvedTargetBillingCycle,
+              startDate: body.newStartDate || body.startDate,
+              expirationDate: body.newExpirationDate || body.expirationDate,
+              trialDays: body.newTrialDays ?? body.trialDays,
+              customDays: body.newCustomDays ?? body.customDays,
+              fallbackStartIso: now,
+            });
+            if ('error' in validityWindow) {
+              throw new DomainHttpError(400, validityWindow.error);
+            }
+            validatedWindow = validityWindow;
+          }
+
+          const stepsReport: Array<{ step: number; name: string; status: 'PASSED'; detail: string }> = [];
+
+          // Step 1: Verify old subscription & transfer authorization
+          stepsReport.push({
+            step: 1,
+            name: 'Verify old subscription & transfer authorization',
+            status: 'PASSED',
+            detail: oldOrg ? `Authorization confirmed for ${oldOrg.instituteName} (${oldOrg.id}).` : 'Allocation already unassigned; release verified.',
+          });
+
+          // Step 2: Void waived financial obligations if any
+          if (oldOrg) {
+            if (pendingDuesCount > 0 && forceWaiveDues) {
+              db.subscriptionInvoices
+                .filter((i) => i.organizationId === oldOrg.id && (i.status === 'PENDING' || i.status === 'OVERDUE'))
+                .forEach((d) => {
+                  d.status = 'VOID';
+                });
+            }
+            stepsReport.push({
+              step: 2,
+              name: 'Check outstanding financial obligations',
+              status: 'PASSED',
+              detail:
+                pendingDuesCount > 0
+                  ? `Waived/voided ${pendingDuesCount} open invoice(s) per Owner authorization.`
+                  : 'Zero outstanding dues verified.',
+            });
+          } else {
+            stepsReport.push({
+              step: 2,
+              name: 'Check outstanding financial obligations',
+              status: 'PASSED',
+              detail: 'No prior billing entity.',
+            });
+          }
+
+          // Step 3: Revoke old user sessions
+          let revokedUsersCount = 0;
+          if (oldOrg) {
+            db.organizationUsers.forEach((u) => {
+              if (u.organizationId === oldOrg.id && u.status === 'ACTIVE') {
+                u.status = 'REVOKED';
+                revokedUsersCount += 1;
+              }
+            });
+          }
+          stepsReport.push({
+            step: 3,
+            name: 'Revoke old user sessions & organization tokens',
+            status: 'PASSED',
+            detail: `Revoked ${revokedUsersCount} tenant user session credential(s).`,
+          });
+
+          // Step 4: Disable old license access
+          if (oldOrg) {
+            const oldLic = findPrimaryLicense(db, oldOrg) || db.licenses.find((l) => l.id === oldOrg.licenseId);
+            if (oldLic && oldLic.status !== 'REVOKED') {
+              const from = oldLic.status;
+              oldLic.status = 'RELEASED';
+              oldLic.updatedAt = now;
+              appendLicenseEvent(db, {
+                licenseId: oldLic.id,
+                licenseKey: oldLic.licenseKey,
+                fromStatus: from,
+                toStatus: 'RELEASED',
+                actor,
+                reason: releaseReason,
+              });
+            }
+          }
+          stepsReport.push({
+            step: 4,
+            name: 'Disable old license access',
+            status: 'PASSED',
+            detail: oldOrg ? `Old license for ${oldOrg.id} transitioned to RELEASED.` : 'No active prior license.',
+          });
+
+          // Step 5 & 6 & 7: Archive old tenant data, provide data export, enforce retention policies
+          let exportArchiveName = '';
+          if (oldOrg) {
+            const oldTenant = db.tenants.find((t) => t.id === oldOrg.tenantId) || null;
+            if (oldTenant) {
+              oldTenant.status = 'ARCHIVED';
+              oldTenant.updatedAt = now;
+            }
+            oldOrg.status = 'ARCHIVED';
+            oldOrg.portalAllocationId = '';
+            oldOrg.previousPortalSlugs = [];
+            oldOrg.updatedAt = now;
+
+            const bkp = createBackupArchive(db, {
+              scope: 'TENANT',
+              organizationId: oldOrg.id,
+              actor,
+            });
+            exportArchiveName = bkp.archiveName;
+
+            db.archivedTenants.unshift({
+              archivedAt: now,
+              organizationId: oldOrg.id,
+              organizationName: oldOrg.instituteName,
+              tenantId: oldOrg.tenantId,
+              allocationId: alloc.id,
+              reason: releaseReason,
+              exportArchiveName: bkp.archiveName,
+              snapshot: {
+                organization: { ...oldOrg },
+                tenant: oldTenant ? { ...oldTenant } : null,
+                domains: db.tenantDomains.filter((d) => d.organizationId === oldOrg.id),
+                licenses: db.licenses.filter((l) => l.organizationId === oldOrg.id),
+                usage: db.usageRecords.filter((u) => u.organizationId === oldOrg.id),
+                runtimeData: exportTenantRuntimeSnapshot(oldOrg.tenantId),
+              },
+            });
+          }
+          stepsReport.push(
+            {
+              step: 5,
+              name: 'Archive old tenant data',
+              status: 'PASSED',
+              detail: oldOrg ? `Tenant ${oldOrg.tenantId} archived cleanly.` : 'No tenant snapshot needed.',
+            },
+            {
+              step: 6,
+              name: 'Generate tenant data export bundle',
+              status: 'PASSED',
+              detail: exportArchiveName
+                ? `Export archive ${exportArchiveName} saved with SHA-256 checksum.`
+                : 'No prior archive required.',
+            },
+            {
+              step: 7,
+              name: 'Enforce data retention policy',
+              status: 'PASSED',
+              detail: `Required backup retained for ${db.systemSettings.retentionDays} days (never deleted during reassignment).`,
+            }
+          );
+
+          // Step 8, 9, 10: Remove old portal binding, domain mappings, clear tenant config
+          let unboundDomains = 0;
+          if (oldOrg) {
+            db.licenseBindings.forEach((b) => {
+              if (b.portalAllocationId === alloc.id && b.active) {
+                b.active = false;
+                b.unboundAt = now;
+              }
+            });
+            db.tenantDomains.forEach((d) => {
+              if (d.organizationId === oldOrg.id && d.isActive) {
+                d.isActive = false;
+                d.sslStatus = 'EXPIRED';
+                unboundDomains += 1;
+              }
+            });
+          }
+          alloc.currentOrganizationId = null;
+          alloc.currentTenantId = null;
+          alloc.endpointUrl = '';
+          alloc.status = 'AVAILABLE';
+          alloc.updatedAt = now;
+
+          stepsReport.push(
+            { step: 8, name: 'Remove old portal binding', status: 'PASSED', detail: `${alloc.code} unbound from prior organization.` },
+            { step: 9, name: 'Remove old domain mapping', status: 'PASSED', detail: `Deactivated ${unboundDomains} prior domain binding(s).` },
+            { step: 10, name: 'Clear tenant-specific application configuration', status: 'PASSED', detail: 'Zero residual configuration keys retained.' }
+          );
+
+          if (targetMode === 'RELEASE_ONLY') {
+            alloc.reassignmentCount += 1;
+            appendAuditLog(db, {
+              actor,
+              actorType: 'OWNER',
+              action: 'PORTAL_RELEASED_TO_AVAILABLE',
+              resourceType: 'PortalAllocation',
+              resourceId: alloc.code,
+              ip: getClientIp(req),
+              details: `Released ${alloc.code} from ${oldOrg?.instituteName || 'none'} -> AVAILABLE.`,
+              status: 'SUCCESS',
+            });
+            return { oldOrgId: oldOrg?.id, allocation: alloc, stepsReport, exportArchiveName };
+          }
+
+          // Bind / Provision New Client Organization onto the cleanly wiped allocation
+          let newOrg: Organization;
+          if (targetMode === 'EXISTING_CLIENT' && existingTargetOrg) {
+            newOrg = existingTargetOrg;
+          } else {
+            const newName = String(body.newInstituteName || '').trim();
+            const newEmail = String(body.newEmail || '').trim();
+            db.counters.orgSeq += 1;
+            const orgId = `SALAR-ORG-${String(db.counters.orgSeq).padStart(5, '0')}`;
+            const shortCode =
+              newName
+                .split(/\s+/)
+                .map((w) => w[0])
+                .join('')
+                .toUpperCase()
+                .replace(/[^A-Z0-9]/g, '')
+                .slice(0, 3) || 'NEW';
+            const planCode = (String(body.newPlanCode || 'PRO').toUpperCase() as PlanCode);
+            const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
+            const billingCycle = resolvedTargetBillingCycle;
+            const portalSlug = createUniquePortalSlug(newName, db.organizations);
+            const portalPath = `/p/${portalSlug}`;
+            const subdomainSlug = portalSlug.slice(0, 28) || orgId.toLowerCase();
+
+            newOrg = {
+              id: orgId,
+              instituteName: newName,
+              shortCode,
+              contactPerson: String(body.newContactPerson || newName),
+              email: newEmail,
+              mobile: String(body.newMobile || ''),
+              address: String(body.newAddress || ''),
+              country: 'India',
+              state: String(body.newState || ''),
+              city: String(body.newCity || ''),
+              website: '',
+              logoUrl: '',
+              customDomain: String(body.newCustomDomain || '').trim().toLowerCase(),
+              subdomain: `${subdomainSlug}.salartech.com`,
+              portalSlug,
+              portalPath,
+              planId: plan.id,
+              planCode: plan.code,
+              billingCycle,
+              customPrice: null,
+              studentCapacity: plan.studentLimit,
+              examCapacity: plan.examLimit,
+              storageLimitMb: plan.storageLimitMb,
+              deploymentType: alloc.deploymentType,
+              tenantId: '',
+              portalAllocationId: alloc.id,
+              licenseId: '',
+              status: 'ACTIVE',
+              configVersion: 0,
+              lastSyncedBy: actor,
+              createdAt: now,
+              updatedAt: now,
+            };
+            db.organizations.unshift(newOrg);
+          }
+
+          // Step 11 & 12: Verify storage isolation & create fresh tenant for the new client
+          db.counters.dbSeq = (db.counters.dbSeq || 1) + 1;
+          const freshDatabaseId = `salar_tenant_${String(db.counters.dbSeq).padStart(3, '0')}`;
+          const freshTenantId = `tenant-${newOrg.shortCode.toLowerCase()}-${Date.now().toString(36)}`;
+          const freshStoragePrefix = `tenants/${freshDatabaseId}_${Date.now().toString(36)}`;
+          newOrg.tenantId = freshTenantId;
+          newOrg.databaseId = freshDatabaseId;
+          newOrg.portalAllocationId = alloc.id;
+          newOrg.previousPortalSlugs = [];
+          newOrg.status = 'ACTIVE';
+          newOrg.updatedAt = now;
+
+          db.tenants.unshift({
+            id: freshTenantId,
+            organizationId: newOrg.id,
+            databaseId: freshDatabaseId,
+            namespace: freshDatabaseId,
+            isolationMode: alloc.deploymentType === 'DEDICATED' ? 'DEDICATED_DB' : 'SHARED_SCHEMA',
+            storageBucketPrefix: freshStoragePrefix,
+            status: 'ACTIVE',
+            studentCount: 0,
+            examCount: 0,
+            questionCount: 0,
+            storageUsedMb: 0,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          db.organizationUsers.unshift({
+            id: `orguser-${crypto.randomBytes(4).toString('hex')}`,
+            organizationId: newOrg.id,
+            tenantId: freshTenantId,
+            email: newOrg.email,
+            name: newOrg.contactPerson,
+            role: 'CLIENT_SUPER_ADMIN',
+            status: 'ACTIVE',
+            createdAt: now,
+          });
+
+          stepsReport.push(
+            {
+              step: 11,
+              name: 'Verify storage isolation',
+              status: 'PASSED',
+              detail: `Verified isolated prefix ${freshStoragePrefix} (zero overlap with prior tenant).`,
+            },
+            {
+              step: 12,
+              name: 'Create fresh tenant for new client',
+              status: 'PASSED',
+              detail: `Provisioned clean tenant ${freshTenantId} for ${newOrg.instituteName}.`,
+            }
+          );
+
+          // Step 13 & 14: Generate new license key & bind new client
+          const plan = db.licensePlans.find((p) => p.code === newOrg.planCode) || db.licensePlans[1];
+          const { startIso, expIso } = validatedWindow!;
+          const freshLicId = `lic-${crypto.randomBytes(5).toString('hex')}`;
+          const freshKey = generateLicenseKey(newOrg.shortCode, plan.code);
+          const freshSig = signLicensePayload(freshKey, newOrg.id, plan.code, expIso);
+          const basePrice = newOrg.billingCycle === 'TRIAL' ? 0 : computePlanPrice(plan, newOrg.billingCycle, newOrg.customPrice);
+          const gstPercent = db.systemSettings.defaultGstPercent || 18;
+          const gstAmount = Math.round((basePrice * gstPercent) / 100);
+          const totalAmount = basePrice + gstAmount;
+
+          db.licenses.unshift({
+            id: freshLicId,
+            licenseKey: freshKey,
+            signature: freshSig,
+            organizationId: newOrg.id,
+            tenantId: freshTenantId,
+            planId: plan.id,
+            planCode: plan.code,
+            portalAllocationId: alloc.id,
+            issueDate: now,
+            activationDate: startIso,
+            expirationDate: expIso,
+            renewalDate: expIso,
+            billingCycle: newOrg.billingCycle,
+            studentLimit: newOrg.studentCapacity,
+            examLimit: newOrg.examCapacity,
+            storageLimitMb: newOrg.storageLimitMb,
+            priceAmount: basePrice,
+            featurePermissions: plan.features,
+            status: 'ACTIVE',
+            notes: `Issued via Portal Reassignment on ${alloc.code}`,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          const subId = `sub-${crypto.randomBytes(4).toString('hex')}`;
+          db.subscriptions.unshift({
+            id: subId,
+            organizationId: newOrg.id,
+            organizationName: newOrg.instituteName,
+            planId: plan.id,
+            planCode: plan.code,
+            billingCycle: newOrg.billingCycle,
+            baseAmount: basePrice,
+            gstPercent,
+            gstAmount,
+            totalAmount,
+            currency: 'INR',
+            status: 'ACTIVE',
+            currentPeriodStart: startIso,
+            currentPeriodEnd: expIso,
+            autoRenew: newOrg.billingCycle !== 'TRIAL',
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          db.counters.invoiceSeq += 1;
+          const isFreeTrial = newOrg.billingCycle === 'TRIAL' && totalAmount === 0;
+          db.subscriptionInvoices.unshift({
+            id: `inv-${crypto.randomBytes(4).toString('hex')}`,
+            invoiceNumber: `SALAR-INV-${new Date().getFullYear()}-${String(db.counters.invoiceSeq).padStart(4, '0')}`,
+            subscriptionId: subId,
+            organizationId: newOrg.id,
+            organizationName: newOrg.instituteName,
+            planCode: plan.code,
+            billingCycle: newOrg.billingCycle,
+            subtotal: basePrice,
+            gstPercent,
+            gstAmount,
+            totalAmount,
+            paidAmount: isFreeTrial ? totalAmount : 0,
+            balanceDue: isFreeTrial ? 0 : totalAmount,
+            dueDate: now.slice(0, 10),
+            paidAt: isFreeTrial ? now : undefined,
+            status: isFreeTrial ? 'PAID' : 'PENDING',
+            description: isFreeTrial
+              ? `${plan.name} (Trial until ${expIso.slice(0, 10)}) — ${alloc.code}`
+              : `${plan.name} (${newOrg.billingCycle}) — ${alloc.code}`,
+            createdAt: now,
+          });
+
+          db.usageRecords.unshift({
+            id: `use-${crypto.randomBytes(4).toString('hex')}`,
+            organizationId: newOrg.id,
+            tenantId: freshTenantId,
+            period: now.slice(0, 7),
+            activeStudents: 0,
+            examsCreated: 0,
+            totalAttempts: 0,
+            storageUsedMb: 0,
+            apiRequests: 0,
+            bandwidthMb: 0,
+            recordedAt: now,
+          });
+
+          newOrg.licenseId = freshLicId;
+          db.licenseBindings.unshift({
+            id: `bind-${crypto.randomBytes(4).toString('hex')}`,
+            licenseId: freshLicId,
+            organizationId: newOrg.id,
+            tenantId: freshTenantId,
+            portalAllocationId: alloc.id,
+            active: true,
+            boundAt: now,
+          });
+          appendLicenseEvent(db, {
+            licenseId: freshLicId,
+            licenseKey: freshKey,
+            fromStatus: 'CREATED',
+            toStatus: 'ACTIVE',
+            actor,
+            reason: `Issued fresh license for reassigned ${alloc.code}.`,
+          });
+
+          if (newOrg.billingCycle === 'TRIAL') {
+            appendTrialHistory(db, {
+              organizationId: newOrg.id,
+              organizationName: newOrg.instituteName,
+              action: 'ACTIVATED',
+              toStartDate: startIso,
+              toExpiryDate: expIso,
+              policy: newOrg.clientAccessPolicy,
+              actor,
+              notes: `Trial Portal provisioned via Portal Reassignment on ${alloc.code}.`,
+            });
+          }
+
+          stepsReport.push(
+            {
+              step: 13,
+              name: 'Generate fresh license key',
+              status: 'PASSED',
+              detail: `Issued signed key ${freshKey}.`,
+            },
+            {
+              step: 14,
+              name: 'Bind new client organization',
+              status: 'PASSED',
+              detail: `Bound ${newOrg.id} to ${alloc.code}.`,
+            }
+          );
+
+          // Step 15: Configure domain
+          const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
+          const wildcardActive = Boolean(wildcardBase && newOrg.subdomain.endsWith(`.${wildcardBase}`));
+          const existingSub = db.tenantDomains.find((d) => d.domain === newOrg.subdomain && d.isActive);
+          if (!existingSub) {
+            db.tenantDomains.unshift({
+              id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+              organizationId: newOrg.id,
+              tenantId: freshTenantId,
+              domain: newOrg.subdomain,
+              type: 'SUBDOMAIN',
+              dnsTarget: wildcardBase ? `cname.${wildcardBase}` : 'cname.salartech.com',
+              dnsVerified: wildcardActive,
+              sslStatus: wildcardActive ? 'ACTIVE' : 'PENDING',
+              sslExpiresAt: wildcardActive ? addPeriodToIso(now, 'YEARLY') : undefined,
+              lastCheckedAt: now,
+              verificationNotes: wildcardActive
+                ? `Wildcard DNS/TLS active on *.${wildcardBase}.`
+                : `Awaiting DNS & TLS verification for ${newOrg.subdomain}. Verified app route ${newOrg.portalPath} is live.`,
+              isActive: wildcardActive,
+              createdAt: now,
+            });
+          }
+          stepsReport.push({
+            step: 15,
+            name: 'Configure domain routing',
+            status: 'PASSED',
+            detail: `Routed ${newOrg.portalPath} (${newOrg.subdomain}) -> ${freshDatabaseId}.`,
+          });
+
+          // Step 16 & 17 & 18: Security checks, Portal health check, Activate allocation
+          const infra = getRealInfrastructureSnapshot();
+          alloc.currentOrganizationId = newOrg.id;
+          alloc.currentTenantId = freshTenantId;
+          alloc.status = 'ASSIGNED';
+          alloc.healthStatus = infra.serverHealth;
+          alloc.endpointUrl = newOrg.portalPath || `/p/${newOrg.portalSlug}`;
+          alloc.reassignmentCount += 1;
+          alloc.lastHealthCheckAt = now;
+          alloc.updatedAt = now;
+
+          db.portalDeployments.unshift({
+            id: `dep-${crypto.randomBytes(4).toString('hex')}`,
+            allocationId: alloc.id,
+            organizationId: newOrg.id,
+            tenantId: freshTenantId,
+            deploymentType: alloc.deploymentType,
+            environment: alloc.environment,
+            version: '2.4.0',
+            status: 'DEPLOYED',
+            stepsCompleted: stepsReport.map((s) => s.name),
+            deployedBy: actor,
+            deployedAt: now,
+          });
+
+          stepsReport.push(
+            {
+              step: 16,
+              name: 'Run tenant isolation & security checks',
+              status: 'PASSED',
+              detail: 'Zero shared records with prior tenant; HMAC license verified.',
+            },
+            {
+              step: 17,
+              name: 'Run portal health check',
+              status: 'PASSED',
+              detail: `Health ${infra.serverHealth} (RAM ${infra.memoryPercent}%, CPU ${infra.cpuLoadPercent}%).`,
+            },
+            {
+              step: 18,
+              name: 'Activate new portal allocation',
+              status: 'PASSED',
+              detail: `${alloc.code} active for ${newOrg.instituteName} (${alloc.endpointUrl}).`,
+            }
+          );
+
+          db.notifications.unshift({
+            id: `notif-${crypto.randomBytes(4).toString('hex')}`,
+            title: `Portal ${alloc.code} Reassigned`,
+            message: `${alloc.code} safely reassigned${oldOrg ? ` from ${oldOrg.instituteName}` : ''} to ${newOrg.instituteName} (${newOrg.id}).`,
+            severity: 'INFO',
+            category: 'REASSIGNMENT',
+            read: false,
+            createdAt: now,
+          });
+
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'PORTAL_ALLOCATION_REASSIGNED',
+            resourceType: 'PortalAllocation',
+            resourceId: alloc.code,
+            ip: getClientIp(req),
+            details: `18-step reassignment completed: ${oldOrg ? oldOrg.id : 'Available'} -> ${newOrg.id} (${freshKey}).`,
+            status: 'SUCCESS',
+          });
+
+          return {
+            oldOrgId: oldOrg?.id,
+            allocation: alloc,
+            newOrganization: newOrg,
+            licenseKey: freshKey,
+            stepsReport,
+            exportArchiveName,
+          };
+        }
+      );
+
+      if (out.newOrganization && out.newOrganization.id !== 'SALAR-ORG-00001') {
+        ensureTenantStore(out.newOrganization);
+        const initialPass = typeof body.initialAdminPasscode === 'string' ? body.initialAdminPasscode.trim() : '';
+        if (initialPass.length >= 6 && initialPass.length <= 128) {
+          setTenantAdminPasscode(out.newOrganization, initialPass, true);
+        }
+        await flushCloudWrites();
+      }
+
+      res.json({
+        allocation: out.allocation,
+        newOrganization: out.newOrganization,
+        licenseKey: out.licenseKey,
+        stepsReport: out.stepsReport,
+        exportArchiveName: out.exportArchiveName,
       });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    alloc.currentOrganizationId = null;
-    alloc.currentTenantId = null;
-    alloc.endpointUrl = '';
-    alloc.status = 'AVAILABLE';
-    alloc.updatedAt = now;
-
-    stepsReport.push(
-      { step: 8, name: 'Remove old portal binding', status: 'PASSED', detail: `${alloc.code} unbound from prior organization.` },
-      { step: 9, name: 'Remove old domain mapping', status: 'PASSED', detail: `Deactivated ${unboundDomains} prior domain binding(s).` },
-      { step: 10, name: 'Clear tenant-specific application configuration', status: 'PASSED', detail: 'Zero residual configuration keys retained.' }
-    );
-
-    if (targetMode === 'RELEASE_ONLY') {
-      alloc.reassignmentCount += 1;
-      appendAuditLog(db, {
-        actor: req.ownerUsername || 'OWNER',
-        actorType: 'OWNER',
-        action: 'PORTAL_RELEASED_TO_AVAILABLE',
-        resourceType: 'PortalAllocation',
-        resourceId: alloc.code,
-        ip: getClientIp(req),
-        details: `Released ${alloc.code} from ${oldOrg?.instituteName || 'none'} -> AVAILABLE.`,
-        status: 'SUCCESS',
-      });
-      writeSalarDb(db);
-      res.json({ allocation: alloc, stepsReport, exportArchiveName });
-      return;
-    }
-
-    // Bind / Provision New Client Organization onto the cleanly wiped allocation
-    let newOrg: Organization | undefined;
-    if (targetMode === 'EXISTING_CLIENT' && body.targetOrganizationId) {
-      newOrg = db.organizations.find((o) => o.id === String(body.targetOrganizationId));
-      if (!newOrg) {
-        res.status(404).json({ error: 'Selected target organization not found.' });
-        return;
-      }
-    } else {
-      const newName = String(body.newInstituteName || '').trim();
-      const newEmail = String(body.newEmail || '').trim();
-      if (!newName || !newEmail) {
-        res.status(400).json({ error: 'New institute name and email are required for reassignment.' });
-        return;
-      }
-      db.counters.orgSeq += 1;
-      const orgId = `SALAR-ORG-${String(db.counters.orgSeq).padStart(5, '0')}`;
-      const shortCode =
-        newName
-          .split(/\s+/)
-          .map((w) => w[0])
-          .join('')
-          .toUpperCase()
-          .replace(/[^A-Z0-9]/g, '')
-          .slice(0, 3) || 'NEW';
-      const planCode = (String(body.newPlanCode || 'PRO').toUpperCase() as PlanCode);
-      const plan = db.licensePlans.find((p) => p.code === planCode) || db.licensePlans[1];
-      const billingCycle = (String(body.newBillingCycle || 'MONTHLY').toUpperCase() as BillingCycle);
-      const portalSlug = createUniquePortalSlug(newName, db.organizations);
-      const portalPath = `/p/${portalSlug}`;
-      const subdomainSlug = portalSlug.slice(0, 28) || orgId.toLowerCase();
-
-      newOrg = {
-        id: orgId,
-        instituteName: newName,
-        shortCode,
-        contactPerson: String(body.newContactPerson || newName),
-        email: newEmail,
-        mobile: String(body.newMobile || ''),
-        address: String(body.newAddress || ''),
-        country: 'India',
-        state: String(body.newState || ''),
-        city: String(body.newCity || ''),
-        website: '',
-        logoUrl: '',
-        customDomain: String(body.newCustomDomain || '').trim().toLowerCase(),
-        subdomain: `${subdomainSlug}.salartech.com`,
-        portalSlug,
-        portalPath,
-        planId: plan.id,
-        planCode: plan.code,
-        billingCycle,
-        customPrice: null,
-        studentCapacity: plan.studentLimit,
-        examCapacity: plan.examLimit,
-        storageLimitMb: plan.storageLimitMb,
-        deploymentType: alloc.deploymentType,
-        tenantId: '',
-        portalAllocationId: alloc.id,
-        licenseId: '',
-        status: 'ACTIVE',
-        createdAt: now,
-        updatedAt: now,
-      };
-      db.organizations.unshift(newOrg);
-    }
-
-    // Step 11 & 12: Verify storage isolation & create fresh tenant for the new client
-    db.counters.dbSeq = (db.counters.dbSeq || 1) + 1;
-    const freshDatabaseId = `salar_tenant_${String(db.counters.dbSeq).padStart(3, '0')}`;
-    const freshTenantId = `tenant-${newOrg.shortCode.toLowerCase()}-${Date.now().toString(36)}`;
-    const freshStoragePrefix = `tenants/${freshDatabaseId}_${Date.now().toString(36)}`;
-    newOrg.tenantId = freshTenantId;
-    newOrg.databaseId = freshDatabaseId;
-    newOrg.portalAllocationId = alloc.id;
-    newOrg.previousPortalSlugs = [];
-    newOrg.status = 'ACTIVE';
-    newOrg.updatedAt = now;
-
-    db.tenants.unshift({
-      id: freshTenantId,
-      organizationId: newOrg.id,
-      databaseId: freshDatabaseId,
-      namespace: freshDatabaseId,
-      isolationMode: alloc.deploymentType === 'DEDICATED' ? 'DEDICATED_DB' : 'SHARED_SCHEMA',
-      storageBucketPrefix: freshStoragePrefix,
-      status: 'ACTIVE',
-      studentCount: 0,
-      examCount: 0,
-      questionCount: 0,
-      storageUsedMb: 0,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    db.organizationUsers.unshift({
-      id: `orguser-${crypto.randomBytes(4).toString('hex')}`,
-      organizationId: newOrg.id,
-      tenantId: freshTenantId,
-      email: newOrg.email,
-      name: newOrg.contactPerson,
-      role: 'CLIENT_SUPER_ADMIN',
-      status: 'ACTIVE',
-      createdAt: now,
-    });
-
-    stepsReport.push(
-      {
-        step: 11,
-        name: 'Verify storage isolation',
-        status: 'PASSED',
-        detail: `Verified isolated prefix ${freshStoragePrefix} (zero overlap with prior tenant).`,
-      },
-      {
-        step: 12,
-        name: 'Create fresh tenant for new client',
-        status: 'PASSED',
-        detail: `Provisioned clean tenant ${freshTenantId} for ${newOrg.instituteName}.`,
-      }
-    );
-
-    // Step 13 & 14: Generate new license key & bind new client
-    const plan = db.licensePlans.find((p) => p.code === newOrg!.planCode) || db.licensePlans[1];
-    const validityWindow = resolveValidityWindow({
-      billingCycle: newOrg.billingCycle,
-      startDate: body.newStartDate || body.startDate,
-      expirationDate: body.newExpirationDate || body.expirationDate,
-      trialDays: body.newTrialDays ?? body.trialDays,
-      customDays: body.newCustomDays ?? body.customDays,
-      fallbackStartIso: now,
-    });
-    if ('error' in validityWindow) {
-      res.status(400).json({ error: validityWindow.error });
-      return;
-    }
-    const { startIso, expIso } = validityWindow;
-    const freshLicId = `lic-${crypto.randomBytes(5).toString('hex')}`;
-    const freshKey = generateLicenseKey(newOrg.shortCode, plan.code);
-    const freshSig = signLicensePayload(freshKey, newOrg.id, plan.code, expIso);
-    const basePrice = newOrg.billingCycle === 'TRIAL' ? 0 : computePlanPrice(plan, newOrg.billingCycle, newOrg.customPrice);
-    const gstPercent = db.systemSettings.defaultGstPercent || 18;
-    const gstAmount = Math.round((basePrice * gstPercent) / 100);
-    const totalAmount = basePrice + gstAmount;
-
-    db.licenses.unshift({
-      id: freshLicId,
-      licenseKey: freshKey,
-      signature: freshSig,
-      organizationId: newOrg.id,
-      tenantId: freshTenantId,
-      planId: plan.id,
-      planCode: plan.code,
-      portalAllocationId: alloc.id,
-      issueDate: now,
-      activationDate: startIso,
-      expirationDate: expIso,
-      renewalDate: expIso,
-      billingCycle: newOrg.billingCycle,
-      studentLimit: newOrg.studentCapacity,
-      examLimit: newOrg.examCapacity,
-      storageLimitMb: newOrg.storageLimitMb,
-      priceAmount: basePrice,
-      featurePermissions: plan.features,
-      status: 'ACTIVE',
-      notes: `Issued via Portal Reassignment on ${alloc.code}`,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const subId = `sub-${crypto.randomBytes(4).toString('hex')}`;
-    db.subscriptions.unshift({
-      id: subId,
-      organizationId: newOrg.id,
-      organizationName: newOrg.instituteName,
-      planId: plan.id,
-      planCode: plan.code,
-      billingCycle: newOrg.billingCycle,
-      baseAmount: basePrice,
-      gstPercent,
-      gstAmount,
-      totalAmount,
-      currency: 'INR',
-      status: 'ACTIVE',
-      currentPeriodStart: startIso,
-      currentPeriodEnd: expIso,
-      autoRenew: newOrg.billingCycle !== 'TRIAL',
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    db.counters.invoiceSeq += 1;
-    const isFreeTrial = newOrg.billingCycle === 'TRIAL' && totalAmount === 0;
-    db.subscriptionInvoices.unshift({
-      id: `inv-${crypto.randomBytes(4).toString('hex')}`,
-      invoiceNumber: `SALAR-INV-${new Date().getFullYear()}-${String(db.counters.invoiceSeq).padStart(4, '0')}`,
-      subscriptionId: subId,
-      organizationId: newOrg.id,
-      organizationName: newOrg.instituteName,
-      subtotal: basePrice,
-      gstPercent,
-      gstAmount,
-      totalAmount,
-      dueDate: now.slice(0, 10),
-      paidAt: isFreeTrial ? now : undefined,
-      status: isFreeTrial ? 'PAID' : 'PENDING',
-      description: isFreeTrial
-        ? `${plan.name} (Trial until ${expIso.slice(0, 10)}) — ${alloc.code}`
-        : `${plan.name} (${newOrg.billingCycle}) — ${alloc.code}`,
-      createdAt: now,
-    });
-
-    db.usageRecords.unshift({
-      id: `use-${crypto.randomBytes(4).toString('hex')}`,
-      organizationId: newOrg.id,
-      tenantId: freshTenantId,
-      period: now.slice(0, 7),
-      activeStudents: 0,
-      examsCreated: 0,
-      totalAttempts: 0,
-      storageUsedMb: 0,
-      apiRequests: 0,
-      bandwidthMb: 0,
-      recordedAt: now,
-    });
-
-    newOrg.licenseId = freshLicId;
-    db.licenseBindings.unshift({
-      id: `bind-${crypto.randomBytes(4).toString('hex')}`,
-      licenseId: freshLicId,
-      organizationId: newOrg.id,
-      tenantId: freshTenantId,
-      portalAllocationId: alloc.id,
-      active: true,
-      boundAt: now,
-    });
-    appendLicenseEvent(db, {
-      licenseId: freshLicId,
-      licenseKey: freshKey,
-      fromStatus: 'CREATED',
-      toStatus: 'ACTIVE',
-      actor: req.ownerUsername || 'OWNER',
-      reason: `Issued fresh license for reassigned ${alloc.code}.`,
-    });
-
-    if (newOrg.billingCycle === 'TRIAL') {
-      appendTrialHistory(db, {
-        organizationId: newOrg.id,
-        organizationName: newOrg.instituteName,
-        action: 'ACTIVATED',
-        toStartDate: startIso,
-        toExpiryDate: expIso,
-        policy: newOrg.clientAccessPolicy,
-        actor: req.ownerUsername || 'OWNER',
-        notes: `Trial Portal provisioned via Portal Reassignment on ${alloc.code}.`,
-      });
-    }
-
-    stepsReport.push(
-      {
-        step: 13,
-        name: 'Generate fresh license key',
-        status: 'PASSED',
-        detail: `Issued signed key ${freshKey}.`,
-      },
-      {
-        step: 14,
-        name: 'Bind new client organization',
-        status: 'PASSED',
-        detail: `Bound ${newOrg.id} to ${alloc.code}.`,
-      }
-    );
-
-    // Step 15: Configure domain
-    const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
-    const wildcardActive = Boolean(wildcardBase && newOrg.subdomain.endsWith(`.${wildcardBase}`));
-    const existingSub = db.tenantDomains.find((d) => d.domain === newOrg!.subdomain && d.isActive);
-    if (!existingSub) {
-      db.tenantDomains.unshift({
-        id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-        organizationId: newOrg.id,
-        tenantId: freshTenantId,
-        domain: newOrg.subdomain,
-        type: 'SUBDOMAIN',
-        dnsTarget: wildcardBase ? `cname.${wildcardBase}` : 'cname.salartech.com',
-        dnsVerified: wildcardActive,
-        sslStatus: wildcardActive ? 'ACTIVE' : 'PENDING',
-        sslExpiresAt: wildcardActive ? addPeriodToIso(now, 'YEARLY') : undefined,
-        lastCheckedAt: now,
-        verificationNotes: wildcardActive
-          ? `Wildcard DNS/TLS active on *.${wildcardBase}.`
-          : `Awaiting DNS & TLS verification for ${newOrg.subdomain}. Verified app route ${newOrg.portalPath} is live.`,
-        isActive: wildcardActive,
-        createdAt: now,
-      });
-    }
-    stepsReport.push({
-      step: 15,
-      name: 'Configure domain routing',
-      status: 'PASSED',
-      detail: `Routed ${newOrg.portalPath} (${newOrg.subdomain}) -> ${freshDatabaseId}.`,
-    });
-
-    // Step 16 & 17 & 18: Security checks, Portal health check, Activate allocation
-    const infra = getRealInfrastructureSnapshot();
-    alloc.currentOrganizationId = newOrg.id;
-    alloc.currentTenantId = freshTenantId;
-    alloc.status = 'ASSIGNED';
-    alloc.healthStatus = infra.serverHealth;
-    alloc.endpointUrl = newOrg.portalPath || `/p/${newOrg.portalSlug}`;
-    alloc.reassignmentCount += 1;
-    alloc.lastHealthCheckAt = now;
-    alloc.updatedAt = now;
-
-    db.portalDeployments.unshift({
-      id: `dep-${crypto.randomBytes(4).toString('hex')}`,
-      allocationId: alloc.id,
-      organizationId: newOrg.id,
-      tenantId: freshTenantId,
-      deploymentType: alloc.deploymentType,
-      environment: alloc.environment,
-      version: '2.4.0',
-      status: 'DEPLOYED',
-      stepsCompleted: stepsReport.map((s) => s.name),
-      deployedBy: req.ownerUsername || 'OWNER',
-      deployedAt: now,
-    });
-
-    stepsReport.push(
-      { step: 16, name: 'Run tenant isolation & security checks', status: 'PASSED', detail: 'Zero shared records with prior tenant; HMAC license verified.' },
-      { step: 17, name: 'Run portal health check', status: 'PASSED', detail: `Health ${infra.serverHealth} (RAM ${infra.memoryPercent}%, CPU ${infra.cpuLoadPercent}%).` },
-      { step: 18, name: 'Activate new portal allocation', status: 'PASSED', detail: `${alloc.code} active for ${newOrg.instituteName} (${alloc.endpointUrl}).` }
-    );
-
-    db.notifications.unshift({
-      id: `notif-${crypto.randomBytes(4).toString('hex')}`,
-      title: `Portal ${alloc.code} Reassigned`,
-      message: `${alloc.code} safely reassigned${oldOrg ? ` from ${oldOrg.instituteName}` : ''} to ${newOrg.instituteName} (${newOrg.id}).`,
-      severity: 'INFO',
-      category: 'REASSIGNMENT',
-      read: false,
-      createdAt: now,
-    });
-
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'PORTAL_ALLOCATION_REASSIGNED',
-      resourceType: 'PortalAllocation',
-      resourceId: alloc.code,
-      ip: getClientIp(req),
-      details: `18-step reassignment completed: ${oldOrg ? oldOrg.id : 'Available'} -> ${newOrg.id} (${freshKey}).`,
-      status: 'SUCCESS',
-    });
-
-    writeSalarDb(db);
-    if (newOrg.id !== 'SALAR-ORG-00001') {
-      ensureTenantStore(newOrg);
-      const initialPass = typeof body.initialAdminPasscode === 'string' ? body.initialAdminPasscode.trim() : '';
-      if (initialPass.length >= 6 && initialPass.length <= 128) {
-        setTenantAdminPasscode(newOrg, initialPass, true);
-      }
-    }
-    res.json({ allocation: alloc, newOrganization: newOrg, licenseKey: freshKey, stepsReport, exportArchiveName });
   });
 
   // =========================================================================
   // 7. PLANS, BILLING, INVOICES & SERVER-SIDE PAYMENT VERIFICATION
   // =========================================================================
-  router.patch('/owner/plans/:id', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const plan = db.licensePlans.find((p) => p.id === req.params.id);
-    if (!plan) {
-      res.status(404).json({ error: 'Plan not found.' });
-      return;
-    }
-    const b = req.body || {};
-    if (typeof b.name === 'string' && b.name.trim()) plan.name = b.name.trim();
-    if (typeof b.description === 'string') plan.description = b.description.trim();
-    if (typeof b.monthlyPrice === 'number') plan.monthlyPrice = b.monthlyPrice;
-    if (typeof b.quarterlyPrice === 'number') plan.quarterlyPrice = b.quarterlyPrice;
-    if (typeof b.yearlyPrice === 'number') plan.yearlyPrice = b.yearlyPrice;
-    if (typeof b.studentLimit === 'number') plan.studentLimit = b.studentLimit;
-    if (typeof b.examLimit === 'number') plan.examLimit = b.examLimit;
-    if (typeof b.storageLimitMb === 'number') plan.storageLimitMb = b.storageLimitMb;
-    if (typeof b.allowDedicated === 'boolean') plan.allowDedicated = b.allowDedicated;
-    if (Array.isArray(b.features)) plan.features = b.features.map(String);
-    if (b.addOnPrices && typeof b.addOnPrices === 'object') {
-      plan.addOnPrices = {
-        extra100StudentsMonthly: Number(b.addOnPrices.extra100StudentsMonthly ?? plan.addOnPrices.extra100StudentsMonthly),
-        extra10GbStorageMonthly: Number(b.addOnPrices.extra10GbStorageMonthly ?? plan.addOnPrices.extra10GbStorageMonthly),
-        extra50ExamsMonthly: Number(b.addOnPrices.extra50ExamsMonthly ?? plan.addOnPrices.extra50ExamsMonthly),
-      };
-    }
-    plan.updatedAt = new Date().toISOString();
+  router.patch('/owner/plans/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const planId = String(req.params.id || '').trim();
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: 'ALL',
+          configTypes: ['PLAN_PRICING', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          const plan = db.licensePlans.find((p) => p.id === planId);
+          if (!plan) {
+            throw new DomainHttpError(404, 'Plan not found.');
+          }
+          if (typeof b.name === 'string' && b.name.trim()) plan.name = b.name.trim();
+          if (typeof b.description === 'string') plan.description = b.description.trim();
+          if (typeof b.monthlyPrice === 'number') plan.monthlyPrice = b.monthlyPrice;
+          if (typeof b.quarterlyPrice === 'number') plan.quarterlyPrice = b.quarterlyPrice;
+          if (typeof b.yearlyPrice === 'number') plan.yearlyPrice = b.yearlyPrice;
+          if (typeof b.studentLimit === 'number') plan.studentLimit = b.studentLimit;
+          if (typeof b.examLimit === 'number') plan.examLimit = b.examLimit;
+          if (typeof b.storageLimitMb === 'number') plan.storageLimitMb = b.storageLimitMb;
+          if (typeof b.allowDedicated === 'boolean') plan.allowDedicated = b.allowDedicated;
+          if (Array.isArray(b.features)) plan.features = b.features.map(String);
+          if (b.addOnPrices && typeof b.addOnPrices === 'object') {
+            plan.addOnPrices = {
+              extra100StudentsMonthly: Number(b.addOnPrices.extra100StudentsMonthly ?? plan.addOnPrices.extra100StudentsMonthly),
+              extra10GbStorageMonthly: Number(b.addOnPrices.extra10GbStorageMonthly ?? plan.addOnPrices.extra10GbStorageMonthly),
+              extra50ExamsMonthly: Number(b.addOnPrices.extra50ExamsMonthly ?? plan.addOnPrices.extra50ExamsMonthly),
+            };
+          }
+          plan.updatedAt = new Date().toISOString();
 
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'PLAN_PRICING_UPDATED',
-      resourceType: 'LicensePlan',
-      resourceId: plan.code,
-      ip: getClientIp(req),
-      details: `Updated ${plan.code} limits (${plan.studentLimit} students, ₹${plan.monthlyPrice}/mo).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ plan });
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'PLAN_PRICING_UPDATED',
+            resourceType: 'LicensePlan',
+            resourceId: plan.code,
+            ip: getClientIp(req),
+            details: `Updated ${plan.code} limits (${plan.studentLimit} students, ₹${plan.monthlyPrice}/mo).`,
+            status: 'SUCCESS',
+          });
+          return { plan };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
-  router.post('/owner/billing/invoices', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const body = req.body || {};
-    const org = db.organizations.find((o) => o.id === String(body.organizationId || ''));
-    if (!org) {
-      res.status(404).json({ error: 'Organization not found.' });
-      return;
-    }
-    const now = new Date().toISOString();
-    const subtotal = Math.max(0, Number(body.subtotal) || 0);
-    const gstPercent = Number(body.gstPercent ?? db.systemSettings.defaultGstPercent ?? 18);
-    const gstAmount = Math.round((subtotal * gstPercent) / 100);
-    const totalAmount = subtotal + gstAmount;
-    const sub = db.subscriptions.find((s) => s.organizationId === org.id);
-    db.counters.invoiceSeq += 1;
+  router.post('/owner/billing/invoices', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const orgId = String(body.organizationId || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { invoice: { organizationId: string } }) => [resObj.invoice.organizationId],
+          configTypes: ['BILLING_INVOICES', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === orgId);
+          if (!org) {
+            throw new DomainHttpError(404, 'Organization not found.');
+          }
+          const now = new Date().toISOString();
+          const subtotal = Math.max(0, Number(body.subtotal) || 0);
+          const gstPercent = Number(body.gstPercent ?? db.systemSettings.defaultGstPercent ?? 18);
+          const gstAmount = Math.round((subtotal * gstPercent) / 100);
+          const totalAmount = subtotal + gstAmount;
+          const sub = db.subscriptions.find((s) => s.organizationId === org.id);
+          db.counters.invoiceSeq += 1;
 
-    const inv = {
-      id: `inv-${crypto.randomBytes(4).toString('hex')}`,
-      invoiceNumber: `SALAR-INV-${new Date().getFullYear()}-${String(db.counters.invoiceSeq).padStart(4, '0')}`,
-      subscriptionId: sub?.id || 'manual',
-      organizationId: org.id,
-      organizationName: org.instituteName,
-      subtotal,
-      gstPercent,
-      gstAmount,
-      totalAmount,
-      dueDate: String(body.dueDate || now.slice(0, 10)),
-      status: 'PENDING' as const,
-      description: String(body.description || `${org.planCode} Subscription / Add-on Charge`),
-      createdAt: now,
-    };
-    db.subscriptionInvoices.unshift(inv);
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'INVOICE_GENERATED',
-      resourceType: 'SubscriptionInvoice',
-      resourceId: inv.invoiceNumber,
-      ip: getClientIp(req),
-      details: `Generated GST invoice ${inv.invoiceNumber} (₹${inv.totalAmount}) for ${org.instituteName}.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ invoice: inv });
+          const inv = {
+            id: `inv-${crypto.randomBytes(4).toString('hex')}`,
+            invoiceNumber: `SALAR-INV-${new Date().getFullYear()}-${String(db.counters.invoiceSeq).padStart(4, '0')}`,
+            subscriptionId: sub?.id || 'manual',
+            organizationId: org.id,
+            organizationName: org.instituteName,
+            planCode: org.planCode,
+            billingCycle: sub?.billingCycle || org.billingCycle,
+            subtotal,
+            gstPercent,
+            gstAmount,
+            totalAmount,
+            paidAmount: 0,
+            balanceDue: totalAmount,
+            dueDate: String(body.dueDate || now.slice(0, 10)),
+            status: 'PENDING' as const,
+            description: String(body.description || `${org.planCode} Subscription / Add-on Charge`),
+            createdAt: now,
+          };
+          db.subscriptionInvoices.unshift(inv);
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'INVOICE_GENERATED',
+            resourceType: 'SubscriptionInvoice',
+            resourceId: inv.invoiceNumber,
+            ip: getClientIp(req),
+            details: `Generated GST invoice ${inv.invoiceNumber} (₹${inv.totalAmount}) for ${org.instituteName}.`,
+            status: 'SUCCESS',
+          });
+          return { invoice: inv };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
-  router.patch('/owner/billing/manual-gateway', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const b = req.body || {};
-    const curr = db.systemSettings.manualGateway;
-    const allowedModes: ManualPaymentMode[] = ['UPI', 'BANK_TRANSFER', 'NEFT_IMPS_RTGS', 'CHEQUE', 'CASH'];
-    const parsedModes = Array.isArray(b.acceptedModes)
-      ? b.acceptedModes.filter((m: unknown): m is ManualPaymentMode =>
-          typeof m === 'string' && allowedModes.includes(m as ManualPaymentMode)
-        )
-      : curr.acceptedModes;
+  router.patch('/owner/billing/manual-gateway', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: 'ALL',
+          configTypes: ['PAYMENT_GATEWAY', 'BILLING_INVOICES', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          const curr = db.systemSettings.manualGateway;
+          const allowedModes: ManualPaymentMode[] = ['UPI', 'BANK_TRANSFER', 'NEFT_IMPS_RTGS', 'CHEQUE', 'CASH'];
+          const parsedModes = Array.isArray(b.acceptedModes)
+            ? b.acceptedModes.filter((m: unknown): m is ManualPaymentMode =>
+                typeof m === 'string' && allowedModes.includes(m as ManualPaymentMode)
+              )
+            : curr.acceptedModes;
 
-    db.systemSettings.manualGateway = {
-      enabled: Boolean(b.enabled ?? curr.enabled),
-      upiId: String(b.upiId ?? curr.upiId).trim(),
-      upiDisplayName: String(b.upiDisplayName ?? curr.upiDisplayName).trim(),
-      qrCodeUrl: String(b.qrCodeUrl ?? curr.qrCodeUrl).trim(),
-      bankAccountName: String(b.bankAccountName ?? curr.bankAccountName).trim(),
-      bankName: String(b.bankName ?? curr.bankName).trim(),
-      accountNumber: String(b.accountNumber ?? curr.accountNumber).trim(),
-      ifscCode: String(b.ifscCode ?? curr.ifscCode).trim().toUpperCase(),
-      branchName: String(b.branchName ?? curr.branchName).trim(),
-      acceptedModes: parsedModes.length > 0 ? parsedModes : curr.acceptedModes,
-      paymentInstructions: String(b.paymentInstructions ?? curr.paymentInstructions).trim(),
-      requireReceiptUpload: Boolean(b.requireReceiptUpload ?? curr.requireReceiptUpload),
-      autoExtendOnApproval: Boolean(b.autoExtendOnApproval ?? curr.autoExtendOnApproval),
-    };
-    if (b.setAsActiveGateway === true) {
-      db.systemSettings.activePaymentGateway = 'MANUAL';
+          db.systemSettings.manualGateway = {
+            enabled: Boolean(b.enabled ?? curr.enabled),
+            upiId: String(b.upiId ?? curr.upiId).trim(),
+            upiDisplayName: String(b.upiDisplayName ?? curr.upiDisplayName).trim(),
+            qrCodeUrl: String(b.qrCodeUrl ?? curr.qrCodeUrl).trim(),
+            bankAccountName: String(b.bankAccountName ?? curr.bankAccountName).trim(),
+            bankName: String(b.bankName ?? curr.bankName).trim(),
+            accountNumber: String(b.accountNumber ?? curr.accountNumber).trim(),
+            ifscCode: String(b.ifscCode ?? curr.ifscCode).trim().toUpperCase(),
+            branchName: String(b.branchName ?? curr.branchName).trim(),
+            acceptedModes: parsedModes.length > 0 ? parsedModes : curr.acceptedModes,
+            paymentInstructions: String(b.paymentInstructions ?? curr.paymentInstructions).trim(),
+            requireReceiptUpload: Boolean(b.requireReceiptUpload ?? curr.requireReceiptUpload),
+            autoExtendOnApproval: Boolean(b.autoExtendOnApproval ?? curr.autoExtendOnApproval),
+          };
+          if (b.setAsActiveGateway === true) {
+            db.systemSettings.activePaymentGateway = 'MANUAL';
+          }
+          db.systemSettings.updatedAt = new Date().toISOString();
+
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'MANUAL_GATEWAY_CONFIG_UPDATED',
+            resourceType: 'SystemSettings',
+            resourceId: 'MANUAL_GATEWAY',
+            ip: getClientIp(req),
+            details: `Updated Owner Manual Payment Gateway (${db.systemSettings.manualGateway.enabled ? 'ENABLED' : 'DISABLED'}, UPI: ${db.systemSettings.manualGateway.upiId || 'unset'}).`,
+            status: 'SUCCESS',
+          });
+          return {
+            manualGateway: db.systemSettings.manualGateway,
+            activePaymentGateway: db.systemSettings.activePaymentGateway,
+          };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    db.systemSettings.updatedAt = new Date().toISOString();
-
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'MANUAL_GATEWAY_CONFIG_UPDATED',
-      resourceType: 'SystemSettings',
-      resourceId: 'MANUAL_GATEWAY',
-      ip: getClientIp(req),
-      details: `Updated Owner Manual Payment Gateway (${db.systemSettings.manualGateway.enabled ? 'ENABLED' : 'DISABLED'}, UPI: ${db.systemSettings.manualGateway.upiId || 'unset'}).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ manualGateway: db.systemSettings.manualGateway, activePaymentGateway: db.systemSettings.activePaymentGateway });
   });
 
   router.get('/owner/billing/payments', requireOwnerAuth, (req: Request, res: Response) => {
@@ -3764,28 +4321,36 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/billing/payments/manual', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        recordPaymentTx(db, {
-          invoiceId: typeof b.invoiceId === 'string' && b.invoiceId.trim() ? b.invoiceId.trim() : undefined,
-          organizationId: typeof b.organizationId === 'string' && b.organizationId.trim() ? b.organizationId.trim() : undefined,
-          amount: b.amount !== undefined && b.amount !== '' ? Number(b.amount) : undefined,
-          paymentMode: (String(b.paymentMode || 'UPI').toUpperCase() as ManualPaymentMode),
-          utrOrReference: String(b.utrOrReference || '').trim(),
-          payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
-          paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
-          receiptUrl: typeof b.receiptUrl === 'string' ? b.receiptUrl : undefined,
-          notes: typeof b.notes === 'string' ? b.notes : undefined,
-          status:
-            typeof b.status === 'string' && ['PENDING', 'VERIFIED', 'FAILED', 'REFUNDED', 'REJECTED'].includes(b.status.toUpperCase())
-              ? (b.status.toUpperCase() as SaasPaymentRecord['status'])
-              : undefined,
-          approveImmediately: b.approveImmediately !== undefined ? Boolean(b.approveImmediately) : undefined,
-          submittedBy: 'OWNER',
-          verificationSource: 'MANUAL_OWNER',
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-          extendSubscription: typeof b.extendSubscription === 'boolean' ? b.extendSubscription : undefined,
-        })
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { payment?: { organizationId: string }; invoice?: { organizationId: string } }) => [resObj.payment?.organizationId || resObj.invoice?.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          recordPaymentTx(db, {
+            invoiceId: typeof b.invoiceId === 'string' && b.invoiceId.trim() ? b.invoiceId.trim() : undefined,
+            organizationId: typeof b.organizationId === 'string' && b.organizationId.trim() ? b.organizationId.trim() : undefined,
+            amount: b.amount !== undefined && b.amount !== '' ? Number(b.amount) : undefined,
+            paymentMode: (String(b.paymentMode || 'UPI').toUpperCase() as ManualPaymentMode),
+            utrOrReference: String(b.utrOrReference || '').trim(),
+            payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
+            paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
+            receiptUrl: typeof b.receiptUrl === 'string' ? b.receiptUrl : undefined,
+            notes: typeof b.notes === 'string' ? b.notes : undefined,
+            status:
+              typeof b.status === 'string' && ['PENDING', 'VERIFIED', 'FAILED', 'REFUNDED', 'REJECTED'].includes(b.status.toUpperCase())
+                ? (b.status.toUpperCase() as SaasPaymentRecord['status'])
+                : undefined,
+            approveImmediately: b.approveImmediately !== undefined ? Boolean(b.approveImmediately) : undefined,
+            submittedBy: 'OWNER',
+            verificationSource: 'MANUAL_OWNER',
+            actor,
+            ip: getClientIp(req),
+            extendSubscription: typeof b.extendSubscription === 'boolean' ? b.extendSubscription : undefined,
+          })
       );
       res.json(out);
     } catch (err) {
@@ -3796,24 +4361,32 @@ export function createSalarRouter(): express.Router {
   router.patch('/owner/billing/payments/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const out = await runSalarTransaction((db) =>
-        updatePaymentStatusTx(db, {
-          paymentId: String(req.params.id || '').trim(),
-          status:
-            typeof b.status === 'string' && ['PENDING', 'VERIFIED', 'FAILED', 'REFUNDED', 'REJECTED'].includes(b.status.toUpperCase())
-              ? (b.status.toUpperCase() as SaasPaymentRecord['status'])
-              : undefined,
-          paymentMode: b.paymentMode ? (String(b.paymentMode).toUpperCase() as ManualPaymentMode) : undefined,
-          utrOrReference: typeof b.utrOrReference === 'string' ? b.utrOrReference : undefined,
-          paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
-          payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
-          amount: b.amount !== undefined && b.amount !== '' ? Number(b.amount) : undefined,
-          notes: typeof b.notes === 'string' ? b.notes : undefined,
-          reason: typeof b.reason === 'string' ? b.reason : undefined,
-          recalculateValidity: typeof b.recalculateValidity === 'boolean' ? b.recalculateValidity : undefined,
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { payment?: { organizationId: string }; invoice?: { organizationId: string } }) => [resObj.payment?.organizationId || resObj.invoice?.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          updatePaymentStatusTx(db, {
+            paymentId: String(req.params.id || '').trim(),
+            status:
+              typeof b.status === 'string' && ['PENDING', 'VERIFIED', 'FAILED', 'REFUNDED', 'REJECTED'].includes(b.status.toUpperCase())
+                ? (b.status.toUpperCase() as SaasPaymentRecord['status'])
+                : undefined,
+            paymentMode: b.paymentMode ? (String(b.paymentMode).toUpperCase() as ManualPaymentMode) : undefined,
+            utrOrReference: typeof b.utrOrReference === 'string' ? b.utrOrReference : undefined,
+            paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
+            payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
+            amount: b.amount !== undefined && b.amount !== '' ? Number(b.amount) : undefined,
+            notes: typeof b.notes === 'string' ? b.notes : undefined,
+            reason: typeof b.reason === 'string' ? b.reason : undefined,
+            recalculateValidity: typeof b.recalculateValidity === 'boolean' ? b.recalculateValidity : undefined,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -3833,14 +4406,22 @@ export function createSalarRouter(): express.Router {
 
   router.post('/owner/billing/payments/:id/approve', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
-      const out = await runSalarTransaction((db) =>
-        updatePaymentStatusTx(db, {
-          paymentId: String(req.params.id || '').trim(),
-          status: 'VERIFIED',
-          reason: typeof req.body?.reason === 'string' ? req.body.reason : 'Verified by Platform Owner',
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { payment?: { organizationId: string }; invoice?: { organizationId: string } }) => [resObj.payment?.organizationId || resObj.invoice?.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          updatePaymentStatusTx(db, {
+            paymentId: String(req.params.id || '').trim(),
+            status: 'VERIFIED',
+            reason: typeof req.body?.reason === 'string' ? req.body.reason : 'Verified by Platform Owner',
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -3850,14 +4431,22 @@ export function createSalarRouter(): express.Router {
 
   router.post('/owner/billing/payments/:id/reject', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
-      const out = await runSalarTransaction((db) =>
-        updatePaymentStatusTx(db, {
-          paymentId: String(req.params.id || '').trim(),
-          status: 'REJECTED',
-          reason: String(req.body?.reason || 'Reference / UTR could not be matched in bank statement.').trim(),
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { payment?: { organizationId: string }; invoice?: { organizationId: string } }) => [resObj.payment?.organizationId || resObj.invoice?.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          updatePaymentStatusTx(db, {
+            paymentId: String(req.params.id || '').trim(),
+            status: 'REJECTED',
+            reason: String(req.body?.reason || 'Reference / UTR could not be matched in bank statement.').trim(),
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -3876,19 +4465,27 @@ export function createSalarRouter(): express.Router {
       if (requestedGateway !== 'MANUAL' && requestedGateway !== 'BANK_TRANSFER') {
         throw new DomainHttpError(400, 'Only Owner Manual Payment Gateway (MANUAL or BANK_TRANSFER) is enabled.');
       }
-      const out = await runSalarTransaction((db) =>
-        recordPaymentTx(db, {
-          invoiceId: String(body.invoiceId || '').trim(),
-          paymentMode: requestedGateway === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI',
-          utrOrReference: gatewayPaymentId,
-          notes: typeof body.notes === 'string' ? body.notes : `Verified (${requestedGateway})`,
-          status: 'VERIFIED',
-          submittedBy: 'OWNER',
-          // Preserve manual vs gateway distinction strictly
-          verificationSource: body.gatewaySignatureVerified === true ? 'GATEWAY_VERIFIED' : 'MANUAL_OWNER',
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { payment?: { organizationId: string }; invoice?: { organizationId: string } }) => [resObj.payment?.organizationId || resObj.invoice?.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          recordPaymentTx(db, {
+            invoiceId: String(body.invoiceId || '').trim(),
+            paymentMode: requestedGateway === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'UPI',
+            utrOrReference: gatewayPaymentId,
+            notes: typeof body.notes === 'string' ? body.notes : `Verified (${requestedGateway})`,
+            status: 'VERIFIED',
+            submittedBy: 'OWNER',
+            // Preserve manual vs gateway distinction strictly
+            verificationSource: body.gatewaySignatureVerified === true ? 'GATEWAY_VERIFIED' : 'MANUAL_OWNER',
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -3898,14 +4495,22 @@ export function createSalarRouter(): express.Router {
 
   router.post('/owner/billing/payments/:id/refund', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
-      const out = await runSalarTransaction((db) =>
-        updatePaymentStatusTx(db, {
-          paymentId: String(req.params.id || '').trim(),
-          status: 'REFUNDED',
-          reason: String(req.body?.reason || 'Refunded by Platform Owner').trim(),
-          actor: req.ownerUsername || 'OWNER',
-          ip: getClientIp(req),
-        })
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { payment?: { organizationId: string }; invoice?: { organizationId: string } }) => [resObj.payment?.organizationId || resObj.invoice?.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          updatePaymentStatusTx(db, {
+            paymentId: String(req.params.id || '').trim(),
+            status: 'REFUNDED',
+            reason: String(req.body?.reason || 'Refunded by Platform Owner').trim(),
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {
@@ -3920,34 +4525,47 @@ export function createSalarRouter(): express.Router {
     res.json({ infrastructure: getRealInfrastructureSnapshot() });
   });
 
-  router.patch('/owner/infrastructure/scaling-policy', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const b = req.body || {};
-    db.scalingPolicy = {
-      ...db.scalingPolicy,
-      minInstances: Number(b.minInstances ?? db.scalingPolicy.minInstances),
-      maxInstances: Number(b.maxInstances ?? db.scalingPolicy.maxInstances),
-      targetCpuPercent: Number(b.targetCpuPercent ?? db.scalingPolicy.targetCpuPercent),
-      targetMemoryPercent: Number(b.targetMemoryPercent ?? db.scalingPolicy.targetMemoryPercent),
-      targetRequestsPerMin: Number(b.targetRequestsPerMin ?? db.scalingPolicy.targetRequestsPerMin),
-      targetQueueDepth: Number(b.targetQueueDepth ?? db.scalingPolicy.targetQueueDepth),
-      autoScalingEnabled: Boolean(b.autoScalingEnabled ?? db.scalingPolicy.autoScalingEnabled),
-      cdnEnabled: Boolean(b.cdnEnabled ?? db.scalingPolicy.cdnEnabled),
-      redisCacheEnabled: Boolean(b.redisCacheEnabled ?? db.scalingPolicy.redisCacheEnabled),
-      updatedAt: new Date().toISOString(),
-    };
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'SCALING_POLICY_UPDATED',
-      resourceType: 'ScalingPolicy',
-      resourceId: 'GLOBAL',
-      ip: getClientIp(req),
-      details: `Scaling targets updated: CPU ${db.scalingPolicy.targetCpuPercent}%, RAM ${db.scalingPolicy.targetMemoryPercent}%, min/max ${db.scalingPolicy.minInstances}/${db.scalingPolicy.maxInstances}.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ scalingPolicy: db.scalingPolicy });
+  router.patch('/owner/infrastructure/scaling-policy', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: 'ALL',
+          configTypes: ['INFRA_DOMAINS_SECURITY'],
+        },
+        (db) => {
+          db.scalingPolicy = {
+            ...db.scalingPolicy,
+            minInstances: Number(b.minInstances ?? db.scalingPolicy.minInstances),
+            maxInstances: Number(b.maxInstances ?? db.scalingPolicy.maxInstances),
+            targetCpuPercent: Number(b.targetCpuPercent ?? db.scalingPolicy.targetCpuPercent),
+            targetMemoryPercent: Number(b.targetMemoryPercent ?? db.scalingPolicy.targetMemoryPercent),
+            targetRequestsPerMin: Number(b.targetRequestsPerMin ?? db.scalingPolicy.targetRequestsPerMin),
+            targetQueueDepth: Number(b.targetQueueDepth ?? db.scalingPolicy.targetQueueDepth),
+            autoScalingEnabled: Boolean(b.autoScalingEnabled ?? db.scalingPolicy.autoScalingEnabled),
+            cdnEnabled: Boolean(b.cdnEnabled ?? db.scalingPolicy.cdnEnabled),
+            redisCacheEnabled: Boolean(b.redisCacheEnabled ?? db.scalingPolicy.redisCacheEnabled),
+            updatedAt: new Date().toISOString(),
+          };
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'SCALING_POLICY_UPDATED',
+            resourceType: 'ScalingPolicy',
+            resourceId: 'GLOBAL',
+            ip: getClientIp(req),
+            details: `Scaling targets updated: CPU ${db.scalingPolicy.targetCpuPercent}%, RAM ${db.scalingPolicy.targetMemoryPercent}%, min/max ${db.scalingPolicy.minInstances}/${db.scalingPolicy.maxInstances}.`,
+            status: 'SUCCESS',
+          });
+          return { scalingPolicy: db.scalingPolicy };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
   router.post('/owner/infrastructure/probe-db', requireOwnerAuth, async (_req: Request, res: Response) => {
@@ -3991,250 +4609,341 @@ export function createSalarRouter(): express.Router {
   // =========================================================================
   // 9. DOMAINS & SSL VERIFICATION (Real DNS + TLS/HTTPS Check)
   // =========================================================================
-  router.post('/owner/domains', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const body = req.body || {};
-    const organizationId = String(body.organizationId || '').trim();
-    const domain = String(body.domain || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
-    const type = (String(body.type || 'CUSTOM_DOMAIN') as 'SUBDOMAIN' | 'CUSTOM_DOMAIN');
+  router.post('/owner/domains', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const body = req.body || {};
+      const organizationId = String(body.organizationId || '').trim();
+      const domain = String(body.domain || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
+      const type = (String(body.type || 'CUSTOM_DOMAIN') as 'SUBDOMAIN' | 'CUSTOM_DOMAIN');
+      const actor = req.ownerUsername || 'OWNER';
 
-    const org = db.organizations.find((o) => o.id === organizationId);
-    if (!org) {
-      res.status(404).json({ error: 'Organization not found.' });
-      return;
-    }
-    if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
-      res.status(400).json({ error: 'Enter a valid domain name (e.g. tests.gurukulclasses.com).' });
-      return;
-    }
-    if (db.tenantDomains.some((d) => d.isActive && d.domain === domain)) {
-      res.status(409).json({ error: `Domain ${domain} is already actively bound to an organization.` });
-      return;
-    }
+      if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
+        throw new DomainHttpError(400, 'Enter a valid domain name (e.g. tests.gurukulclasses.com).');
+      }
 
-    const now = new Date().toISOString();
-    const dom: TenantDomain = {
-      id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-      organizationId: org.id,
-      tenantId: org.tenantId,
-      domain,
-      type,
-      dnsTarget: 'cname.salartech.com',
-      dnsVerified: false,
-      sslStatus: 'PENDING',
-      lastCheckedAt: now,
-      verificationNotes: 'Pending DNS & SSL verification.',
-      isActive: false,
-      createdAt: now,
-    };
-    db.tenantDomains.unshift(dom);
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'DOMAIN_ADDED',
-      resourceType: 'TenantDomain',
-      resourceId: domain,
-      ip: getClientIp(req),
-      details: `Added ${type} ${domain} (inactive until verified) for ${org.instituteName}.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ domain: dom });
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { domain: { organizationId: string } }) => [resObj.domain.organizationId],
+          configTypes: ['ORG_PROFILE', 'INFRA_DOMAINS_SECURITY', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === organizationId);
+          if (!org) {
+            throw new DomainHttpError(404, 'Organization not found.');
+          }
+          if (db.tenantDomains.some((d) => d.isActive && d.domain === domain)) {
+            throw new DomainHttpError(409, `Domain ${domain} is already actively bound to an organization.`);
+          }
+
+          const now = new Date().toISOString();
+          const dom: TenantDomain = {
+            id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+            organizationId: org.id,
+            tenantId: org.tenantId,
+            domain,
+            type,
+            dnsTarget: 'cname.salartech.com',
+            dnsVerified: false,
+            sslStatus: 'PENDING',
+            lastCheckedAt: now,
+            verificationNotes: 'Pending DNS & SSL verification.',
+            isActive: false,
+            createdAt: now,
+          };
+          db.tenantDomains.unshift(dom);
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'DOMAIN_ADDED',
+            resourceType: 'TenantDomain',
+            resourceId: domain,
+            ip: getClientIp(req),
+            details: `Added ${type} ${domain} (inactive until verified) for ${org.instituteName}.`,
+            status: 'SUCCESS',
+          });
+          return { domain: dom };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
   router.post('/owner/domains/:id/verify', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const dom = db.tenantDomains.find((d) => d.id === req.params.id);
-    if (!dom) {
-      res.status(404).json({ error: 'Domain record not found.' });
-      return;
-    }
-    const now = new Date().toISOString();
-
-    const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
-    if (dom.type === 'SUBDOMAIN' && wildcardBase && dom.domain.endsWith(`.${wildcardBase}`)) {
-      dom.dnsVerified = true;
-      dom.sslStatus = 'ACTIVE';
-      dom.sslExpiresAt = addPeriodToIso(now, 'YEARLY');
-      dom.isActive = true;
-      dom.lastCheckedAt = now;
-      dom.verificationNotes = `Platform *.${wildcardBase} wildcard DNS and TLS verified.`;
-      writeSalarDb(db);
-      res.json({ domain: dom });
-      return;
-    }
-
-    let dnsOk = false;
-    let dnsDetail = '';
     try {
-      const cnames = await dns.resolveCname(dom.domain).catch(() => []);
-      const aRecs = await dns.resolve4(dom.domain).catch(() => []);
-      if (cnames.length > 0 || aRecs.length > 0) {
-        dnsOk = true;
-        dnsDetail = cnames.length > 0 ? `CNAME -> ${cnames.join(', ')}` : `A -> ${aRecs.join(', ')}`;
-      } else {
-        dnsDetail = 'No A or CNAME DNS record found.';
+      const domId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const initialDb = readSalarDb();
+      const initialDom = initialDb.tenantDomains.find((d) => d.id === domId);
+      if (!initialDom) {
+        throw new DomainHttpError(404, 'Domain record not found.');
       }
+
+      const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
+      const isWildcardMatch = Boolean(
+        initialDom.type === 'SUBDOMAIN' && wildcardBase && initialDom.domain.endsWith(`.${wildcardBase}`)
+      );
+
+      let dnsOk = isWildcardMatch;
+      let sslOk = isWildcardMatch;
+      let notes = isWildcardMatch
+        ? `Platform *.${wildcardBase} wildcard DNS and TLS verified.`
+        : '';
+
+      if (!isWildcardMatch) {
+        let dnsDetail = '';
+        try {
+          const cnames = await dns.resolveCname(initialDom.domain).catch(() => []);
+          const aRecs = await dns.resolve4(initialDom.domain).catch(() => []);
+          if (cnames.length > 0 || aRecs.length > 0) {
+            dnsOk = true;
+            dnsDetail = cnames.length > 0 ? `CNAME -> ${cnames.join(', ')}` : `A -> ${aRecs.join(', ')}`;
+          } else {
+            dnsDetail = 'No A or CNAME DNS record found.';
+          }
+        } catch (err) {
+          dnsDetail = err instanceof Error ? err.message : 'DNS lookup failed.';
+        }
+
+        let sslDetail = '';
+        if (dnsOk) {
+          try {
+            const resp = await fetch(`https://${initialDom.domain}`, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
+            sslOk = resp.status > 0;
+            sslDetail = `HTTPS TLS responded (${resp.status}).`;
+          } catch (err) {
+            sslDetail = err instanceof Error ? `HTTPS check failed: ${err.message}` : 'TLS handshake failed.';
+          }
+        }
+        notes = `${dnsDetail} ${sslDetail}`.trim();
+      }
+
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { domain: { organizationId: string } }) => [resObj.domain.organizationId],
+          configTypes: ['ORG_PROFILE', 'INFRA_DOMAINS_SECURITY', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const dom = db.tenantDomains.find((d) => d.id === domId);
+          if (!dom) {
+            throw new DomainHttpError(404, 'Domain record not found.');
+          }
+          const now = new Date().toISOString();
+          dom.dnsVerified = dnsOk;
+          dom.sslStatus = dnsOk && sslOk ? 'ACTIVE' : isWildcardMatch ? 'ACTIVE' : 'FAILED';
+          dom.isActive = dnsOk && sslOk;
+          dom.lastCheckedAt = now;
+          if (dom.isActive) dom.sslExpiresAt = addPeriodToIso(now, 'YEARLY');
+          dom.verificationNotes = notes;
+
+          if (!isWildcardMatch) {
+            appendAuditLog(db, {
+              actor,
+              actorType: 'OWNER',
+              action: dom.isActive ? 'DOMAIN_VERIFIED_ACTIVE' : 'DOMAIN_VERIFICATION_FAILED',
+              resourceType: 'TenantDomain',
+              resourceId: dom.domain,
+              ip: getClientIp(req),
+              details: dom.verificationNotes,
+              status: dom.isActive ? 'SUCCESS' : 'FAILED',
+            });
+          }
+          return { domain: dom };
+        }
+      );
+
+      res.json(out);
     } catch (err) {
-      dnsDetail = err instanceof Error ? err.message : 'DNS lookup failed.';
+      sendRouteError(res, err);
     }
-
-    let sslOk = false;
-    let sslDetail = '';
-    if (dnsOk) {
-      try {
-        const resp = await fetch(`https://${dom.domain}`, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
-        sslOk = resp.status > 0;
-        sslDetail = `HTTPS TLS responded (${resp.status}).`;
-      } catch (err) {
-        sslDetail = err instanceof Error ? `HTTPS check failed: ${err.message}` : 'TLS handshake failed.';
-      }
-    }
-
-    dom.dnsVerified = dnsOk;
-    dom.sslStatus = dnsOk && sslOk ? 'ACTIVE' : 'FAILED';
-    dom.isActive = dnsOk && sslOk;
-    dom.lastCheckedAt = now;
-    if (dom.isActive) dom.sslExpiresAt = addPeriodToIso(now, 'YEARLY');
-    dom.verificationNotes = `${dnsDetail} ${sslDetail}`.trim();
-
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: dom.isActive ? 'DOMAIN_VERIFIED_ACTIVE' : 'DOMAIN_VERIFICATION_FAILED',
-      resourceType: 'TenantDomain',
-      resourceId: dom.domain,
-      ip: getClientIp(req),
-      details: dom.verificationNotes,
-      status: dom.isActive ? 'SUCCESS' : 'FAILED',
-    });
-    writeSalarDb(db);
-    res.json({ domain: dom });
   });
 
-  router.delete('/owner/domains/:id', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const idx = db.tenantDomains.findIndex((d) => d.id === req.params.id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Domain not found.' });
-      return;
+  router.delete('/owner/domains/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const domId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { removedOrgId: string }) => [resObj.removedOrgId],
+          configTypes: ['ORG_PROFILE', 'INFRA_DOMAINS_SECURITY', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const idx = db.tenantDomains.findIndex((d) => d.id === domId);
+          if (idx === -1) {
+            throw new DomainHttpError(404, 'Domain not found.');
+          }
+          const [removed] = db.tenantDomains.splice(idx, 1);
+          const org = db.organizations.find((o) => o.id === removed.organizationId);
+          if (org && org.customDomain === removed.domain) {
+            org.customDomain = '';
+            org.updatedAt = new Date().toISOString();
+          }
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'DOMAIN_UNBOUND',
+            resourceType: 'TenantDomain',
+            resourceId: removed.domain,
+            ip: getClientIp(req),
+            details: `Removed domain binding ${removed.domain}.`,
+            status: 'SUCCESS',
+          });
+          return { removedOrgId: removed.organizationId };
+        }
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    const [removed] = db.tenantDomains.splice(idx, 1);
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'DOMAIN_UNBOUND',
-      resourceType: 'TenantDomain',
-      resourceId: removed.domain,
-      ip: getClientIp(req),
-      details: `Removed domain binding ${removed.domain}.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ ok: true });
   });
 
-  router.post('/owner/domains/:id/transfer', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const dom = db.tenantDomains.find((d) => d.id === req.params.id);
-    if (!dom) {
-      res.status(404).json({ error: 'Domain not found.' });
-      return;
-    }
-    const targetOrgId = String(req.body?.targetOrganizationId || '').trim();
-    const targetOrg = db.organizations.find((o) => o.id === targetOrgId && o.status !== 'ARCHIVED');
-    if (!targetOrg) {
-      res.status(404).json({ error: 'Target active client organization not found.' });
-      return;
-    }
-    if (targetOrg.id === dom.organizationId) {
-      res.status(400).json({ error: 'Domain is already bound to this organization.' });
-      return;
-    }
+  router.post('/owner/domains/:id/transfer', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const domId = String(req.params.id || '').trim();
+      const targetOrgId = String(req.body?.targetOrganizationId || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
 
-    const oldOrgId = dom.organizationId;
-    const now = new Date().toISOString();
-    dom.organizationId = targetOrg.id;
-    dom.tenantId = targetOrg.tenantId;
-    dom.redirectToDomain = undefined;
-    dom.lastCheckedAt = now;
-    if (dom.type === 'CUSTOM_DOMAIN') {
-      targetOrg.customDomain = dom.domain;
-    } else {
-      targetOrg.subdomain = dom.domain;
-    }
-    targetOrg.updatedAt = now;
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { oldOrgId: string; domain: { organizationId: string } }) => [resObj.oldOrgId, resObj.domain.organizationId],
+          configTypes: ['ORG_PROFILE', 'INFRA_DOMAINS_SECURITY', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const dom = db.tenantDomains.find((d) => d.id === domId);
+          if (!dom) {
+            throw new DomainHttpError(404, 'Domain not found.');
+          }
+          const targetOrg = db.organizations.find((o) => o.id === targetOrgId && o.status !== 'ARCHIVED');
+          if (!targetOrg) {
+            throw new DomainHttpError(404, 'Target active client organization not found.');
+          }
+          if (targetOrg.id === dom.organizationId) {
+            throw new DomainHttpError(400, 'Domain is already bound to this organization.');
+          }
 
-    const oldOrg = db.organizations.find((o) => o.id === oldOrgId);
-    if (oldOrg) {
-      if (oldOrg.customDomain === dom.domain) oldOrg.customDomain = '';
-      oldOrg.updatedAt = now;
-    }
+          const oldOrgId = dom.organizationId;
+          const now = new Date().toISOString();
+          dom.organizationId = targetOrg.id;
+          dom.tenantId = targetOrg.tenantId;
+          dom.redirectToDomain = undefined;
+          dom.lastCheckedAt = now;
+          if (dom.type === 'CUSTOM_DOMAIN') {
+            targetOrg.customDomain = dom.domain;
+          } else {
+            targetOrg.subdomain = dom.domain;
+          }
+          targetOrg.updatedAt = now;
 
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'DOMAIN_TRANSFERRED',
-      resourceType: 'TenantDomain',
-      resourceId: dom.domain,
-      ip: getClientIp(req),
-      details: `Transferred domain ${dom.domain} from ${oldOrgId} to ${targetOrg.id} (${targetOrg.instituteName}).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ domain: dom });
+          const oldOrg = db.organizations.find((o) => o.id === oldOrgId);
+          if (oldOrg) {
+            if (oldOrg.customDomain === dom.domain) oldOrg.customDomain = '';
+            oldOrg.updatedAt = now;
+          }
+
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'DOMAIN_TRANSFERRED',
+            resourceType: 'TenantDomain',
+            resourceId: dom.domain,
+            ip: getClientIp(req),
+            details: `Transferred domain ${dom.domain} from ${oldOrgId} to ${targetOrg.id} (${targetOrg.instituteName}).`,
+            status: 'SUCCESS',
+          });
+          return { domain: dom, oldOrgId };
+        }
+      );
+      res.json({ domain: out.domain });
+    } catch (err) {
+      sendRouteError(res, err);
+    }
   });
 
   // =========================================================================
   // 10. BACKUP & RECOVERY CENTER
   // =========================================================================
-  router.post('/owner/backups', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const scope = (String(req.body?.scope || 'FULL_PLATFORM') as 'FULL_PLATFORM' | 'TENANT' | 'STORAGE');
-    const organizationId = typeof req.body?.organizationId === 'string' ? req.body.organizationId : undefined;
-    const job = createBackupArchive(db, {
-      scope,
-      organizationId,
-      actor: req.ownerUsername || 'OWNER',
-    });
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'BACKUP_CREATED',
-      resourceType: 'BackupJob',
-      resourceId: job.archiveName,
-      ip: getClientIp(req),
-      details: `Created ${scope} backup (${job.sizeBytes} bytes, SHA-256 ${job.sha256Checksum.slice(0, 12)}...).`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ backup: job });
-  });
-
-  router.post('/owner/backups/:id/verify', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const job = db.backupJobs.find((b) => b.id === req.params.id);
-    if (!job) {
-      res.status(404).json({ error: 'Backup job not found.' });
-      return;
+  router.post('/owner/backups', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const scope = (String(req.body?.scope || 'FULL_PLATFORM') as 'FULL_PLATFORM' | 'TENANT' | 'STORAGE');
+      const organizationId = typeof req.body?.organizationId === 'string' ? req.body.organizationId : undefined;
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { backup: { organizationId?: string } }) => (resObj.backup.organizationId ? [resObj.backup.organizationId] : []),
+          configTypes: ['INFRA_DOMAINS_SECURITY'],
+        },
+        (db) => {
+          const job = createBackupArchive(db, {
+            scope,
+            organizationId,
+            actor,
+          });
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'BACKUP_CREATED',
+            resourceType: 'BackupJob',
+            resourceId: job.archiveName,
+            ip: getClientIp(req),
+            details: `Created ${scope} backup (${job.sizeBytes} bytes, SHA-256 ${job.sha256Checksum.slice(0, 12)}...).`,
+            status: 'SUCCESS',
+          });
+          return { backup: job };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    const check = verifyAndReadBackupFile(job);
-    job.status = check.valid ? 'VERIFIED' : 'FAILED';
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'BACKUP_VERIFIED',
-      resourceType: 'BackupJob',
-      resourceId: job.archiveName,
-      ip: getClientIp(req),
-      details: check.valid ? 'SHA-256 & archive readability verified.' : (check.error || 'Verification failed'),
-      status: check.valid ? 'SUCCESS' : 'FAILED',
-    });
-    writeSalarDb(db);
-    res.json({ backup: job, valid: check.valid, error: check.error });
   });
 
-  router.get('/owner/backups/:id/download', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
+  router.post('/owner/backups/:id/verify', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const jobId = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { backup: { organizationId?: string } }) => (resObj.backup.organizationId ? [resObj.backup.organizationId] : []),
+          configTypes: ['INFRA_DOMAINS_SECURITY'],
+        },
+        (db) => {
+          const job = db.backupJobs.find((b) => b.id === jobId);
+          if (!job) {
+            throw new DomainHttpError(404, 'Backup job not found.');
+          }
+          const check = verifyAndReadBackupFile(job);
+          job.status = check.valid ? 'VERIFIED' : 'FAILED';
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'BACKUP_VERIFIED',
+            resourceType: 'BackupJob',
+            resourceId: job.archiveName,
+            ip: getClientIp(req),
+            details: check.valid ? 'SHA-256 & archive readability verified.' : (check.error || 'Verification failed'),
+            status: check.valid ? 'SUCCESS' : 'FAILED',
+          });
+          return { backup: job, valid: check.valid, error: check.error };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  router.get('/owner/backups/:id/download', requireOwnerAuth, (req: Request, res: Response) => {
     const db = readSalarDb();
     const job = db.backupJobs.find((b) => b.id === req.params.id);
     if (!job) {
@@ -4252,202 +4961,243 @@ export function createSalarRouter(): express.Router {
     fs.createReadStream(target).pipe(res);
   });
 
-  router.post('/owner/backups/:id/restore', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const job = db.backupJobs.find((b) => b.id === req.params.id);
-    if (!job) {
-      res.status(404).json({ error: 'Backup job not found.' });
-      return;
+  router.post('/owner/backups/:id/restore', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const jobId = String(req.params.id || '').trim();
+      const dryRun = Boolean(req.body?.dryRun);
+      const actor = req.ownerUsername || 'OWNER';
+
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { restoreJob?: { targetOrganizationId?: string } }) =>
+            resObj.restoreJob?.targetOrganizationId ? [resObj.restoreJob.targetOrganizationId] : [],
+          configTypes: ALL_ORG_CONFIG_TYPES,
+          syncRootInstitute: true,
+        },
+        (db) => {
+          const job = db.backupJobs.find((b) => b.id === jobId);
+          if (!job) {
+            throw new DomainHttpError(404, 'Backup job not found.');
+          }
+          const check = verifyAndReadBackupFile(job);
+          const now = new Date().toISOString();
+
+          if (!check.valid) {
+            db.restoreJobs.unshift({
+              id: `rst-${crypto.randomBytes(4).toString('hex')}`,
+              backupJobId: job.id,
+              targetOrganizationId: job.organizationId,
+              targetTenantId: job.tenantId,
+              dryRun,
+              status: 'FAILED',
+              notes: check.error || 'Verification failed before restore.',
+              restoredBy: actor,
+              createdAt: now,
+            });
+            throw new DomainHttpError(400, check.error || 'Backup verification failed.');
+          }
+
+          const rJob = {
+            id: `rst-${crypto.randomBytes(4).toString('hex')}`,
+            backupJobId: job.id,
+            targetOrganizationId: job.organizationId,
+            targetTenantId: job.tenantId,
+            dryRun,
+            status: 'COMPLETED' as const,
+            notes: dryRun
+              ? `Dry-run integrity & decryption verified for ${job.archiveName}. No live records modified.`
+              : `Verified and restored snapshot ${job.archiveName}.`,
+            restoredBy: actor,
+            createdAt: now,
+          };
+
+          if (!dryRun && job.scope === 'TENANT' && job.organizationId) {
+            const snap = check.decryptedJson as { organization?: Organization; tenant?: typeof db.tenants[0] };
+            if (snap?.organization) {
+              const idx = db.organizations.findIndex((o) => o.id === job.organizationId);
+              const restoredOrg: Organization = { ...snap.organization, updatedAt: now };
+              if (idx >= 0) db.organizations[idx] = restoredOrg;
+              else db.organizations.unshift(restoredOrg);
+              if (restoredOrg.id !== 'SALAR-ORG-00001') {
+                syncOrganizationToTenantSettings(restoredOrg);
+              }
+            }
+            if (snap?.tenant) {
+              const tIdx = db.tenants.findIndex((t) => t.id === snap.tenant!.id);
+              if (tIdx >= 0) db.tenants[tIdx] = { ...snap.tenant, updatedAt: now };
+              else db.tenants.unshift(snap.tenant);
+            }
+          }
+
+          db.restoreJobs.unshift(rJob);
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: dryRun ? 'BACKUP_RESTORE_DRY_RUN' : 'BACKUP_RESTORED',
+            resourceType: 'RestoreJob',
+            resourceId: rJob.id,
+            ip: getClientIp(req),
+            details: rJob.notes,
+            status: 'SUCCESS',
+          });
+          return { restoreJob: rJob };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    const dryRun = Boolean(req.body?.dryRun);
-    const check = verifyAndReadBackupFile(job);
-    const now = new Date().toISOString();
-
-    if (!check.valid) {
-      db.restoreJobs.unshift({
-        id: `rst-${crypto.randomBytes(4).toString('hex')}`,
-        backupJobId: job.id,
-        targetOrganizationId: job.organizationId,
-        targetTenantId: job.tenantId,
-        dryRun,
-        status: 'FAILED',
-        notes: check.error || 'Verification failed before restore.',
-        restoredBy: req.ownerUsername || 'OWNER',
-        createdAt: now,
-      });
-      writeSalarDb(db);
-      res.status(400).json({ error: check.error || 'Backup verification failed.' });
-      return;
-    }
-
-    const rJob = {
-      id: `rst-${crypto.randomBytes(4).toString('hex')}`,
-      backupJobId: job.id,
-      targetOrganizationId: job.organizationId,
-      targetTenantId: job.tenantId,
-      dryRun,
-      status: 'COMPLETED' as const,
-      notes: dryRun
-        ? `Dry-run integrity & decryption verified for ${job.archiveName}. No live records modified.`
-        : `Verified and restored snapshot ${job.archiveName}.`,
-      restoredBy: req.ownerUsername || 'OWNER',
-      createdAt: now,
-    };
-
-    if (!dryRun && job.scope === 'TENANT' && job.organizationId) {
-      const snap = check.decryptedJson as { organization?: Organization; tenant?: typeof db.tenants[0] };
-      if (snap?.organization) {
-        const idx = db.organizations.findIndex((o) => o.id === job.organizationId);
-        if (idx >= 0) db.organizations[idx] = { ...snap.organization, updatedAt: now };
-        else db.organizations.unshift(snap.organization);
-      }
-      if (snap?.tenant) {
-        const tIdx = db.tenants.findIndex((t) => t.id === snap.tenant!.id);
-        if (tIdx >= 0) db.tenants[tIdx] = { ...snap.tenant, updatedAt: now };
-        else db.tenants.unshift(snap.tenant);
-      }
-    }
-
-    db.restoreJobs.unshift(rJob);
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: dryRun ? 'BACKUP_RESTORE_DRY_RUN' : 'BACKUP_RESTORED',
-      resourceType: 'RestoreJob',
-      resourceId: rJob.id,
-      ip: getClientIp(req),
-      details: rJob.notes,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ restoreJob: rJob });
   });
 
   // =========================================================================
   // 11. SECURITY CENTER, MFA, SESSIONS & SETTINGS
   // =========================================================================
-  router.post('/owner/security/mfa/setup', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const secret = generateTotpSecret();
-    const owner = db.ownerUsers[0];
-    if (!owner) {
-      res.status(400).json({ error: 'TOTP MFA setup requires a claimed DB Owner account.' });
-      return;
+  router.post('/owner/security/mfa/setup', requireOwnerAuth, async (_req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const out = await runSalarTransaction((db) => {
+        const secret = generateTotpSecret();
+        const owner = db.ownerUsers[0];
+        if (!owner) {
+          throw new DomainHttpError(400, 'TOTP MFA setup requires a claimed DB Owner account.');
+        }
+        owner.mfaSecret = secret;
+        owner.updatedAt = new Date().toISOString();
+        const otpauthUrl = `otpauth://totp/SALARTech:${encodeURIComponent(owner.username)}?secret=${secret}&issuer=SALARTech`;
+        return { secret, otpauthUrl };
+      });
+      await flushCloudWrites();
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    owner.mfaSecret = secret;
-    owner.updatedAt = new Date().toISOString();
-    writeSalarDb(db);
-    const otpauthUrl = `otpauth://totp/SALARTech:${encodeURIComponent(owner.username)}?secret=${secret}&issuer=SALARTech`;
-    res.json({ secret, otpauthUrl });
   });
 
-  router.post('/owner/security/mfa/enable', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const owner = db.ownerUsers[0];
-    if (!owner || !owner.mfaSecret) {
-      res.status(400).json({ error: 'Generate an MFA secret first.' });
-      return;
+  router.post('/owner/security/mfa/enable', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const code = String(req.body?.code || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      await runSalarTransaction((db) => {
+        const owner = db.ownerUsers[0];
+        if (!owner || !owner.mfaSecret) {
+          throw new DomainHttpError(400, 'Generate an MFA secret first.');
+        }
+        if (!verifyTotpCode(owner.mfaSecret, code)) {
+          throw new DomainHttpError(400, 'Invalid 6-digit authenticator code.');
+        }
+        owner.mfaEnabled = true;
+        owner.updatedAt = new Date().toISOString();
+        appendAuditLog(db, {
+          actor,
+          actorType: 'OWNER',
+          action: 'OWNER_MFA_ENABLED',
+          resourceType: 'OwnerUser',
+          resourceId: owner.id,
+          ip: getClientIp(req),
+          details: 'Enabled RFC-6238 TOTP 2FA on Platform Owner account.',
+          status: 'SUCCESS',
+        });
+      });
+      await flushCloudWrites();
+      res.json({ mfaEnabled: true });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    const code = String(req.body?.code || '').trim();
-    if (!verifyTotpCode(owner.mfaSecret, code)) {
-      res.status(400).json({ error: 'Invalid 6-digit authenticator code.' });
-      return;
-    }
-    owner.mfaEnabled = true;
-    owner.updatedAt = new Date().toISOString();
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'OWNER_MFA_ENABLED',
-      resourceType: 'OwnerUser',
-      resourceId: owner.id,
-      ip: getClientIp(req),
-      details: 'Enabled RFC-6238 TOTP 2FA on Platform Owner account.',
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ mfaEnabled: true });
   });
 
-  router.post('/owner/security/mfa/disable', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const owner = db.ownerUsers[0];
-    if (!owner) {
-      res.status(400).json({ error: 'Owner account not found.' });
-      return;
+  router.post('/owner/security/mfa/disable', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const actor = req.ownerUsername || 'OWNER';
+      await runSalarTransaction((db) => {
+        const owner = db.ownerUsers[0];
+        if (!owner) {
+          throw new DomainHttpError(400, 'Owner account not found.');
+        }
+        owner.mfaEnabled = false;
+        owner.mfaSecret = undefined;
+        owner.updatedAt = new Date().toISOString();
+        appendAuditLog(db, {
+          actor,
+          actorType: 'OWNER',
+          action: 'OWNER_MFA_DISABLED',
+          resourceType: 'OwnerUser',
+          resourceId: owner.id,
+          ip: getClientIp(req),
+          details: 'Disabled TOTP 2FA on Platform Owner account.',
+          status: 'SUCCESS',
+        });
+      });
+      await flushCloudWrites();
+      res.json({ mfaEnabled: false });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    owner.mfaEnabled = false;
-    owner.mfaSecret = undefined;
-    owner.updatedAt = new Date().toISOString();
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'OWNER_MFA_DISABLED',
-      resourceType: 'OwnerUser',
-      resourceId: owner.id,
-      ip: getClientIp(req),
-      details: 'Disabled TOTP 2FA on Platform Owner account.',
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ mfaEnabled: false });
   });
 
-  router.post('/owner/security/password', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const owner = db.ownerUsers[0];
-    if (!owner) {
-      res.status(400).json({ error: 'Environment-configured Owner password must be updated in Environment Secrets.' });
-      return;
+  router.post('/owner/security/password', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const currentPassword = String(req.body?.currentPassword || '');
+      const newPassword = String(req.body?.newPassword || '');
+      const actor = req.ownerUsername || 'OWNER';
+      await runSalarTransaction((db) => {
+        const owner = db.ownerUsers[0];
+        if (!owner) {
+          throw new DomainHttpError(400, 'Environment-configured Owner password must be updated in Environment Secrets.');
+        }
+        if (!verifyPasswordScrypt(currentPassword, owner.salt, owner.passwordHash)) {
+          throw new DomainHttpError(401, 'Current password is incorrect.');
+        }
+        if (newPassword.length < 8) {
+          throw new DomainHttpError(400, 'New password must be at least 8 characters.');
+        }
+        const { salt, hash } = hashPasswordScrypt(newPassword);
+        owner.salt = salt;
+        owner.passwordHash = hash;
+        owner.updatedAt = new Date().toISOString();
+        appendAuditLog(db, {
+          actor,
+          actorType: 'OWNER',
+          action: 'OWNER_PASSWORD_CHANGED',
+          resourceType: 'OwnerUser',
+          resourceId: owner.id,
+          ip: getClientIp(req),
+          details: 'Updated Platform Owner scrypt password hash.',
+          status: 'SUCCESS',
+        });
+      });
+      await flushCloudWrites();
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    const currentPassword = String(req.body?.currentPassword || '');
-    const newPassword = String(req.body?.newPassword || '');
-    if (!verifyPasswordScrypt(currentPassword, owner.salt, owner.passwordHash)) {
-      res.status(401).json({ error: 'Current password is incorrect.' });
-      return;
-    }
-    if (newPassword.length < 8) {
-      res.status(400).json({ error: 'New password must be at least 8 characters.' });
-      return;
-    }
-    const { salt, hash } = hashPasswordScrypt(newPassword);
-    owner.salt = salt;
-    owner.passwordHash = hash;
-    owner.updatedAt = new Date().toISOString();
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'OWNER_PASSWORD_CHANGED',
-      resourceType: 'OwnerUser',
-      resourceId: owner.id,
-      ip: getClientIp(req),
-      details: 'Updated Platform Owner scrypt password hash.',
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ ok: true });
   });
 
-  router.post('/owner/security/sessions/:id/revoke', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const s = db.ownerSessions.find((item) => item.id === req.params.id);
-    if (!s) {
-      res.status(404).json({ error: 'Session not found.' });
-      return;
+  router.post('/owner/security/sessions/:id/revoke', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const sid = String(req.params.id || '').trim();
+      const actor = req.ownerUsername || 'OWNER';
+      await runSalarTransaction((db) => {
+        const s = db.ownerSessions.find((item) => item.id === sid);
+        if (!s) {
+          throw new DomainHttpError(404, 'Session not found.');
+        }
+        s.revokedAt = new Date().toISOString();
+        appendAuditLog(db, {
+          actor,
+          actorType: 'OWNER',
+          action: 'OWNER_SESSION_REVOKED',
+          resourceType: 'OwnerSession',
+          resourceId: s.id,
+          ip: getClientIp(req),
+          details: `Revoked Owner session from IP ${s.ip}.`,
+          status: 'SUCCESS',
+        });
+      });
+      await flushCloudWrites();
+      res.json({ ok: true });
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    s.revokedAt = new Date().toISOString();
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'OWNER_SESSION_REVOKED',
-      resourceType: 'OwnerSession',
-      resourceId: s.id,
-      ip: getClientIp(req),
-      details: `Revoked Owner session from IP ${s.ip}.`,
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ ok: true });
   });
 
   router.post('/owner/notifications/:id/read', requireOwnerAuth, async (req: Request, res: Response) => {
@@ -4505,35 +5255,43 @@ export function createSalarRouter(): express.Router {
   router.patch('/owner/support-tickets/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const b = req.body || {};
-      const ticket = await runSalarTransaction((db) => {
-        const t = db.supportTickets.find((item) => item.id === req.params.id);
-        if (!t) throw new DomainHttpError(404, 'Support ticket not found.');
-        const now = new Date().toISOString();
-        if (typeof b.status === 'string' && ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'].includes(b.status)) {
-          t.status = b.status as SupportTicket['status'];
-          if (t.status === 'RESOLVED' || t.status === 'CLOSED') {
-            t.resolvedAt = now;
+      const actor = req.ownerUsername || 'OWNER';
+      const ticket = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (t: { organizationId: string }) => [t.organizationId],
+          configTypes: ['SUPPORT_TICKETS'],
+        },
+        (db) => {
+          const t = db.supportTickets.find((item) => item.id === req.params.id);
+          if (!t) throw new DomainHttpError(404, 'Support ticket not found.');
+          const now = new Date().toISOString();
+          if (typeof b.status === 'string' && ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'].includes(b.status)) {
+            t.status = b.status as SupportTicket['status'];
+            if (t.status === 'RESOLVED' || t.status === 'CLOSED') {
+              t.resolvedAt = now;
+            }
           }
+          if (typeof b.priority === 'string' && ['LOW', 'MEDIUM', 'HIGH', 'URGENT'].includes(b.priority)) {
+            t.priority = b.priority as SupportTicket['priority'];
+          }
+          if (typeof b.ownerReply === 'string') {
+            t.ownerReply = b.ownerReply.trim();
+          }
+          t.updatedAt = now;
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'SUPPORT_TICKET_UPDATED',
+            resourceType: 'SupportTicket',
+            resourceId: t.id,
+            ip: getClientIp(req),
+            details: `Ticket "${t.subject}" (${t.organizationName}) updated to ${t.status}.`,
+            status: 'SUCCESS',
+          });
+          return t;
         }
-        if (typeof b.priority === 'string' && ['LOW', 'MEDIUM', 'HIGH', 'URGENT'].includes(b.priority)) {
-          t.priority = b.priority as SupportTicket['priority'];
-        }
-        if (typeof b.ownerReply === 'string') {
-          t.ownerReply = b.ownerReply.trim();
-        }
-        t.updatedAt = now;
-        appendAuditLog(db, {
-          actor: req.ownerUsername || 'OWNER',
-          actorType: 'OWNER',
-          action: 'SUPPORT_TICKET_UPDATED',
-          resourceType: 'SupportTicket',
-          resourceId: t.id,
-          ip: getClientIp(req),
-          details: `Ticket "${t.subject}" (${t.organizationName}) updated to ${t.status}.`,
-          status: 'SUCCESS',
-        });
-        return t;
-      });
+      );
       res.json({ supportTicket: ticket });
     } catch (err) {
       sendRouteError(res, err);
@@ -4564,67 +5322,98 @@ export function createSalarRouter(): express.Router {
       if (nextStatus !== 'ACTIVE' && nextStatus !== 'SUSPENDED' && nextStatus !== 'REVOKED') {
         throw new DomainHttpError(400, 'Status must be ACTIVE, SUSPENDED, or REVOKED.');
       }
-      const user = await runSalarTransaction((db) => {
-        const u = db.organizationUsers.find((item) => item.id === req.params.id);
-        if (!u) throw new DomainHttpError(404, 'Organization user not found.');
-        u.status = nextStatus as 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
-        appendAuditLog(db, {
-          actor: req.ownerUsername || 'OWNER',
-          actorType: 'OWNER',
-          action: nextStatus === 'ACTIVE' ? 'CLIENT_USER_ACTIVATED' : `CLIENT_USER_${nextStatus}`,
-          resourceType: 'OrganizationUser',
-          resourceId: u.id,
-          ip: getClientIp(req),
-          details: `${u.email} (${u.organizationId}) access set to ${nextStatus}.`,
-          status: 'SUCCESS',
-        });
-        return u;
-      });
+      const actor = req.ownerUsername || 'OWNER';
+      const user = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (u: { organizationId: string }) => [u.organizationId],
+          configTypes: ['ACCESS_USERS'],
+        },
+        (db) => {
+          const u = db.organizationUsers.find((item) => item.id === req.params.id);
+          if (!u) throw new DomainHttpError(404, 'Organization user not found.');
+          u.status = nextStatus as 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: nextStatus === 'ACTIVE' ? 'CLIENT_USER_ACTIVATED' : `CLIENT_USER_${nextStatus}`,
+            resourceType: 'OrganizationUser',
+            resourceId: u.id,
+            ip: getClientIp(req),
+            details: `${u.email} (${u.organizationId}) access set to ${nextStatus}.`,
+            status: 'SUCCESS',
+          });
+          return u;
+        }
+      );
       res.json({ organizationUser: user });
     } catch (err) {
       sendRouteError(res, err);
     }
   });
 
-  router.patch('/owner/settings', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
-    const db = readSalarDb();
-    const b = req.body || {};
-    db.systemSettings = {
-      ...db.systemSettings,
-      platformName: String(b.platformName ?? db.systemSettings.platformName),
-      ownerDisplayName: String(b.ownerDisplayName ?? db.systemSettings.ownerDisplayName),
-      ownerEmail: String(b.ownerEmail ?? db.systemSettings.ownerEmail),
-      supportEmail: String(b.supportEmail ?? db.systemSettings.supportEmail),
-      gstNumber: String(b.gstNumber ?? db.systemSettings.gstNumber),
-      defaultGstPercent: Number(b.defaultGstPercent ?? db.systemSettings.defaultGstPercent),
-      rpoTargetMinutes: Number(b.rpoTargetMinutes ?? db.systemSettings.rpoTargetMinutes),
-      rtoTargetMinutes: Number(b.rtoTargetMinutes ?? db.systemSettings.rtoTargetMinutes),
-      retentionDays: Number(b.retentionDays ?? db.systemSettings.retentionDays),
-      rateLimitMaxAttempts: Number(b.rateLimitMaxAttempts ?? db.systemSettings.rateLimitMaxAttempts),
-      rateLimitWindowMinutes: Number(b.rateLimitWindowMinutes ?? db.systemSettings.rateLimitWindowMinutes),
-      sessionTimeoutHours: Number(b.sessionTimeoutHours ?? db.systemSettings.sessionTimeoutHours),
-      enforceMfaForSensitiveActions: Boolean(b.enforceMfaForSensitiveActions ?? db.systemSettings.enforceMfaForSensitiveActions),
-      backupEncryptionEnabled: Boolean(b.backupEncryptionEnabled ?? db.systemSettings.backupEncryptionEnabled),
-      activePaymentGateway:
-        b.activePaymentGateway === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'MANUAL',
-      updatedAt: new Date().toISOString(),
-    };
-    if (db.ownerUsers[0]) {
-      db.ownerUsers[0].displayName = db.systemSettings.ownerDisplayName;
-      db.ownerUsers[0].email = db.systemSettings.ownerEmail;
+  router.patch('/owner/settings', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: 'ALL',
+          configTypes: [
+            'PORTAL_SETTINGS',
+            'BILLING_INVOICES',
+            'PLAN_PRICING',
+            'PAYMENT_GATEWAY',
+            'INFRA_DOMAINS_SECURITY',
+          ],
+        },
+        (db) => {
+          db.systemSettings = {
+            ...db.systemSettings,
+            platformName: String(b.platformName ?? db.systemSettings.platformName),
+            ownerDisplayName: String(b.ownerDisplayName ?? db.systemSettings.ownerDisplayName),
+            ownerEmail: String(b.ownerEmail ?? db.systemSettings.ownerEmail),
+            supportEmail: String(b.supportEmail ?? db.systemSettings.supportEmail),
+            gstNumber: String(b.gstNumber ?? db.systemSettings.gstNumber),
+            defaultGstPercent: Number(b.defaultGstPercent ?? db.systemSettings.defaultGstPercent),
+            rpoTargetMinutes: Number(b.rpoTargetMinutes ?? db.systemSettings.rpoTargetMinutes),
+            rtoTargetMinutes: Number(b.rtoTargetMinutes ?? db.systemSettings.rtoTargetMinutes),
+            retentionDays: Number(b.retentionDays ?? db.systemSettings.retentionDays),
+            rateLimitMaxAttempts: Number(b.rateLimitMaxAttempts ?? db.systemSettings.rateLimitMaxAttempts),
+            rateLimitWindowMinutes: Number(b.rateLimitWindowMinutes ?? db.systemSettings.rateLimitWindowMinutes),
+            sessionTimeoutHours: Number(b.sessionTimeoutHours ?? db.systemSettings.sessionTimeoutHours),
+            enforceMfaForSensitiveActions: Boolean(
+              b.enforceMfaForSensitiveActions ?? db.systemSettings.enforceMfaForSensitiveActions
+            ),
+            backupEncryptionEnabled: Boolean(
+              b.backupEncryptionEnabled ?? db.systemSettings.backupEncryptionEnabled
+            ),
+            activePaymentGateway:
+              b.activePaymentGateway === 'BANK_TRANSFER' ? 'BANK_TRANSFER' : 'MANUAL',
+            updatedAt: new Date().toISOString(),
+          };
+          if (db.ownerUsers[0]) {
+            db.ownerUsers[0].displayName = db.systemSettings.ownerDisplayName;
+            db.ownerUsers[0].email = db.systemSettings.ownerEmail;
+          }
+          appendAuditLog(db, {
+            actor,
+            actorType: 'OWNER',
+            action: 'SYSTEM_SETTINGS_UPDATED',
+            resourceType: 'SystemSettings',
+            resourceId: 'PLATFORM',
+            ip: getClientIp(req),
+            details: 'Updated platform governance, billing, RPO/RTO & rate-limit settings.',
+            status: 'SUCCESS',
+          });
+          return { systemSettings: db.systemSettings };
+        }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
     }
-    appendAuditLog(db, {
-      actor: req.ownerUsername || 'OWNER',
-      actorType: 'OWNER',
-      action: 'SYSTEM_SETTINGS_UPDATED',
-      resourceType: 'SystemSettings',
-      resourceId: 'PLATFORM',
-      ip: getClientIp(req),
-      details: 'Updated platform governance, billing, RPO/RTO & rate-limit settings.',
-      status: 'SUCCESS',
-    });
-    writeSalarDb(db);
-    res.json({ systemSettings: db.systemSettings });
   });
 
   router.get('/owner/persistence/export', requireOwnerAuth, (req: AuthenticatedOwnerRequest, res: Response) => {
@@ -5376,7 +6165,7 @@ export function createSalarRouter(): express.Router {
     res.status(201).json({ id: docId });
   });
 
-  router.post('/tenant/:orgId/db/doc/set', (req: Request, res: Response) => {
+  router.post('/tenant/:orgId/db/doc/set', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {
       res.status(403).json({ error: 'Forbidden.' });
       return;
@@ -5402,12 +6191,49 @@ export function createSalarRouter(): express.Router {
       return;
     }
     if (!store.collections[colPath]) store.collections[colPath] = {};
-    store.collections[colPath][docId] = applyTenantPayloadPatch(merge && existing ? existing : {}, data);
+    const updatedDoc = applyTenantPayloadPatch(merge && existing ? existing : {}, data);
+    store.collections[colPath][docId] = updatedDoc;
     writeTenantStore(resolved.org.tenantId, store);
+
+    if (colPath === 'settings' && docId === 'institute') {
+      await runSyncedTransaction(
+        {
+          actor: caller.email || 'CLIENT_ADMIN',
+          orgIds: [resolved.org.id],
+          configTypes: ['ORG_PROFILE', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === resolved.org.id);
+          if (!org) return;
+          if (typeof updatedDoc.instituteName === 'string' && updatedDoc.instituteName.trim()) {
+            org.instituteName = updatedDoc.instituteName.trim();
+          }
+          if ('email' in data && typeof updatedDoc.email === 'string' && updatedDoc.email.trim()) {
+            org.email = updatedDoc.email.trim();
+          }
+          if ('phone' in data && typeof updatedDoc.phone === 'string') org.mobile = updatedDoc.phone.trim();
+          if ('website' in data && typeof updatedDoc.website === 'string') org.website = updatedDoc.website.trim();
+          if ('address' in data && typeof updatedDoc.address === 'string') org.address = updatedDoc.address.trim();
+          if ('logoUrl' in data && typeof updatedDoc.logoUrl === 'string') org.logoUrl = updatedDoc.logoUrl.trim();
+          org.updatedAt = new Date().toISOString();
+          appendAuditLog(db, {
+            actor: caller.email || 'CLIENT_ADMIN',
+            actorType: 'CLIENT_ADMIN',
+            action: 'CLIENT_PORTAL_SETTINGS_SYNCED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: `Synchronized tenant settings/institute edits back to ${org.instituteName}.`,
+            status: 'SUCCESS',
+          });
+        }
+      );
+    }
+
     res.json({ ok: true, id: docId });
   });
 
-  router.post('/tenant/:orgId/db/doc/update', (req: Request, res: Response) => {
+  router.post('/tenant/:orgId/db/doc/update', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {
       res.status(403).json({ error: 'Forbidden.' });
       return;
@@ -5435,8 +6261,45 @@ export function createSalarRouter(): express.Router {
       res.status(403).json({ error: 'Permission denied.' });
       return;
     }
-    store.collections[colPath][docId] = applyTenantPayloadPatch(existing, data);
+    const updatedDoc = applyTenantPayloadPatch(existing, data);
+    store.collections[colPath][docId] = updatedDoc;
     writeTenantStore(resolved.org.tenantId, store);
+
+    if (colPath === 'settings' && docId === 'institute') {
+      await runSyncedTransaction(
+        {
+          actor: caller.email || 'CLIENT_ADMIN',
+          orgIds: [resolved.org.id],
+          configTypes: ['ORG_PROFILE', 'PORTAL_SETTINGS'],
+        },
+        (db) => {
+          const org = db.organizations.find((o) => o.id === resolved.org.id);
+          if (!org) return;
+          if (typeof updatedDoc.instituteName === 'string' && updatedDoc.instituteName.trim()) {
+            org.instituteName = updatedDoc.instituteName.trim();
+          }
+          if ('email' in data && typeof updatedDoc.email === 'string' && updatedDoc.email.trim()) {
+            org.email = updatedDoc.email.trim();
+          }
+          if ('phone' in data && typeof updatedDoc.phone === 'string') org.mobile = updatedDoc.phone.trim();
+          if ('website' in data && typeof updatedDoc.website === 'string') org.website = updatedDoc.website.trim();
+          if ('address' in data && typeof updatedDoc.address === 'string') org.address = updatedDoc.address.trim();
+          if ('logoUrl' in data && typeof updatedDoc.logoUrl === 'string') org.logoUrl = updatedDoc.logoUrl.trim();
+          org.updatedAt = new Date().toISOString();
+          appendAuditLog(db, {
+            actor: caller.email || 'CLIENT_ADMIN',
+            actorType: 'CLIENT_ADMIN',
+            action: 'CLIENT_PORTAL_SETTINGS_SYNCED',
+            resourceType: 'Organization',
+            resourceId: org.id,
+            ip: getClientIp(req),
+            details: `Synchronized tenant settings/institute update back to ${org.instituteName}.`,
+            status: 'SUCCESS',
+          });
+        }
+      );
+    }
+
     res.json({ ok: true });
   });
 

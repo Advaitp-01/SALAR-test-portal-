@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { doc, setDoc } from '../../lib/tenantDb';
 import {
   Award,
@@ -19,6 +19,7 @@ import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { buildDefaultFrontendConfig, PCMB_DEFAULT_SUBJECTS } from '../../lib/gurukulData';
 import { DEFAULT_INSTITUTE_SETTINGS, uploadFileToServer } from '../../lib/portalService';
+import { salarApi } from '../../lib/salarApi';
 import { useAuth } from '../../context/AuthContext';
 import type {
   FrontendCustomizationConfig,
@@ -49,17 +50,28 @@ function resolveFrontend(settings: InstituteSettings): FrontendCustomizationConf
 }
 
 export const SettingsView: React.FC = () => {
-  const { settings } = useAuth();
+  const { settings, tenantContext, adminGateToken, firebaseUser, refreshTenantContext } = useAuth();
   const [activeTab, setActiveTab] = useState<SettingsTab>('branding');
-  const [form, setForm] = useState<InstituteSettings>(DEFAULT_INSTITUTE_SETTINGS);
-  const [fe, setFe] = useState<FrontendCustomizationConfig>(() => resolveFrontend(DEFAULT_INSTITUTE_SETTINGS));
+  const [form, setFormState] = useState<InstituteSettings>(DEFAULT_INSTITUTE_SETTINGS);
+  const [fe, setFeState] = useState<FrontendCustomizationConfig>(() => resolveFrontend(DEFAULT_INSTITUTE_SETTINGS));
+  const isDirtyRef = useRef(false);
   const [saving, setSaving] = useState(false);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [uploadingHero, setUploadingHero] = useState(false);
   const [uploadingCampusIdx, setUploadingCampusIdx] = useState<number | null>(null);
   const [savedMsg, setSavedMsg] = useState('');
 
+  const setForm: React.Dispatch<React.SetStateAction<InstituteSettings>> = (val) => {
+    isDirtyRef.current = true;
+    setFormState(val);
+  };
+  const setFe: React.Dispatch<React.SetStateAction<FrontendCustomizationConfig>> = (val) => {
+    isDirtyRef.current = true;
+    setFeState(val);
+  };
+
   useEffect(() => {
+    if (isDirtyRef.current) return;
     const merged: InstituteSettings = {
       ...DEFAULT_INSTITUTE_SETTINGS,
       ...settings,
@@ -72,8 +84,8 @@ export const SettingsView: React.FC = () => {
         ...(settings.portalConfig || {}),
       },
     };
-    setForm(merged);
-    setFe(resolveFrontend(merged));
+    setFormState(merged);
+    setFeState(resolveFrontend(merged));
   }, [settings]);
 
   const handleUploadAsset = async (
@@ -146,6 +158,27 @@ export const SettingsView: React.FC = () => {
 
     try {
       await setDoc(doc(db, 'settings', 'institute'), payload);
+      const firebaseIdToken = firebaseUser ? await firebaseUser.getIdToken().catch(() => undefined) : undefined;
+      await salarApi
+        .syncClientSettings(
+          {
+            organizationId: tenantContext?.organizationId || 'SALAR-ORG-00001',
+            instituteName: cleanInstituteName,
+            email: payload.email,
+            phone: payload.phone,
+            website: payload.website,
+            logoUrl: payload.logoUrl,
+            address: payload.address,
+          },
+          {
+            adminToken: adminGateToken || undefined,
+            firebaseIdToken,
+          }
+        )
+        .catch(() => null);
+      isDirtyRef.current = false;
+      await refreshTenantContext();
+      window.dispatchEvent(new Event('salar:portal-sync'));
       setSavedMsg('All branding, PCMB subjects, frontend sections, and portal controls synced live.');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'settings/institute');

@@ -388,6 +388,7 @@ export function onSnapshot(
   }
 
   let active = true;
+  let lastSerialized: string | null = null;
   const ref = target as unknown as TenantCollectionRef | TenantQueryRef | TenantDocRef;
   const watchPath =
     ref.__tenantKind === 'doc'
@@ -401,10 +402,18 @@ export function onSnapshot(
     try {
       if (ref.__tenantKind === 'doc') {
         const snap = await getDoc(target as DocumentReference<DocumentData>);
-        if (active) onNext(snap);
+        const serialized = JSON.stringify({ exists: snap.exists(), data: snap.data() || null });
+        if (active && serialized !== lastSerialized) {
+          lastSerialized = serialized;
+          onNext(snap);
+        }
       } else {
         const snap = await getDocs(target as Query<DocumentData>);
-        if (active) onNext(snap);
+        const serialized = JSON.stringify(snap.docs.map((d) => ({ id: d.id, data: d.data() })));
+        if (active && serialized !== lastSerialized) {
+          lastSerialized = serialized;
+          onNext(snap);
+        }
       }
     } catch (err) {
       if (active && onError) {
@@ -415,9 +424,11 @@ export function onSnapshot(
 
   void fetchOnce();
   const unsubBus = subscribeKey(watchPath, () => {
+    lastSerialized = null;
     void fetchOnce();
   });
   const timer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     void fetchOnce();
   }, 5000);
 

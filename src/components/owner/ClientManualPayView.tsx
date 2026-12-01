@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { doc as fsDoc, onSnapshot as fsOnSnapshot } from 'firebase/firestore';
 import QRCode from 'qrcode';
 import {
   ArrowLeft,
@@ -16,6 +17,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { db } from '../../lib/firebase';
 import { salarApi } from '../../lib/salarApi';
 import { formatCurrencyINR, uploadFileToServer } from '../../lib/portalService';
 import type {
@@ -72,7 +74,10 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
   const [supportSent, setSupportSent] = useState(false);
   const [sendingSupport, setSendingSupport] = useState(false);
 
-  const loadData = async () => {
+  const userSelectedPlanRef = useRef(false);
+  const initializedRef = useRef(false);
+
+  const loadData = useCallback(async (background = false) => {
     try {
       const [payInfo, billingInfo] = await Promise.all([
         salarApi.getPublicManualPaymentInfo(),
@@ -82,44 +87,95 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
       setBilling(billingInfo);
 
       const plans = payInfo.licensePlans || [];
-      if (payInfo.planCode && plans.some((p) => p.code === payInfo.planCode)) {
-        setSelectedPlanCode(payInfo.planCode);
-      } else if (plans.length > 0) {
-        setSelectedPlanCode((plans.find((p) => p.code === 'PRO') || plans[0]).code);
-      }
-
-      if (payInfo.billingCycle === 'MONTHLY' || payInfo.billingCycle === 'QUARTERLY' || payInfo.billingCycle === 'YEARLY') {
-        setSelectedCycle(payInfo.billingCycle);
-      }
-
-      if (payInfo.pendingInvoices.length > 0) {
-        setInvoiceId((prev) =>
-          prev && payInfo.pendingInvoices.some((inv) => inv.id === prev) ? prev : payInfo.pendingInvoices[0].id
-        );
-        if (!payInfo.isTrial) {
-          setCheckoutTab('INVOICE');
+      if (!background || !userSelectedPlanRef.current) {
+        if (payInfo.planCode && plans.some((p) => p.code === payInfo.planCode)) {
+          setSelectedPlanCode(payInfo.planCode);
+        } else if (plans.length > 0) {
+          setSelectedPlanCode((plans.find((p) => p.code === 'PRO') || plans[0]).code);
         }
-      } else {
-        setCheckoutTab('UPGRADE');
+
+        if (payInfo.billingCycle === 'MONTHLY' || payInfo.billingCycle === 'QUARTERLY' || payInfo.billingCycle === 'YEARLY') {
+          setSelectedCycle(payInfo.billingCycle);
+        }
+
+        if (payInfo.pendingInvoices.length > 0) {
+          setInvoiceId((prev) =>
+            prev && payInfo.pendingInvoices.some((inv) => inv.id === prev) ? prev : payInfo.pendingInvoices[0].id
+          );
+          if (!payInfo.isTrial) {
+            setCheckoutTab('INVOICE');
+          }
+        } else {
+          setCheckoutTab('UPGRADE');
+        }
       }
 
-      if (payInfo.manualGateway.acceptedModes.length > 0) {
-        setPaymentMode(payInfo.manualGateway.acceptedModes[0]);
-      }
-      if (!payInfo.manualGateway.upiId && payInfo.manualGateway.qrCodeUrl) {
-        setQrSourceTab('OWNER_UPLOADED');
+      if (!initializedRef.current) {
+        if (payInfo.manualGateway.acceptedModes.length > 0) {
+          setPaymentMode(payInfo.manualGateway.acceptedModes[0]);
+        }
+        if (!payInfo.manualGateway.upiId && payInfo.manualGateway.qrCodeUrl) {
+          setQrSourceTab('OWNER_UPLOADED');
+        }
+        initializedRef.current = true;
       }
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Unable to load payment details.');
+      if (!background) {
+        setError(e instanceof Error ? e.message : 'Unable to load payment details.');
+      }
     } finally {
-      setLoading(false);
+      if (!background) {
+        setLoading(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
-    void loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    void loadData(false);
+    const onSync = () => void loadData(true);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadData(true);
+      }
+    }, 15000);
+    window.addEventListener('salar:portal-sync', onSync);
+    window.addEventListener('focus', onSync);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('salar:portal-sync', onSync);
+      window.removeEventListener('focus', onSync);
+    };
+  }, [loadData]);
+
+  // Real-time Firestore listener on portalPublicStates/{organizationId} for instant Owner -> Client checkout sync
+  useEffect(() => {
+    const orgId = info?.organizationId;
+    if (!orgId) return;
+    let unsub: (() => void) | null = null;
+    let firstSnap = true;
+    try {
+      unsub = fsOnSnapshot(
+        fsDoc(db, 'portalPublicStates', orgId),
+        (snap) => {
+          if (firstSnap) {
+            firstSnap = false;
+            return;
+          }
+          if (snap.exists()) {
+            void loadData(true);
+          }
+        },
+        () => {
+          // Non-fatal: 15s polling continues
+        }
+      );
+    } catch {
+      // ignore offline
+    }
+    return () => {
+      unsub?.();
+    };
+  }, [info?.organizationId, loadData]);
 
   const plans: LicensePlan[] = useMemo(() => info?.licensePlans || [], [info?.licensePlans]);
   const gstPercent = info?.defaultGstPercent ?? 18;
@@ -585,7 +641,10 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
                         <div className="inline-flex rounded-lg border border-[#E2E8F0] bg-slate-50 p-1 self-start sm:self-auto">
                           <button
                             type="button"
-                            onClick={() => setCheckoutTab('UPGRADE')}
+                            onClick={() => {
+                              userSelectedPlanRef.current = true;
+                              setCheckoutTab('UPGRADE');
+                            }}
                             className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors ${
                               checkoutTab === 'UPGRADE' ? 'bg-[#0032A0] text-white' : 'text-slate-600 hover:text-[#0F172A]'
                             }`}
@@ -594,7 +653,10 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
                           </button>
                           <button
                             type="button"
-                            onClick={() => setCheckoutTab('INVOICE')}
+                            onClick={() => {
+                              userSelectedPlanRef.current = true;
+                              setCheckoutTab('INVOICE');
+                            }}
                             className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors ${
                               checkoutTab === 'INVOICE' ? 'bg-[#0032A0] text-white' : 'text-slate-600 hover:text-[#0F172A]'
                             }`}
@@ -637,7 +699,10 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
                               <button
                                 key={cycle.id}
                                 type="button"
-                                onClick={() => setSelectedCycle(cycle.id)}
+                                onClick={() => {
+                                  userSelectedPlanRef.current = true;
+                                  setSelectedCycle(cycle.id);
+                                }}
                                 className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
                                   selectedCycle === cycle.id
                                     ? 'bg-[#0032A0] text-white'
@@ -674,7 +739,10 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
                                 <button
                                   key={plan.id}
                                   type="button"
-                                  onClick={() => setSelectedPlanCode(plan.code)}
+                                  onClick={() => {
+                                    userSelectedPlanRef.current = true;
+                                    setSelectedPlanCode(plan.code);
+                                  }}
                                   className={`text-left p-3.5 rounded-xl border transition-all flex flex-col justify-between gap-2 ${
                                     isSelected
                                       ? 'border-[#0032A0] bg-blue-50/50 ring-2 ring-[#0032A0]/15'

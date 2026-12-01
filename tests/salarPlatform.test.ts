@@ -934,4 +934,246 @@ describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () 
     assert.equal(ctxAfter.data.billingCycle, 'YEARLY');
     assert.equal(ctxAfter.data.accessMode, 'FULL');
   });
+
+  it('15. Centralized organizationConfigs & monotonic configVersion sync across Owner and Client endpoints', async () => {
+    const beforeOwner = await apiJson<{
+      organizationId: string;
+      tenantId: string;
+      configVersion: number;
+      configs: Array<{
+        organizationId: string;
+        tenantId: string;
+        configurationType: string;
+        configurationData: Record<string, unknown>;
+        updatedAt: string;
+        updatedBy: string;
+        version: number;
+      }>;
+    }>(`/api/owner/organizations/${clientAId}/sync-configs`, { token: ownerToken });
+    assert.equal(beforeOwner.status, 200);
+    assert.equal(beforeOwner.data.organizationId, clientAId);
+    assert.ok(beforeOwner.data.configVersion >= 1);
+    assert.ok(beforeOwner.data.configs.some((c) => c.configurationType === 'ORG_PROFILE'));
+    assert.ok(beforeOwner.data.configs.some((c) => c.configurationType === 'SUBSCRIPTION'));
+    assert.ok(beforeOwner.data.configs.some((c) => c.configurationType === 'PAYMENT_GATEWAY'));
+
+    const v0 = beforeOwner.data.configVersion;
+
+    // Owner updates manual payment gateway -> propagates to ALL orgs & increments configVersion
+    const gwUpdate = await apiJson('/api/owner/billing/manual-gateway', {
+      method: 'PATCH',
+      token: ownerToken,
+      body: {
+        enabled: true,
+        upiId: 'salartech.sync@okaxis',
+        upiDisplayName: 'SALAR Sync Gateway',
+        instructions: 'Pay via UPI QR and submit UTR.',
+      },
+    });
+    assert.equal(gwUpdate.status, 200);
+
+    const pubConfig = await apiJson<{
+      organizationId: string;
+      tenantId: string;
+      configVersion: number;
+      configs: Array<{
+        configurationType: string;
+        configurationData: Record<string, unknown>;
+        version: number;
+      }>;
+    }>(`/api/public/organization-config?slug=${clientASlug}`);
+    assert.equal(pubConfig.status, 200);
+    assert.equal(pubConfig.data.organizationId, clientAId);
+    assert.ok(pubConfig.data.configVersion > v0);
+
+    const gwRec = pubConfig.data.configs.find((c) => c.configurationType === 'PAYMENT_GATEWAY');
+    assert.ok(gwRec);
+    const manualGw = gwRec.configurationData.manualGateway as { upiId?: string; upiDisplayName?: string } | undefined;
+    assert.equal(manualGw?.upiId, 'salartech.sync@okaxis');
+    assert.equal(manualGw?.upiDisplayName, 'SALAR Sync Gateway');
+
+    // Public organization-config never leaks owner-internal sections like SECURITY_INFRA or SUPPORT_TICKETS
+    assert.equal(
+      pubConfig.data.configs.some((c) => c.configurationType === 'SECURITY_INFRA'),
+      false
+    );
+  });
+
+  it('16. Optimistic locking rejects stale expectedVersion (409) and accepts current configVersion', async () => {
+    const syncRes = await apiJson<{ configVersion: number }>(
+      `/api/owner/organizations/${clientAId}/sync-configs`,
+      { token: ownerToken }
+    );
+    assert.equal(syncRes.status, 200);
+    const currentVersion = syncRes.data.configVersion;
+
+    const staleRes = await apiJson(`/api/owner/organizations/${clientAId}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: {
+        city: 'Stale City',
+        expectedVersion: Math.max(0, currentVersion - 1),
+      },
+    });
+    assert.equal(staleRes.status, 409);
+
+    const freshRes = await apiJson<{ organization: { city: string; configVersion: number } }>(
+      `/api/owner/organizations/${clientAId}`,
+      {
+        method: 'PATCH',
+        token: ownerToken,
+        body: {
+          city: 'Bengaluru',
+          expectedVersion: currentVersion,
+        },
+      }
+    );
+    assert.equal(freshRes.status, 200);
+    assert.equal(freshRes.data.organization.city, 'Bengaluru');
+    assert.ok(freshRes.data.organization.configVersion > currentVersion);
+  });
+
+  it('17. Invoice creation initializes paidAmount=0 and balanceDue=totalAmount, synced to public billing', async () => {
+    const invRes = await apiJson<{
+      invoice: {
+        id: string;
+        totalAmount: number;
+        paidAmount: number;
+        balanceDue: number;
+        planCode?: string;
+        billingCycle?: string;
+      };
+    }>('/api/owner/billing/invoices', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        organizationId: clientAId,
+        subtotal: 2000,
+        gstPercent: 18,
+        description: 'Sync Audit Storage Add-on',
+      },
+    });
+    assert.equal(invRes.status, 200);
+    assert.equal(invRes.data.invoice.totalAmount, 2360);
+    assert.equal(invRes.data.invoice.paidAmount, 0);
+    assert.equal(invRes.data.invoice.balanceDue, 2360);
+    assert.ok(invRes.data.invoice.planCode);
+    assert.ok(invRes.data.invoice.billingCycle);
+
+    const payInfo = await apiJson<{
+      manualGateway: { upiId: string };
+      pendingInvoices: Array<{ id: string; balanceDue: number; paidAmount: number }>;
+    }>(`/api/public/manual-payment-info?org=${clientAId}`);
+    assert.equal(payInfo.status, 200);
+    assert.equal(payInfo.data.manualGateway.upiId, 'salartech.sync@okaxis');
+    const createdOnPublic = payInfo.data.pendingInvoices.find((i) => i.id === invRes.data.invoice.id);
+    assert.ok(createdOnPublic);
+    assert.equal(createdOnPublic.balanceDue, 2360);
+    assert.equal(createdOnPublic.paidAmount, 0);
+  });
+
+  it('18. Allocation reassign fails atomically on invalid input with zero partial mutations', async () => {
+    const bootBefore = await apiJson<{
+      portalAllocations: Array<{ id: string; currentOrganizationId?: string; reassignmentCount: number; status: string }>;
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.equal(bootBefore.status, 200);
+
+    const targetAlloc = bootBefore.data.portalAllocations.find((a) => a.currentOrganizationId === clientBId);
+    assert.ok(targetAlloc);
+    const initialReassignCount = targetAlloc.reassignmentCount;
+
+    // Missing newEmail for NEW_CLIENT mode -> must fail 400 BEFORE mutating old client/allocation
+    const badNewClient = await apiJson(`/api/owner/allocations/${targetAlloc.id}/reassign`, {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        authorizedRelease: true,
+        forceWaiveDues: true,
+        targetMode: 'NEW_CLIENT',
+        newInstituteName: 'Incomplete Institute',
+        newEmail: '',
+      },
+    });
+    assert.equal(badNewClient.status, 400);
+
+    // Non-existent targetOrganizationId for EXISTING_CLIENT mode -> must fail 404 atomically
+    const badExistingClient = await apiJson(`/api/owner/allocations/${targetAlloc.id}/reassign`, {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        authorizedRelease: true,
+        forceWaiveDues: true,
+        targetMode: 'EXISTING_CLIENT',
+        targetOrganizationId: 'NON-EXISTENT-ORG-999',
+      },
+    });
+    assert.equal(badExistingClient.status, 404);
+
+    // Verify zero partial mutations occurred
+    const bootAfter = await apiJson<{
+      portalAllocations: Array<{ id: string; currentOrganizationId?: string; reassignmentCount: number; status: string }>;
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    const afterAlloc = bootAfter.data.portalAllocations.find((a) => a.id === targetAlloc.id);
+    assert.ok(afterAlloc);
+    assert.equal(afterAlloc.currentOrganizationId, clientBId);
+    assert.equal(afterAlloc.reassignmentCount, initialReassignCount);
+
+    const ctxB = await apiJson<{ status: string; accessBlocked: boolean }>(`/api/public/tenant-context?org=${clientBId}`);
+    assert.equal(ctxB.status, 200);
+    assert.equal(ctxB.data.status, 'ACTIVE');
+    assert.equal(ctxB.data.accessBlocked, false);
+  });
+
+  it('19. Bidirectional Client-to-Owner settings sync persists institute updates back to Owner Dashboard', async () => {
+    const syncBefore = await apiJson<{ configVersion: number }>(
+      `/api/owner/organizations/${clientAId}/sync-configs`,
+      { token: ownerToken }
+    );
+    const vBefore = syncBefore.data.configVersion;
+
+    const clientSync = await apiJson<{ ok: boolean; organization: { instituteName: string; website: string }; configVersion: number }>(
+      '/api/client/sync-settings',
+      {
+        method: 'POST',
+        token: clientAAdminToken,
+        body: {
+          organizationId: clientAId,
+          instituteName: 'Apex Quantum Flagship Academy',
+          website: 'https://apexquantum.edu.in',
+          phone: '9988776655',
+        },
+      }
+    );
+    assert.equal(clientSync.status, 200);
+    assert.equal(clientSync.data.ok, true);
+    assert.equal(clientSync.data.organization.instituteName, 'Apex Quantum Flagship Academy');
+    assert.ok(clientSync.data.configVersion > vBefore);
+
+    // Also verify tenant db doc/set on settings/institute triggers sync
+    const docSetRes = await apiJson<{ ok: boolean }>(`/api/tenant/${clientAId}/db/doc/set`, {
+      method: 'POST',
+      token: clientAAdminToken,
+      body: {
+        collectionPath: 'settings',
+        docId: 'institute',
+        data: {
+          instituteName: 'Apex Quantum Synced via Doc',
+          address: 'Sector 18, Gurugram',
+        },
+        merge: true,
+      },
+    });
+    assert.equal(docSetRes.status, 200);
+    assert.equal(docSetRes.data.ok, true);
+
+    const ownerSummary = await apiJson<{
+      organization: { instituteName: string; address: string; website: string; configVersion: number };
+    }>(`/api/owner/organizations/${clientAId}/summary`, { token: ownerToken });
+    assert.equal(ownerSummary.status, 200);
+    assert.equal(ownerSummary.data.organization.instituteName, 'Apex Quantum Synced via Doc');
+    assert.equal(ownerSummary.data.organization.address, 'Sector 18, Gurugram');
+    assert.equal(ownerSummary.data.organization.website, 'https://apexquantum.edu.in');
+    assert.ok(ownerSummary.data.organization.configVersion > clientSync.data.configVersion);
+  });
 });
+

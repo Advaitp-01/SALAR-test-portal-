@@ -12,6 +12,7 @@ import type {
   ManualPaymentGatewayConfig,
   ManualPaymentMode,
   Organization,
+  OrganizationConfigurationRecord,
   OrganizationUser,
   OwnerAuthStatus,
   OwnerBootstrapData,
@@ -249,6 +250,64 @@ export const salarApi = {
     const qs = params.toString();
     return apiRequest<{ supportTicket: SupportTicket }>(`/api/public/support-tickets${qs ? `?${qs}` : ''}`, {
       method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getPublicOrganizationConfig: (orgId?: string) => {
+    const params = new URLSearchParams(window.location.search || '');
+    if (orgId) params.set('org', orgId);
+    const p = window.location.pathname.replace(/\/+$/, '');
+    const pMatch = p.match(/^\/p\/([^/]+)(?:\/pay)?$/i);
+    if (pMatch && pMatch[1] && !params.has('slug') && !params.has('org')) {
+      params.set('slug', decodeURIComponent(pMatch[1]));
+    } else if ((p === '/test' || p === '/salar-test') && !params.has('slug') && !params.has('org')) {
+      params.set('slug', 'salar-test');
+    }
+    const qs = params.toString();
+    return apiRequest<{
+      organizationId: string;
+      tenantId: string;
+      configVersion: number;
+      configs: OrganizationConfigurationRecord[];
+      lastSyncedAt: string;
+    }>(`/api/public/organization-config${qs ? `?${qs}` : ''}`);
+  },
+
+  syncClientSettings: (
+    payload: {
+      organizationId?: string;
+      instituteName?: string;
+      email?: string;
+      phone?: string;
+      website?: string;
+      logoUrl?: string;
+      address?: string;
+    },
+    authOpts?: { adminToken?: string; firebaseIdToken?: string }
+  ) => {
+    const extraHeaders: Record<string, string> = {};
+    const orgId = payload.organizationId;
+    let bearer = authOpts?.adminToken && authOpts.adminToken !== 'cookie-session' ? authOpts.adminToken : '';
+    if (!bearer && orgId && orgId !== 'SALAR-ORG-00001') {
+      bearer = getTenantBearer(orgId, 'admin');
+    }
+    if (!bearer) {
+      try {
+        bearer = window.sessionStorage.getItem('salar_root_admin_bearer') || '';
+      } catch {
+        bearer = '';
+      }
+    }
+    if (bearer) {
+      extraHeaders.Authorization = `Bearer ${bearer}`;
+    }
+    if (authOpts?.firebaseIdToken) {
+      extraHeaders['x-firebase-id-token'] = authOpts.firebaseIdToken;
+    }
+    return apiRequest<{ ok: boolean; organization: Organization; configVersion: number }>('/api/client/sync-settings', {
+      method: 'POST',
+      headers: extraHeaders,
       body: JSON.stringify(payload),
     });
   },
