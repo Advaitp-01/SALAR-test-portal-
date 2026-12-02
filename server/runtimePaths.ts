@@ -34,7 +34,13 @@ export function resolveDataDir(): string {
 
   fs.mkdirSync(base, { recursive: true });
 
-  if (IS_VERCEL || override) {
+  const isTestRun =
+    process.env.SALAR_SKIP_SEED === '1' ||
+    process.env.NODE_ENV === 'test' ||
+    process.env.NODE_TEST_CONTEXT !== undefined ||
+    process.argv.includes('--test');
+
+  if (!isTestRun && (IS_VERCEL || override)) {
     const bundledSeedDir = path.resolve(ROOT_DIR, '.runtime_auth');
     if (bundledSeedDir !== base) {
       copyDirIfMissing(bundledSeedDir, base);

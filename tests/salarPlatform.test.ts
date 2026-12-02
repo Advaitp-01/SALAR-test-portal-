@@ -1175,5 +1175,160 @@ describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () 
     assert.equal(ownerSummary.data.organization.website, 'https://apexquantum.edu.in');
     assert.ok(ownerSummary.data.organization.configVersion > clientSync.data.configVersion);
   });
+
+  it('20. Owner Edit & Delete Payment updates client portal immediately and hides deleted payment from client', async () => {
+    const invRes = await apiJson<{ invoice: { id: string; invoiceNumber: string; totalAmount: number } }>(
+      '/api/owner/billing/invoices',
+      {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          organizationId: clientAId,
+          subtotal: 1000,
+          gstPercent: 18,
+          description: 'Accidental Payment Test Invoice',
+        },
+      }
+    );
+    assert.equal(invRes.status, 200);
+    const inv = invRes.data.invoice;
+    assert.equal(inv.totalAmount, 1180);
+
+    // 1. Owner records a manual payment
+    const recRes = await apiJson<{
+      payment: { id: string; utrOrReference: string; amount: number; status: string };
+      invoice: { id: string; status: string; paidAmount: number; balanceDue: number };
+    }>('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientAId,
+        amount: 1180,
+        paymentMode: 'UPI',
+        utrOrReference: 'ACCIDENTAL-UTR-1180',
+        payerName: 'Wrong Entry Payer',
+        status: 'VERIFIED',
+        extendSubscription: false,
+      },
+    });
+    assert.equal(recRes.status, 200);
+    const payId = recRes.data.payment.id;
+    assert.equal(recRes.data.invoice.status, 'PAID');
+    assert.equal(recRes.data.invoice.balanceDue, 0);
+
+    // Client initially sees the payment & receipt
+    const clientBefore = await apiJson<{ payments: Array<{ id: string; amount: number; utrOrReference?: string }> }>(
+      `/api/public/portal-billing?slug=${clientASlug}`
+    );
+    assert.equal(clientBefore.status, 200);
+    assert.ok(clientBefore.data.payments.some((p) => p.id === payId));
+
+    const receiptBefore = await apiJson(`/api/public/portal-billing/receipt/${payId}?slug=${clientASlug}`);
+    assert.equal(receiptBefore.status, 200);
+
+    // 2. Owner edits the payment (reduces amount -> PARTIAL invoice, updates UTR & mode)
+    const editRes = await apiJson<{
+      payment: { id: string; amount: number; utrOrReference: string; paymentMode: string; receiptUrl?: string };
+      invoice: { status: string; paidAmount: number; balanceDue: number };
+    }>(`/api/owner/billing/payments/${payId}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: {
+        amount: 500,
+        paymentMode: 'NEFT_IMPS_RTGS',
+        utrOrReference: 'EDITED-UTR-5000',
+        payerName: 'Corrected Payer',
+        receiptUrl: '/uploads/edited-proof.png',
+        notes: 'Corrected partial amount',
+        reason: 'Fixed typo in amount & UTR',
+        recalculateValidity: false,
+      },
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.data.payment.amount, 500);
+    assert.equal(editRes.data.payment.utrOrReference, 'EDITED-UTR-5000');
+    assert.equal(editRes.data.payment.paymentMode, 'NEFT_IMPS_RTGS');
+    assert.equal(editRes.data.payment.receiptUrl, '/uploads/edited-proof.png');
+    assert.equal(editRes.data.invoice.status, 'PARTIAL');
+    assert.equal(editRes.data.invoice.paidAmount, 500);
+    assert.equal(editRes.data.invoice.balanceDue, 680);
+
+    const clientAfterEdit = await apiJson<{
+      payments: Array<{ id: string; amount: number; utrOrReference?: string }>;
+      invoices: Array<{ id: string; status: string; paidAmount?: number; balanceDue?: number }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    const editedOnClient = clientAfterEdit.data.payments.find((p) => p.id === payId);
+    assert.ok(editedOnClient);
+    assert.equal(editedOnClient.amount, 500);
+    assert.equal(editedOnClient.utrOrReference, 'EDITED-UTR-5000');
+    const editedInvOnClient = clientAfterEdit.data.invoices.find((i) => i.id === inv.id);
+    assert.equal(editedInvOnClient?.status, 'PARTIAL');
+    assert.equal(editedInvOnClient?.balanceDue, 680);
+
+    // 3. Owner deletes the accidental payment -> completely removed from client portal & receipts
+    const delRes = await apiJson<{
+      deletedPaymentId: string;
+      organizationId: string;
+      invoice: { id: string; status: string; paidAmount: number; balanceDue: number };
+    }>(`/api/owner/billing/payments/${payId}`, {
+      method: 'DELETE',
+      token: ownerToken,
+      body: { reason: 'Accidentally entered payment', recalculateValidity: false },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.data.deletedPaymentId, payId);
+    assert.equal(delRes.data.invoice.status, 'PENDING');
+    assert.equal(delRes.data.invoice.paidAmount, 0);
+    assert.equal(delRes.data.invoice.balanceDue, 1180);
+
+    // Verify Owner ledger no longer lists the deleted payment
+    const ownerList = await apiJson<{ payments: Array<{ id: string }> }>(
+      `/api/owner/billing/payments?organizationId=${clientAId}`,
+      { token: ownerToken }
+    );
+    assert.equal(ownerList.data.payments.some((p) => p.id === payId), false);
+
+    // Verify Client portal billing, manual-payment-info, receipt endpoint, and organization-config hide it completely
+    const clientAfterDel = await apiJson<{
+      payments: Array<{ id: string }>;
+      invoices: Array<{ id: string; status: string; paidAmount?: number; balanceDue?: number }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    assert.equal(clientAfterDel.status, 200);
+    assert.equal(clientAfterDel.data.payments.some((p) => p.id === payId), false);
+    const revertedInv = clientAfterDel.data.invoices.find((i) => i.id === inv.id);
+    assert.equal(revertedInv?.status, 'PENDING');
+    assert.equal(revertedInv?.paidAmount || 0, 0);
+    assert.equal(revertedInv?.balanceDue, 1180);
+
+    const payInfoAfterDel = await apiJson<{
+      recentPayments?: Array<{ id: string }>;
+      pendingInvoices: Array<{ id: string; balanceDue?: number }>;
+    }>(`/api/public/manual-payment-info?org=${clientAId}`);
+    assert.equal((payInfoAfterDel.data.recentPayments || []).some((p) => p.id === payId), false);
+    assert.ok(payInfoAfterDel.data.pendingInvoices.some((i) => i.id === inv.id && i.balanceDue === 1180));
+
+    const receiptAfterDel = await apiJson(`/api/public/portal-billing/receipt/${payId}?slug=${clientASlug}`);
+    assert.equal(receiptAfterDel.status, 404);
+
+    const orgConfigAfterDel = await apiJson<{
+      configs: Array<{
+        configurationType: string;
+        configurationData: { payments?: Array<{ id: string }>; pendingBalance?: number };
+      }>;
+    }>(`/api/owner/organizations/${clientAId}/sync-configs`, { token: ownerToken });
+    assert.equal(orgConfigAfterDel.status, 200);
+    const billingCfg = orgConfigAfterDel.data.configs.find((c) => c.configurationType === 'BILLING_INVOICES');
+    assert.ok(billingCfg);
+    assert.equal((billingCfg.configurationData.payments || []).some((p) => p.id === payId), false);
+
+    // Internal Owner audit log preserves PAYMENT_DELETED record
+    const bootAfterDel = await apiJson<{
+      auditLogs: Array<{ action: string; resourceId: string }>;
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.ok(
+      bootAfterDel.data.auditLogs.some((a) => a.action === 'PAYMENT_DELETED' && a.resourceId === payId)
+    );
+  });
 });
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Building,
   Check,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   Save,
   Search,
   ShieldCheck,
+  Trash2,
   Upload,
   Wallet,
   X,
@@ -81,9 +83,16 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const [editPayUtr, setEditPayUtr] = useState('');
   const [editPayDate, setEditPayDate] = useState('');
   const [editPayPayer, setEditPayPayer] = useState('');
+  const [editPayReceiptUrl, setEditPayReceiptUrl] = useState('');
+  const [uploadingEditReceipt, setUploadingEditReceipt] = useState(false);
   const [editPayNotes, setEditPayNotes] = useState('');
   const [editPayReason, setEditPayReason] = useState('');
   const [editRecalcValidity, setEditRecalcValidity] = useState(true);
+
+  // Delete Payment Confirmation Modal
+  const [deleteTarget, setDeleteTarget] = useState<SaasPaymentRecord | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteRecalcValidity, setDeleteRecalcValidity] = useState(false);
 
   // Official Receipt Modal
   const [officialReceipt, setOfficialReceipt] = useState<PaymentReceiptData | null>(null);
@@ -304,9 +313,25 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
     setEditPayUtr(p.utrOrReference || p.gatewayPaymentId);
     setEditPayDate((p.paidDate || p.createdAt).slice(0, 10));
     setEditPayPayer(p.payerName || '');
+    setEditPayReceiptUrl(p.receiptUrl || '');
     setEditPayNotes(p.notes || '');
     setEditPayReason('');
     setEditRecalcValidity(true);
+  };
+
+  const handleEditReceiptUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingEditReceipt(true);
+    setErr('');
+    try {
+      const res = await uploadFileToServer(file);
+      setEditPayReceiptUrl(res.url);
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to upload receipt proof.');
+    } finally {
+      setUploadingEditReceipt(false);
+    }
   };
 
   const handleUpdatePaymentSubmit = async (e: React.FormEvent) => {
@@ -322,8 +347,9 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
         amount: editPayAmount.trim() ? Number(editPayAmount) : undefined,
         utrOrReference: editPayUtr.trim(),
         paidDate: editPayDate,
-        payerName: editPayPayer.trim() || undefined,
-        notes: editPayNotes.trim() || undefined,
+        payerName: editPayPayer.trim(),
+        receiptUrl: editPayReceiptUrl.trim(),
+        notes: editPayNotes.trim(),
         reason: editPayReason.trim() || undefined,
         recalculateValidity: editRecalcValidity,
       });
@@ -336,6 +362,42 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
       await onRefresh();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Failed to update payment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openDeletePaymentModal = (p: SaasPaymentRecord) => {
+    setErr('');
+    setDeleteTarget(p);
+    setDeleteReason('Accidentally created payment entry');
+    setDeleteRecalcValidity(false);
+  };
+
+  const handleDeletePaymentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteTarget) return;
+    setBusy(true);
+    setErr('');
+    setMsg('');
+    try {
+      const res = await salarApi.deletePayment(deleteTarget.id, {
+        reason: deleteReason.trim() || 'Deleted by Platform Owner',
+        recalculateValidity: deleteRecalcValidity,
+      });
+      if (officialReceipt?.paymentId === deleteTarget.id) {
+        setOfficialReceipt(null);
+      }
+      setMsg(
+        `Deleted payment ${deleteTarget.utrOrReference || deleteTarget.gatewayPaymentId} (${deleteTarget.organizationName}). Removed from Client Portal${
+          res.invoice ? ` · Invoice ${res.invoice.invoiceNumber} is now ${res.invoice.status}` : ''
+        }.`
+      );
+      setDeleteTarget(null);
+      setDeleteReason('');
+      await onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to delete payment.');
     } finally {
       setBusy(false);
     }
@@ -1018,6 +1080,16 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                               <Edit3 className="w-3 h-3" />
                               Edit
                             </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => openDeletePaymentModal(p)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+                              title="Delete accidental payment entry (hides from client)"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -1447,6 +1519,26 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
             </div>
 
             <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Receipt Proof URL (Optional)
+              </label>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={editPayReceiptUrl}
+                  onChange={(e) => setEditPayReceiptUrl(e.target.value)}
+                  placeholder="Upload receipt or paste link (clear to remove)"
+                  className="flex-1 px-3 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+                />
+                <label className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg cursor-pointer hover:bg-slate-50 shrink-0 min-h-[38px]">
+                  <Upload className="w-3.5 h-3.5 text-[#0032A0]" />
+                  {uploadingEditReceipt ? 'Uploading...' : 'Upload'}
+                  <input type="file" accept="image/*,.pdf" onChange={handleEditReceiptUpload} className="hidden" />
+                </label>
+              </div>
+            </div>
+
+            <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
               <input
                 type="text"
@@ -1476,10 +1568,107 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
               Recalculate invoice &amp; subscription validity automatically
             </label>
 
-            <div className="flex justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E2E8F0]">
               <button
                 type="button"
-                onClick={() => setEditPayment(null)}
+                disabled={busy}
+                onClick={() => {
+                  const target = editPayment;
+                  setEditPayment(null);
+                  openDeletePaymentModal(target);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Entry
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditPayment(null)}
+                  className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+                >
+                  {busy ? 'Updating...' : 'Save Payment Changes'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete Payment Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleDeletePaymentSubmit}
+            className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+              <div className="flex items-start gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center shrink-0 mt-0.5">
+                  <AlertTriangle className="w-4 h-4 text-red-600" />
+                </div>
+                <div>
+                  <h3 className="font-display font-bold text-base text-[#0F172A]">Delete Payment Entry</h3>
+                  <p className="text-xs font-mono text-slate-500">
+                    {deleteTarget.utrOrReference || deleteTarget.gatewayPaymentId} · {deleteTarget.organizationName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-red-50/70 border border-red-200 text-xs text-red-900 space-y-1">
+              <p className="font-semibold">
+                Amount: {formatCurrencyINR(deleteTarget.amount)} ({deleteTarget.paymentMode || deleteTarget.gateway} · {deleteTarget.status})
+              </p>
+              <p>
+                This permanently removes the payment entry from the ledger so the <strong>Client Portal cannot view it</strong> or its receipt. The linked GST invoice paid/due balance will be recalculated automatically.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Audit Reason</label>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="e.g. Accidentally recorded duplicate payment"
+                className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+
+            {deleteTarget.status === 'VERIFIED' && (
+              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteRecalcValidity}
+                  onChange={(e) => setDeleteRecalcValidity(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Also mark client subscription <strong>PAST_DUE</strong> if removing this verified payment leaves the linked invoice unpaid
+                </span>
+              </label>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
                 className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
               >
                 Cancel
@@ -1487,9 +1676,10 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
               <button
                 type="submit"
                 disabled={busy}
-                className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg disabled:opacity-60"
               >
-                {busy ? 'Updating...' : 'Save Payment Changes'}
+                <Trash2 className="w-3.5 h-3.5" />
+                {busy ? 'Deleting...' : 'Delete Payment'}
               </button>
             </div>
           </form>

@@ -803,6 +803,7 @@ export const salarApi = {
       utrOrReference?: string;
       paidDate?: string;
       payerName?: string;
+      receiptUrl?: string;
       amount?: number;
       notes?: string;
       reason?: string;
@@ -813,6 +814,17 @@ export const salarApi = {
       `/api/owner/billing/payments/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify(payload) }
     ),
+
+  deletePayment: (id: string, payload?: { reason?: string; recalculateValidity?: boolean }) =>
+    apiRequest<{
+      deletedPaymentId: string;
+      organizationId: string;
+      invoice?: SubscriptionInvoice;
+      subscription?: SubscriptionRecord;
+    }>(`/api/owner/billing/payments/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify(payload || {}),
+    }),
 
   getPaymentReceipt: (id: string) =>
     apiRequest<{ receipt: PaymentReceiptData }>(`/api/owner/billing/payments/${encodeURIComponent(id)}/receipt`),

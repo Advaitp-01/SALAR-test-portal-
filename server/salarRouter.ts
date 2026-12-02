@@ -35,6 +35,7 @@ import {
   buildPaymentReceipt,
   createClientUpgradeInvoiceTx,
   createSupportTicketTx,
+  deletePaymentTx,
   DomainHttpError,
   evaluateOrganizationAccess,
   findPrimaryLicense,
@@ -4380,10 +4381,37 @@ export function createSalarRouter(): express.Router {
             utrOrReference: typeof b.utrOrReference === 'string' ? b.utrOrReference : undefined,
             paidDate: typeof b.paidDate === 'string' ? b.paidDate : undefined,
             payerName: typeof b.payerName === 'string' ? b.payerName : undefined,
+            receiptUrl: typeof b.receiptUrl === 'string' ? b.receiptUrl : undefined,
             amount: b.amount !== undefined && b.amount !== '' ? Number(b.amount) : undefined,
             notes: typeof b.notes === 'string' ? b.notes : undefined,
             reason: typeof b.reason === 'string' ? b.reason : undefined,
             recalculateValidity: typeof b.recalculateValidity === 'boolean' ? b.recalculateValidity : undefined,
+            actor,
+            ip: getClientIp(req),
+          })
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  router.delete('/owner/billing/payments/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { organizationId: string }) => [resObj.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          deletePaymentTx(db, {
+            paymentId: String(req.params.id || '').trim(),
+            reason: typeof b.reason === 'string' ? b.reason : undefined,
+            recalculateValidity: b.recalculateValidity === true,
             actor,
             ip: getClientIp(req),
           })

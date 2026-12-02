@@ -85,6 +85,10 @@ export const ClientManualPayView: React.FC<ClientManualPayViewProps> = ({ onBack
       ]);
       setInfo(payInfo);
       setBilling(billingInfo);
+      const currentPayments = billingInfo?.payments || payInfo.recentPayments || [];
+      setReceipt((prev) =>
+        prev && !currentPayments.some((p) => p.id === prev.paymentId) ? null : prev
+      );
 
       const plans = payInfo.licensePlans || [];
       if (!background || !userSelectedPlanRef.current) {

@@ -898,6 +898,7 @@ export function updatePaymentStatusTx(
     utrOrReference?: string;
     paidDate?: string;
     payerName?: string;
+    receiptUrl?: string;
     amount?: number;
     notes?: string;
     reason?: string;
@@ -931,6 +932,9 @@ export function updatePaymentStatusTx(
     }
     pay.utrOrReference = cleanRef;
     pay.gatewayPaymentId = cleanRef;
+    if (pay.invoiceId) {
+      pay.idempotencyKey = `manual:${pay.invoiceId}:${cleanRef.toLowerCase()}`;
+    }
   }
 
   if (input.paymentMode) {
@@ -939,7 +943,8 @@ export function updatePaymentStatusTx(
   }
   if (input.paidDate) pay.paidDate = input.paidDate.slice(0, 10);
   if (input.payerName !== undefined) pay.payerName = input.payerName.trim();
-  if (input.notes !== undefined) pay.notes = input.notes.trim();
+  if (input.receiptUrl !== undefined) pay.receiptUrl = input.receiptUrl.trim() || undefined;
+  if (input.notes !== undefined) pay.notes = input.notes.trim() || undefined;
 
   if (input.amount !== undefined) {
     const amt = Math.round(Number(input.amount) * 100) / 100;
@@ -947,6 +952,11 @@ export function updatePaymentStatusTx(
       throw new DomainHttpError(400, 'Payment amount must be positive.');
     }
     pay.amount = amt;
+    const linkedInv = pay.invoiceId ? db.subscriptionInvoices.find((i) => i.id === pay.invoiceId) : undefined;
+    if (linkedInv && linkedInv.totalAmount > 0) {
+      pay.gstAmount = Math.round((linkedInv.gstAmount * (amt / linkedInv.totalAmount)) * 100) / 100;
+      pay.partialPayment = amt < linkedInv.totalAmount - 0.01;
+    }
   }
 
   pay.status = nextStatus;
@@ -969,14 +979,19 @@ export function updatePaymentStatusTx(
     pay.refundedAt = now;
     pay.signatureVerified = false;
   } else if (nextStatus === 'FAILED') {
+    pay.receiptNumber = undefined;
     pay.failureReason = input.reason?.trim() || pay.failureReason || 'Marked failed by Platform Owner';
     pay.signatureVerified = false;
   } else if (nextStatus === 'REJECTED') {
+    pay.receiptNumber = undefined;
     pay.rejectionReason = input.reason?.trim() || pay.rejectionReason || 'Rejected by Platform Owner';
     pay.signatureVerified = false;
   } else if (nextStatus === 'PENDING') {
+    pay.receiptNumber = undefined;
     pay.signatureVerified = false;
     pay.verifiedAt = undefined;
+    pay.rejectionReason = undefined;
+    pay.failureReason = undefined;
   }
 
   const inv = pay.invoiceId ? recalculateInvoice(db, pay.invoiceId) : undefined;
@@ -987,9 +1002,9 @@ export function updatePaymentStatusTx(
       if (input.recalculateValidity ?? db.systemSettings.manualGateway?.autoExtendOnApproval !== false) {
         sub = applyVerifiedPaymentValidity(db, org, pay, input.actor);
       }
-    } else if (prevStatus === 'VERIFIED' && (nextStatus === 'REFUNDED' || nextStatus === 'FAILED')) {
+    } else if (prevStatus === 'VERIFIED' && (nextStatus === 'REFUNDED' || nextStatus === 'FAILED' || nextStatus === 'REJECTED')) {
       // Revert validity period when a verified payment is refunded/failed unless another paid invoice covers it
-      if (input.recalculateValidity !== false && sub) {
+      if (input.recalculateValidity !== false && sub && (!inv || inv.status !== 'PAID')) {
         sub.status = 'PAST_DUE';
         sub.updatedAt = now;
         appendSubscriptionHistory(db, {
@@ -1014,11 +1029,90 @@ export function updatePaymentStatusTx(
     resourceType: 'Payment',
     resourceId: pay.id,
     ip: input.ip,
-    details: `Payment ${pay.utrOrReference || pay.id} (${pay.organizationName}) changed ${prevStatus} -> ${nextStatus}${input.reason ? ` (${input.reason})` : ''}.`,
+    details: `Payment ${pay.utrOrReference || pay.id} (${pay.organizationName}) changed ${prevStatus} -> ${nextStatus} (₹${pay.amount})${input.reason ? ` (${input.reason})` : ''}.`,
     status: 'SUCCESS',
   });
 
   return { payment: pay, invoice: inv, subscription: sub };
+}
+
+/**
+ * Permanently deletes an accidentally created payment record so the client portal
+ * and receipt endpoints can no longer view it, recalculates invoice balances, and
+ * optionally reverts subscription status if a verified payment kept the invoice paid.
+ */
+export function deletePaymentTx(
+  db: SalarDatabaseSchema,
+  input: {
+    paymentId: string;
+    reason?: string;
+    recalculateValidity?: boolean;
+    actor: string;
+    ip: string;
+  }
+): {
+  deletedPaymentId: string;
+  organizationId: string;
+  invoice?: SubscriptionInvoice;
+  subscription?: SubscriptionRecord;
+} {
+  const idx = db.payments.findIndex((p) => p.id === input.paymentId);
+  if (idx === -1) throw new DomainHttpError(404, 'Payment record not found.');
+
+  const pay = db.payments[idx];
+  const now = new Date().toISOString();
+  const org = db.organizations.find((o) => o.id === pay.organizationId);
+
+  // Remove payment completely so client billing/receipts/configs never expose deleted entry
+  db.payments.splice(idx, 1);
+
+  const inv = pay.invoiceId ? recalculateInvoice(db, pay.invoiceId) : undefined;
+  const sub = org ? db.subscriptions.find((s) => s.organizationId === org.id) : undefined;
+
+  if (
+    org &&
+    sub &&
+    pay.status === 'VERIFIED' &&
+    input.recalculateValidity === true &&
+    (!inv || inv.status !== 'PAID') &&
+    sub.status === 'ACTIVE'
+  ) {
+    sub.status = 'PAST_DUE';
+    sub.updatedAt = now;
+    appendSubscriptionHistory(db, {
+      subscriptionId: sub.id,
+      organizationId: org.id,
+      organizationName: org.instituteName,
+      action: 'SUSPENDED',
+      fromStatus: 'ACTIVE',
+      toStatus: 'PAST_DUE',
+      amount: pay.amount,
+      actor: input.actor,
+      reason:
+        input.reason?.trim() ||
+        `Deleted verified payment ${pay.receiptNumber || pay.utrOrReference || pay.id} -> reverted subscription to PAST_DUE.`,
+    });
+  }
+
+  appendAuditLog(db, {
+    actor: input.actor,
+    actorType: 'OWNER',
+    action: 'PAYMENT_DELETED',
+    resourceType: 'Payment',
+    resourceId: pay.id,
+    ip: input.ip,
+    details: `Deleted payment ${pay.utrOrReference || pay.gatewayPaymentId || pay.id} (${pay.organizationName}, ₹${pay.amount}, was ${pay.status})${
+      inv ? ` -> Invoice ${inv.invoiceNumber} now ${inv.status} (due ₹${inv.balanceDue ?? inv.totalAmount})` : ''
+    }${input.reason ? ` | Reason: ${input.reason.trim()}` : ''}.`,
+    status: 'SUCCESS',
+  });
+
+  return {
+    deletedPaymentId: pay.id,
+    organizationId: pay.organizationId,
+    invoice: inv,
+    subscription: sub,
+  };
 }
 
 export function buildPaymentReceipt(db: SalarDatabaseSchema, paymentId: string): PaymentReceiptData {

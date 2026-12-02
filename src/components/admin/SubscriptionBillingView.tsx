@@ -48,6 +48,9 @@ export const SubscriptionBillingView: React.FC = () => {
       try {
         const res = await salarApi.getPublicPortalBilling(tenantContext?.organizationId);
         setSummary(res);
+        setReceipt((prev) =>
+          prev && !(res.payments || []).some((p) => p.id === prev.paymentId) ? null : prev
+        );
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Unable to load portal subscription and billing status.');
       } finally {
