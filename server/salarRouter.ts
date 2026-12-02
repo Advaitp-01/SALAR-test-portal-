@@ -7135,6 +7135,234 @@ export function createSalarRouter(): express.Router {
     res.status(400).json({ error: 'Unsupported student action.' });
   });
 
+  router.post('/public/cbt/admin/attempt/update', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (resolved.blocked || resolved.readOnly) {
+      res.status(403).json({ error: resolved.blockReason || 'Portal is in Read-Only mode.' });
+      return;
+    }
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const attemptId = typeof req.body?.attemptId === 'string' ? req.body.attemptId.trim() : '';
+    const updates =
+      req.body?.updates && typeof req.body.updates === 'object'
+        ? (req.body.updates as Record<string, unknown>)
+        : null;
+    if (!isValidDocId(attemptId) || !updates) {
+      res.status(400).json({ error: 'Valid attempt ID and update payload are required.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    if (!store.collections['examAttempts']) store.collections['examAttempts'] = {};
+
+    const existing = store.collections['examAttempts'][attemptId];
+    const stub =
+      req.body?.attemptStub && typeof req.body.attemptStub === 'object'
+        ? { ...(req.body.attemptStub as Record<string, unknown>) }
+        : null;
+    if (stub) delete stub.id;
+
+    const baseAttempt = existing || stub;
+    if (!baseAttempt) {
+      res.status(404).json({ error: 'Result record not found.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const nextRecord: Record<string, unknown> = { ...baseAttempt };
+
+    if (typeof updates.studentName === 'string' && updates.studentName.trim()) {
+      nextRecord.studentName = updates.studentName.trim().slice(0, 120);
+    }
+    if (typeof updates.rollNumber === 'string') {
+      nextRecord.rollNumber = updates.rollNumber.trim().slice(0, 40);
+    }
+    if (typeof updates.classLevel === 'string') {
+      nextRecord.classLevel = updates.classLevel.trim().slice(0, 40);
+    }
+    if (typeof updates.examTitle === 'string' && updates.examTitle.trim()) {
+      nextRecord.examTitle = updates.examTitle.trim().slice(0, 200);
+    }
+    if (typeof updates.examCode === 'string') {
+      nextRecord.examCode = updates.examCode.trim().slice(0, 40);
+    }
+    if (typeof updates.status === 'string' && ['IN_PROGRESS', 'SUBMITTED', 'EVALUATED'].includes(updates.status)) {
+      nextRecord.status = updates.status;
+    }
+    if (typeof updates.resultsPublished === 'boolean') {
+      nextRecord.resultsPublished = updates.resultsPublished;
+    }
+    const numKeys = [
+      'finalScore',
+      'autoScore',
+      'manualAdjustment',
+      'totalMarks',
+      'percentage',
+      'accuracy',
+      'correctCount',
+      'incorrectCount',
+      'unattemptedCount',
+    ] as const;
+    for (const key of numKeys) {
+      if (updates[key] !== undefined && Number.isFinite(Number(updates[key]))) {
+        const val = Number(updates[key]);
+        nextRecord[key] = key === 'totalMarks' ? Math.max(1, val) : val;
+      }
+    }
+    if (nextRecord.status !== 'IN_PROGRESS' && !nextRecord.submittedAt) {
+      nextRecord.submittedAt = now;
+    }
+    nextRecord.updatedAt = now;
+
+    store.collections['examAttempts'][attemptId] = nextRecord;
+
+    // Update any matching sharedResults snapshot
+    if (store.collections['sharedResults']) {
+      for (const [sid, sdoc] of Object.entries(store.collections['sharedResults'])) {
+        if (sdoc && String(sdoc.attemptId || '') === attemptId) {
+          store.collections['sharedResults'][sid] = {
+            ...sdoc,
+            attempt: { id: attemptId, ...nextRecord },
+            updatedAt: now,
+          };
+        }
+      }
+    }
+
+    // Recompute student's attempt summary metrics
+    const targetUid = String(nextRecord.studentUid || '');
+    const targetSid = String(nextRecord.studentId || targetUid);
+    const stuCol = store.collections['students'] || {};
+    const matchedStu = Object.entries(stuCol).find(
+      ([sid, sdata]) => sid === targetSid || sid === targetUid || sdata.uid === targetUid
+    );
+    if (matchedStu) {
+      const [sid, sdata] = matchedStu;
+      const allForStudent = Object.values(store.collections['examAttempts']).filter(
+        (a) =>
+          (a.studentUid === targetUid || a.studentId === sid) &&
+          (a.status === 'SUBMITTED' || a.status === 'EVALUATED')
+      );
+      const avgPct =
+        allForStudent.length > 0
+          ? Math.round(
+              (allForStudent.reduce((sum, a) => sum + Number(a.percentage || 0), 0) / allForStudent.length) * 10
+            ) / 10
+          : 0;
+      store.collections['students'][sid] = {
+        ...sdata,
+        attemptsCount: allForStudent.length,
+        avgPercentage: avgPct,
+        updatedAt: now,
+      };
+    }
+
+    writeTenantStore(resolved.org.tenantId, store);
+    res.json({ ok: true, attempt: { id: attemptId, ...nextRecord } });
+  });
+
+  router.post('/public/cbt/admin/attempt/delete', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    if (resolved.blocked || resolved.readOnly) {
+      res.status(403).json({ error: resolved.blockReason || 'Portal is in Read-Only mode.' });
+      return;
+    }
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
+      res.status(401).json({ error: 'Admin authorization required.' });
+      return;
+    }
+
+    const rawIds: unknown[] = Array.isArray(req.body?.attemptIds)
+      ? req.body.attemptIds
+      : typeof req.body?.attemptId === 'string'
+      ? [req.body.attemptId]
+      : [];
+    const ids = Array.from(
+      new Set(rawIds.filter((id): id is string => typeof id === 'string' && isValidDocId(id.trim())).map((s) => s.trim()))
+    );
+    if (ids.length === 0) {
+      res.status(400).json({ error: 'At least one valid attempt ID is required.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    if (!store.collections['examAttempts']) store.collections['examAttempts'] = {};
+
+    const now = new Date().toISOString();
+    const affectedUids = new Set<string>();
+    let deletedCount = 0;
+
+    for (const id of ids) {
+      const existing = store.collections['examAttempts'][id];
+      if (existing) {
+        if (typeof existing.studentUid === 'string' && existing.studentUid) {
+          affectedUids.add(existing.studentUid);
+        }
+        if (typeof existing.studentId === 'string' && existing.studentId) {
+          affectedUids.add(existing.studentId);
+        }
+        delete store.collections['examAttempts'][id];
+        deletedCount += 1;
+      }
+      if (store.collections['sharedResults']) {
+        for (const [sid, sdoc] of Object.entries(store.collections['sharedResults'])) {
+          if (sdoc && String(sdoc.attemptId || '') === id) {
+            delete store.collections['sharedResults'][sid];
+          }
+        }
+      }
+    }
+
+    if (affectedUids.size > 0 && store.collections['students']) {
+      for (const [sid, sdata] of Object.entries(store.collections['students'])) {
+        const uid = String(sdata.uid || sid);
+        if (!affectedUids.has(sid) && !affectedUids.has(uid)) continue;
+        const allForStudent = Object.values(store.collections['examAttempts']).filter(
+          (a) =>
+            (a.studentUid === uid || a.studentId === sid) &&
+            (a.status === 'SUBMITTED' || a.status === 'EVALUATED')
+        );
+        const avgPct =
+          allForStudent.length > 0
+            ? Math.round(
+                (allForStudent.reduce((sum, a) => sum + Number(a.percentage || 0), 0) / allForStudent.length) * 10
+              ) / 10
+            : 0;
+        store.collections['students'][sid] = {
+          ...sdata,
+          attemptsCount: allForStudent.length,
+          avgPercentage: avgPct,
+          updatedAt: now,
+        };
+      }
+    }
+
+    writeTenantStore(resolved.org.tenantId, store);
+    res.json({ ok: true, deletedCount });
+  });
+
   // Publish & Retrieve Shareable Parent Scorecard Link
   router.post('/public/cbt/admin/share-result', async (req: Request, res: Response) => {
     if (!verifyCsrfRequest(req)) {

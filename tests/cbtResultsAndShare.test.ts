@@ -555,6 +555,200 @@ describe('CBT Results Sync & Parent Share PDF/WhatsApp Link Suite', () => {
     assert.equal(resolveRes.data.cbtPolicy?.requireEarlySubmitConfirm, true);
     assert.equal(resolveRes.data.cbtPolicy?.earlySubmitLockMinutes, 15);
   });
+
+  it('allows admin to edit result details, sync shared links, delete single results, and bulk-delete multiple results', async () => {
+    assert.ok(tenantOrgId && tenantAdminCookie);
+
+    // Register student via quick-join on isolated tenant
+    const qjRes = await apiJson<{ ok: boolean; student: { id: string; uid: string; name: string } }>(
+      '/api/public/cbt/quick-join',
+      {
+        method: 'POST',
+        body: {
+          orgId: tenantOrgId,
+          name: 'Kabir Kulkarni',
+          mobile: '9822099887',
+          classLevel: 'Class 12th',
+          collegeName: 'Modern Junior College',
+          targetExam: 'JEE Main',
+        },
+      }
+    );
+    assert.equal(qjRes.status, 201);
+    const stuUid = qjRes.data.student.uid;
+
+    // Submit 3 distinct attempts
+    for (const item of [
+      { id: 'att_ed_1', score: 60, pct: 60, code: 'ED-01' },
+      { id: 'att_ed_2', score: 80, pct: 80, code: 'ED-02' },
+      { id: 'att_ed_3', score: 90, pct: 90, code: 'ED-03' },
+    ]) {
+      const subRes = await apiJson<{ ok: boolean }>('/api/public/cbt/attempt', {
+        method: 'POST',
+        body: {
+          orgId: tenantOrgId,
+          attemptId: item.id,
+          attempt: {
+            examId: `ex_${item.code}`,
+            examTitle: `Mock Test ${item.code}`,
+            examCode: item.code,
+            studentUid: stuUid,
+            studentId: stuUid,
+            studentName: 'Kabir Kulkarni',
+            rollNumber: 'ROLL-101',
+            classLevel: 'Class 12th',
+            startedAt: '2026-12-01T09:00:00.000Z',
+            submittedAt: '2026-12-01T10:00:00.000Z',
+            status: 'SUBMITTED',
+            autoScore: item.score,
+            finalScore: item.score,
+            totalMarks: 100,
+            percentage: item.pct,
+            accuracy: item.pct,
+            correctCount: item.score / 4,
+            incorrectCount: 0,
+            unattemptedCount: 25 - item.score / 4,
+            resultsPublished: true,
+          },
+        },
+      });
+      assert.equal(subRes.status, 200);
+    }
+
+    // Create parent scorecard share link for att_ed_1
+    const shareRes = await apiJson<{ ok: boolean; shareId: string; shareToken: string }>(
+      '/api/public/cbt/admin/share-result',
+      {
+        method: 'POST',
+        cookie: tenantAdminCookie,
+        body: {
+          orgId: tenantOrgId,
+          attempt: {
+            id: 'att_ed_1',
+            examId: 'ex_ED-01',
+            examTitle: 'Mock Test ED-01',
+            studentUid: stuUid,
+            studentName: 'Kabir Kulkarni',
+            rollNumber: 'ROLL-101',
+            classLevel: 'Class 12th',
+            startedAt: '2026-12-01T09:00:00.000Z',
+            submittedAt: '2026-12-01T10:00:00.000Z',
+            status: 'SUBMITTED',
+            finalScore: 60,
+            totalMarks: 100,
+            percentage: 60,
+            resultsPublished: true,
+          },
+        },
+      }
+    );
+    assert.equal(shareRes.status, 200);
+    const { shareId, shareToken } = shareRes.data;
+
+    // Unauthorized update must be rejected
+    const unauthRes = await apiJson('/api/public/cbt/admin/attempt/update', {
+      method: 'POST',
+      body: {
+        orgId: tenantOrgId,
+        attemptId: 'att_ed_1',
+        updates: { studentName: 'Hack Attempt' },
+      },
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // Admin edits result details for att_ed_1
+    const editRes = await apiJson<{ ok: boolean; attempt: ExamAttempt }>('/api/public/cbt/admin/attempt/update', {
+      method: 'POST',
+      cookie: tenantAdminCookie,
+      body: {
+        orgId: tenantOrgId,
+        attemptId: 'att_ed_1',
+        updates: {
+          studentName: 'Kabir M. Kulkarni',
+          rollNumber: 'ROLL-101-A',
+          classLevel: 'Dropper / Repeater',
+          status: 'EVALUATED',
+          finalScore: 76,
+          totalMarks: 100,
+          percentage: 76,
+          accuracy: 85,
+          correctCount: 19,
+          incorrectCount: 3,
+          unattemptedCount: 3,
+          manualAdjustment: 16,
+          resultsPublished: true,
+        },
+      },
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.data.ok, true);
+    assert.equal(editRes.data.attempt.studentName, 'Kabir M. Kulkarni');
+    assert.equal(editRes.data.attempt.rollNumber, 'ROLL-101-A');
+    assert.equal(editRes.data.attempt.finalScore, 76);
+    assert.equal(editRes.data.attempt.status, 'EVALUATED');
+
+    // Existing shared link immediately reflects edited studentName & score
+    const sharedAfterEdit = await apiJson<{ ok: boolean; attempt: ExamAttempt }>(
+      `/api/public/cbt/result?id=${shareId}&t=${encodeURIComponent(shareToken)}&orgId=${tenantOrgId}`
+    );
+    assert.equal(sharedAfterEdit.status, 200);
+    assert.equal(sharedAfterEdit.data.attempt.studentName, 'Kabir M. Kulkarni');
+    assert.equal(sharedAfterEdit.data.attempt.finalScore, 76);
+
+    // Single delete att_ed_1 -> cleans up share link and updates student average ((80+90)/2 = 85)
+    const singleDel = await apiJson<{ ok: boolean; deletedCount: number }>('/api/public/cbt/admin/attempt/delete', {
+      method: 'POST',
+      cookie: tenantAdminCookie,
+      body: {
+        orgId: tenantOrgId,
+        attemptId: 'att_ed_1',
+      },
+    });
+    assert.equal(singleDel.status, 200);
+    assert.equal(singleDel.data.deletedCount, 1);
+
+    const sharedAfterDel = await apiJson(
+      `/api/public/cbt/result?id=${shareId}&t=${encodeURIComponent(shareToken)}&orgId=${tenantOrgId}`
+    );
+    assert.equal(sharedAfterDel.status, 404);
+
+    const recMid = await apiJson<{
+      ok: boolean;
+      examAttempts: ExamAttempt[];
+      students: Array<{ id: string; uid?: string; attemptsCount?: number; avgPercentage?: number }>;
+    }>(`/api/public/cbt/admin/records?orgId=${tenantOrgId}`, { cookie: tenantAdminCookie });
+    assert.equal(recMid.status, 200);
+    const midIds = recMid.data.examAttempts.map((a) => a.id);
+    assert.ok(!midIds.includes('att_ed_1'));
+    assert.ok(midIds.includes('att_ed_2'));
+    assert.ok(midIds.includes('att_ed_3'));
+    const stuMid = recMid.data.students.find((s) => s.uid === stuUid || s.id === stuUid);
+    assert.equal(stuMid?.attemptsCount, 2);
+    assert.equal(stuMid?.avgPercentage, 85);
+
+    // Bulk delete remaining attempts (att_ed_2, att_ed_3)
+    const bulkDel = await apiJson<{ ok: boolean; deletedCount: number }>('/api/public/cbt/admin/attempt/delete', {
+      method: 'POST',
+      cookie: tenantAdminCookie,
+      body: {
+        orgId: tenantOrgId,
+        attemptIds: ['att_ed_2', 'att_ed_3'],
+      },
+    });
+    assert.equal(bulkDel.status, 200);
+    assert.equal(bulkDel.data.deletedCount, 2);
+
+    const recEnd = await apiJson<{
+      ok: boolean;
+      examAttempts: ExamAttempt[];
+      students: Array<{ id: string; uid?: string; attemptsCount?: number; avgPercentage?: number }>;
+    }>(`/api/public/cbt/admin/records?orgId=${tenantOrgId}`, { cookie: tenantAdminCookie });
+    assert.equal(recEnd.status, 200);
+    const endIds = recEnd.data.examAttempts.map((a) => a.id);
+    assert.ok(!endIds.includes('att_ed_2'));
+    assert.ok(!endIds.includes('att_ed_3'));
+    const stuEnd = recEnd.data.students.find((s) => s.uid === stuUid || s.id === stuUid);
+    assert.equal(stuEnd?.attemptsCount, 0);
+    assert.equal(stuEnd?.avgPercentage, 0);
+  });
 });
-
-

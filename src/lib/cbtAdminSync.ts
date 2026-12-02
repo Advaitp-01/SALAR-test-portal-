@@ -303,6 +303,64 @@ export async function mutateServerStudent(params: {
   }
 }
 
+export async function updateServerAttempt(params: {
+  orgId?: string;
+  attemptId: string;
+  attemptStub?: ExamAttempt;
+  updates: Partial<ExamAttempt>;
+}): Promise<{ ok: boolean; error?: string }> {
+  const orgId = params.orgId || DEFAULT_ROOT_ORG_ID;
+  try {
+    const headers = await buildAdminAuthHeaders(orgId, true);
+    const res = await fetch('/api/public/cbt/admin/attempt/update', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        orgId,
+        attemptId: params.attemptId,
+        attemptStub: params.attemptStub,
+        updates: params.updates,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (res.ok && data.ok) {
+      triggerAdminCbtRefresh();
+      return { ok: true };
+    }
+    return { ok: false, error: data.error || `Failed to update result (${res.status})` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error updating result.' };
+  }
+}
+
+export async function deleteServerAttempts(params: {
+  orgId?: string;
+  attemptIds: string[];
+}): Promise<{ ok: boolean; deletedCount?: number; error?: string }> {
+  const orgId = params.orgId || DEFAULT_ROOT_ORG_ID;
+  try {
+    const headers = await buildAdminAuthHeaders(orgId, true);
+    const res = await fetch('/api/public/cbt/admin/attempt/delete', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        orgId,
+        attemptIds: params.attemptIds,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; deletedCount?: number; error?: string };
+    if (res.ok && data.ok) {
+      triggerAdminCbtRefresh();
+      return { ok: true, deletedCount: data.deletedCount };
+    }
+    return { ok: false, error: data.error || `Failed to delete result (${res.status})` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error removing result.' };
+  }
+}
+
 export async function shareServerResult(params: {
   orgId?: string;
   attempt: ExamAttempt;

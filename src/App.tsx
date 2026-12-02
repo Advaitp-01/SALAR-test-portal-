@@ -266,27 +266,26 @@ const PortalShell: React.FC = () => {
     updateMeta('meta[property="og:title"]', nextTitle);
     updateMeta('meta[property="og:description"]', nextDesc);
 
-    const salarIconHref = '/salar-icon.svg';
+    const salarIconDataUri =
+      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none'%3E%3Crect width='48' height='48' rx='10' fill='%23080808'/%3E%3Cpath d='M5.5 27.2V16C5.5 10.201 10.201 5.5 16 5.5H32C37.799 5.5 42.5 10.201 42.5 16V16.8' stroke='%239BFF00' stroke-width='4.3'/%3E%3Cpath d='M42.5 20.8V32C42.5 37.799 37.799 42.5 32 42.5H16C10.201 42.5 5.5 37.799 5.5 32V31.2' stroke='%239BFF00' stroke-width='4.3'/%3E%3Cpath d='M32.5 15.8H20.8C18.149 15.8 16 17.636 16 19.9C16 22.164 18.149 24 20.8 24H27.2C29.851 24 32 25.836 32 28.1C32 30.364 29.851 32.2 27.2 32.2H15.5' stroke='%239BFF00' stroke-width='4.3'/%3E%3C/svg%3E";
     const customFavicon =
-      settings.faviconUrl && settings.faviconUrl !== '/assets/gurukul/favicon.png'
+      settings.faviconUrl &&
+      settings.faviconUrl !== '/assets/gurukul/favicon.png' &&
+      settings.faviconUrl !== '/salar-icon.svg'
         ? settings.faviconUrl
         : '';
     const iconHref = isOwnerRoute
-      ? salarIconHref
-      : customFavicon || (isIsolatedTenant && settings.logoUrl ? settings.logoUrl : salarIconHref);
+      ? salarIconDataUri
+      : customFavicon || (isIsolatedTenant && settings.logoUrl ? settings.logoUrl : salarIconDataUri);
     if (iconHref) {
-      let iconEl = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-      if (!iconEl) {
-        iconEl = document.createElement('link');
-        iconEl.rel = 'icon';
-        document.head.appendChild(iconEl);
-      }
+      document.querySelectorAll('link[rel*="icon"]').forEach((el) => el.remove());
+      const iconEl = document.createElement('link');
+      iconEl.rel = 'icon';
       if (iconHref.endsWith('.svg') || iconHref.startsWith('data:image/svg+xml')) {
         iconEl.type = 'image/svg+xml';
-      } else {
-        iconEl.removeAttribute('type');
       }
       iconEl.href = iconHref;
+      document.head.appendChild(iconEl);
     }
   }, [
     isOwnerRoute,

@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { collection, doc, onSnapshot, updateDoc } from '../../lib/tenantDb';
+import { collection, deleteDoc, doc, onSnapshot, updateDoc } from '../../lib/tenantDb';
 import {
   AlertCircle,
+  AlertTriangle,
   Award,
   BarChart3,
   Check,
   CheckCircle2,
   Copy,
   Download,
+  Edit3,
   Eye,
   EyeOff,
   FileText,
@@ -16,6 +18,7 @@ import {
   RefreshCw,
   Search,
   Share2,
+  Trash2,
   Trophy,
   X,
 } from 'lucide-react';
@@ -26,10 +29,12 @@ import { exportToCsv } from '../../lib/portalService';
 import { generateStudentResultPdf } from '../../lib/resultPdf';
 import { useAuth } from '../../context/AuthContext';
 import {
+  deleteServerAttempts,
   mergeExamAttempts,
   mergeStudentsList,
   publishServerAttempts,
   shareServerResult,
+  updateServerAttempt,
   useAdminServerCbtSync,
 } from '../../lib/cbtAdminSync';
 import { MathText } from '../MathText';
@@ -78,6 +83,30 @@ export const ResultsView: React.FC = () => {
 
   const [detailAttempt, setDetailAttempt] = useState<ExamAttempt | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // Edit Result Details Modal state
+  const [editAttempt, setEditAttempt] = useState<ExamAttempt | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editRoll, setEditRoll] = useState('');
+  const [editClass, setEditClass] = useState('');
+  const [editStatus, setEditStatus] = useState<'IN_PROGRESS' | 'SUBMITTED' | 'EVALUATED'>('SUBMITTED');
+  const [editScore, setEditScore] = useState('0');
+  const [editTotalMarks, setEditTotalMarks] = useState('100');
+  const [editPercentage, setEditPercentage] = useState('0');
+  const [editAccuracy, setEditAccuracy] = useState('0');
+  const [editCorrect, setEditCorrect] = useState('0');
+  const [editIncorrect, setEditIncorrect] = useState('0');
+  const [editUnattempted, setEditUnattempted] = useState('0');
+  const [editAdjustment, setEditAdjustment] = useState('0');
+  const [editPublished, setEditPublished] = useState(true);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState('');
+
+  // Remove / Delete Result Confirmation Modal state
+  const [deleteTargets, setDeleteTargets] = useState<ExamAttempt[]>([]);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   // Share Result with Parent (PDF + WhatsApp Link) Modal state
   const [shareAttempt, setShareAttempt] = useState<ExamAttempt | null>(null);
@@ -323,6 +352,211 @@ export const ResultsView: React.FC = () => {
     });
     setPdfNotice(`Saved ${filename}`);
     window.setTimeout(() => setPdfNotice(''), 3500);
+  };
+
+  const showActionNotice = (msg: string) => {
+    setPdfNotice(msg);
+    window.setTimeout(() => setPdfNotice(''), 4000);
+  };
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allFilteredSelected =
+    filteredAttempts.length > 0 && filteredAttempts.every((a) => selectedIds.has(a.id));
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filteredAttempts.map((a) => a.id)));
+    }
+  };
+
+  const openEditModal = (att: ExamAttempt) => {
+    setEditAttempt(att);
+    setEditName(att.studentName || '');
+    setEditRoll(att.rollNumber || '');
+    setEditClass(att.classLevel || 'Class 12th');
+    setEditStatus(att.status || 'SUBMITTED');
+    setEditScore(String(att.finalScore ?? att.autoScore ?? 0));
+    setEditTotalMarks(String(att.totalMarks || 100));
+    setEditPercentage(String(att.percentage ?? 0));
+    setEditAccuracy(String(att.accuracy ?? 0));
+    setEditCorrect(String(att.correctCount ?? 0));
+    setEditIncorrect(String(att.incorrectCount ?? 0));
+    setEditUnattempted(String(att.unattemptedCount ?? 0));
+    setEditAdjustment(String(att.manualAdjustment ?? 0));
+    setEditPublished(att.resultsPublished ?? true);
+    setEditError('');
+  };
+
+  const handleEditScoreOrTotalChange = (nextScoreStr: string, nextTotalStr: string) => {
+    setEditScore(nextScoreStr);
+    setEditTotalMarks(nextTotalStr);
+    const s = Number(nextScoreStr);
+    const t = Number(nextTotalStr);
+    if (Number.isFinite(s) && Number.isFinite(t) && t > 0) {
+      setEditPercentage(String(Math.round((s / t) * 1000) / 10));
+    }
+  };
+
+  const handleEditCountsChange = (cStr: string, iStr: string) => {
+    setEditCorrect(cStr);
+    setEditIncorrect(iStr);
+    const c = Math.max(0, Number(cStr) || 0);
+    const i = Math.max(0, Number(iStr) || 0);
+    const tot = c + i;
+    setEditAccuracy(tot > 0 ? String(Math.round((c / tot) * 1000) / 10) : '0');
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editAttempt) return;
+    const cleanName = editName.trim().slice(0, 120);
+    if (cleanName.length < 2) {
+      setEditError('Student Name is required.');
+      return;
+    }
+    const cleanTotal = Math.max(1, Number(editTotalMarks) || 1);
+    const cleanScore = Number(editScore) || 0;
+    const cleanPct = Number(editPercentage) || 0;
+    const cleanAcc = Number(editAccuracy) || 0;
+    const cleanCorrect = Math.max(0, Math.round(Number(editCorrect) || 0));
+    const cleanIncorrect = Math.max(0, Math.round(Number(editIncorrect) || 0));
+    const cleanUnattempted = Math.max(0, Math.round(Number(editUnattempted) || 0));
+    const cleanAdjustment = Number(editAdjustment) || 0;
+    const now = new Date().toISOString();
+
+    const firestoreSafeUpdates = {
+      studentName: cleanName,
+      rollNumber: editRoll.trim().slice(0, 40),
+      classLevel: editClass.trim().slice(0, 40),
+      status: editStatus,
+      finalScore: cleanScore,
+      totalMarks: cleanTotal,
+      manualAdjustment: cleanAdjustment,
+      percentage: cleanPct,
+      accuracy: cleanAcc,
+      correctCount: cleanCorrect,
+      incorrectCount: cleanIncorrect,
+      unattemptedCount: cleanUnattempted,
+      resultsPublished: editPublished,
+      updatedAt: now,
+      ...(editStatus !== 'IN_PROGRESS' && !editAttempt.submittedAt ? { submittedAt: now } : {}),
+    };
+
+    setEditSaving(true);
+    setEditError('');
+    try {
+      let firestoreOk = false;
+      if (isIsolatedTenant) {
+        await updateDoc(doc(db, 'examAttempts', editAttempt.id), firestoreSafeUpdates);
+        firestoreOk = true;
+      } else if (firebaseUser && !editAttempt.id.startsWith('att_') && !editAttempt.id.startsWith('qj_')) {
+        try {
+          await updateDoc(doc(db, 'examAttempts', editAttempt.id), firestoreSafeUpdates);
+          firestoreOk = true;
+        } catch {
+          // Server-stored attempts (e.g. Quick Join) are updated below
+        }
+      }
+
+      const serverRes = await updateServerAttempt({
+        orgId: tenantContext?.organizationId,
+        attemptId: editAttempt.id,
+        attemptStub: editAttempt,
+        updates: firestoreSafeUpdates,
+      });
+
+      if (!firestoreOk && !serverRes.ok) {
+        setEditError(serverRes.error || 'Unable to update result details.');
+        return;
+      }
+
+      await refreshServerRecords();
+      if (detailAttempt?.id === editAttempt.id) {
+        setDetailAttempt({ ...detailAttempt, ...firestoreSafeUpdates });
+      }
+      setEditAttempt(null);
+      showActionNotice(`Updated result details for ${cleanName}.`);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Failed to update result.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (deleteTargets.length === 0) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      let anyFirestoreDeleted = false;
+      const targetIds = deleteTargets.map((a) => a.id);
+
+      for (const att of deleteTargets) {
+        if (isIsolatedTenant) {
+          try {
+            await deleteDoc(doc(db, 'examAttempts', att.id));
+            anyFirestoreDeleted = true;
+          } catch {
+            // fallback to bulk delete endpoint below
+          }
+        } else if (firebaseUser && !att.id.startsWith('att_') && !att.id.startsWith('qj_')) {
+          try {
+            await deleteDoc(doc(db, 'examAttempts', att.id));
+            anyFirestoreDeleted = true;
+          } catch {
+            // Quick Join attempts live in server runtime store
+          }
+        }
+        try {
+          if (att.examId && att.studentUid) {
+            window.localStorage.removeItem(`salar_cbt_local_${att.examId}_${att.studentUid}`);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      const serverDel = await deleteServerAttempts({
+        orgId: tenantContext?.organizationId,
+        attemptIds: targetIds,
+      });
+
+      if (!anyFirestoreDeleted && !serverDel.ok) {
+        setDeleteError(serverDel.error || 'Unable to remove selected result record(s).');
+        return;
+      }
+
+      await refreshServerRecords();
+      const deletedSet = new Set(targetIds);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        targetIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (detailAttempt && deletedSet.has(detailAttempt.id)) {
+        setDetailAttempt(null);
+      }
+      if (editAttempt && deletedSet.has(editAttempt.id)) {
+        setEditAttempt(null);
+      }
+      const count = deleteTargets.length;
+      setDeleteTargets([]);
+      showActionNotice(`Removed ${count} result record${count > 1 ? 's' : ''}.`);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to remove result(s).');
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const buildShareLink = (res: { shareId: string; shareToken: string; orgId: string; portalSlug?: string }) => {
@@ -630,12 +864,51 @@ export const ResultsView: React.FC = () => {
         </select>
       </div>
 
+      {/* Bulk Selection Action Bar */}
+      {selectedIds.size > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="font-semibold text-amber-950">
+            {selectedIds.size} result record{selectedIds.size > 1 ? 's' : ''} selected
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="px-3 py-1.5 font-semibold border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 rounded-lg"
+            >
+              Clear Selection
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const chosen = attempts.filter((a) => selectedIds.has(a.id));
+                setDeleteError('');
+                setDeleteTargets(chosen);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Remove Selected ({selectedIds.size})
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Results Table */}
       <div className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-mono text-slate-500 uppercase">
+                <th className="pl-4 pr-2 py-3 w-8">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    onChange={toggleSelectAllFiltered}
+                    aria-label="Select all filtered results"
+                    className="rounded border-slate-300"
+                  />
+                </th>
                 <th className="px-4 py-3">Rank</th>
                 <th className="px-4 py-3">Student</th>
                 <th className="px-4 py-3">Examination</th>
@@ -649,13 +922,13 @@ export const ResultsView: React.FC = () => {
             <tbody className="divide-y divide-slate-100 text-xs">
               {loading ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-slate-500 font-mono">
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500 font-mono">
                     Loading examination attempts...
                   </td>
                 </tr>
               ) : filteredAttempts.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
                     No matching examination records found.
                   </td>
                 </tr>
@@ -665,8 +938,18 @@ export const ResultsView: React.FC = () => {
                   const published = att.resultsPublished ?? true;
                   const finalScore = att.finalScore ?? att.autoScore ?? 0;
                   const isCompleted = att.status !== 'IN_PROGRESS';
+                  const isSelected = selectedIds.has(att.id);
                   return (
-                    <tr key={att.id} className="hover:bg-slate-50/80">
+                    <tr key={att.id} className={isSelected ? 'bg-blue-50/40' : 'hover:bg-slate-50/80'}>
+                      <td className="pl-4 pr-2 py-3">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectId(att.id)}
+                          aria-label={`Select result for ${att.studentName}`}
+                          className="rounded border-slate-300"
+                        />
+                      </td>
                       <td className="px-4 py-3 font-mono font-bold text-[#0032A0] tabular-nums">
                         {rank ? `#${rank}` : '—'}
                       </td>
@@ -728,7 +1011,7 @@ export const ResultsView: React.FC = () => {
                                 type="button"
                                 onClick={() => handleDownloadPdf(att)}
                                 title="Download Official Result PDF"
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 border border-[#E2E8F0] hover:bg-slate-100 rounded-lg"
+                                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-slate-700 border border-[#E2E8F0] hover:bg-slate-100 rounded-lg"
                               >
                                 <FileText className="w-3.5 h-3.5 text-[#0032A0]" />
                                 PDF
@@ -737,10 +1020,10 @@ export const ResultsView: React.FC = () => {
                                 type="button"
                                 onClick={() => openShareModal(att)}
                                 title="Share Result PDF & WhatsApp Link with Parent"
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg"
+                                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg"
                               >
                                 <Share2 className="w-3.5 h-3.5" />
-                                Share Parent
+                                Share
                               </button>
                             </>
                           )}
@@ -750,6 +1033,27 @@ export const ResultsView: React.FC = () => {
                             className="px-2.5 py-1.5 text-xs font-semibold text-[#0032A0] border border-[#E2E8F0] hover:bg-blue-50 rounded-lg"
                           >
                             View Paper
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(att)}
+                            title="Edit Result Details"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-slate-700 border border-[#E2E8F0] hover:bg-slate-100 rounded-lg"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-[#0032A0]" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteError('');
+                              setDeleteTargets([att]);
+                            }}
+                            title="Remove Result Entry"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-red-600 border border-red-200 hover:bg-red-50 rounded-lg"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Remove
                           </button>
                         </div>
                       </td>
@@ -776,7 +1080,7 @@ export const ResultsView: React.FC = () => {
                   {detailAttempt.percentage ?? 0}%) · Accuracy: {detailAttempt.accuracy ?? 0}%
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {detailAttempt.status !== 'IN_PROGRESS' && (
                   <>
                     <button
@@ -797,6 +1101,25 @@ export const ResultsView: React.FC = () => {
                     </button>
                   </>
                 )}
+                <button
+                  type="button"
+                  onClick={() => openEditModal(detailAttempt)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-[#0032A0]"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  Edit Details
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteError('');
+                    setDeleteTargets([detailAttempt]);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-red-200 rounded-lg hover:bg-red-50 text-red-600"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove
+                </button>
                 <button
                   type="button"
                   onClick={() => setDetailAttempt(null)}
@@ -996,6 +1319,271 @@ export const ResultsView: React.FC = () => {
                   Send on WhatsApp
                 </a>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Result Details Modal */}
+      {editAttempt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEdit}
+            className="bg-white border border-[#E2E8F0] rounded-2xl w-full max-w-xl max-h-[92vh] flex flex-col overflow-hidden shadow-xl"
+          >
+            <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">Edit Result Details</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {editAttempt.examTitle} ({editAttempt.examCode || editAttempt.examId})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditAttempt(null)}
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {editError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-700">{editError}</div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Student Name *</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={120}
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    className="w-full px-3 py-2 border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Roll Number</label>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={editRoll}
+                    onChange={(e) => setEditRoll(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Class Level</label>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={editClass}
+                    onChange={(e) => setEditClass(e.target.value)}
+                    placeholder="Class 11th / Class 12th"
+                    className="w-full px-3 py-2 border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Result Status</label>
+                  <select
+                    value={editStatus}
+                    onChange={(e) => setEditStatus(e.target.value as typeof editStatus)}
+                    className="w-full px-3 py-2 border border-[#E2E8F0] rounded-lg bg-white"
+                  >
+                    <option value="SUBMITTED">SUBMITTED</option>
+                    <option value="EVALUATED">EVALUATED</option>
+                    <option value="IN_PROGRESS">IN_PROGRESS</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Final Score</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={editScore}
+                    onChange={(e) => handleEditScoreOrTotalChange(e.target.value, editTotalMarks)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Total Marks</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={editTotalMarks}
+                    onChange={(e) => handleEditScoreOrTotalChange(editScore, e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Percentage (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={editPercentage}
+                    onChange={(e) => setEditPercentage(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Accuracy (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={editAccuracy}
+                    onChange={(e) => setEditAccuracy(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Correct</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={editCorrect}
+                    onChange={(e) => handleEditCountsChange(e.target.value, editIncorrect)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Incorrect</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={editIncorrect}
+                    onChange={(e) => handleEditCountsChange(editCorrect, e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Unattempted</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={editUnattempted}
+                    onChange={(e) => setEditUnattempted(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Adjustment (+/-)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={editAdjustment}
+                    onChange={(e) => setEditAdjustment(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-[#E2E8F0] rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 p-3 border border-[#E2E8F0] rounded-lg cursor-pointer bg-slate-50/70">
+                <span className="font-semibold text-slate-700">Visible to Student &amp; Parent Links</span>
+                <input
+                  type="checkbox"
+                  checked={editPublished}
+                  onChange={(e) => setEditPublished(e.target.checked)}
+                />
+              </label>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#E2E8F0] bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditAttempt(null)}
+                className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-lg text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {editSaving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirm Remove Result Modal */}
+      {deleteTargets.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl w-full max-w-md overflow-hidden shadow-xl">
+            <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between bg-red-50/70">
+              <div className="flex items-center gap-2 text-red-700">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="font-display font-bold text-base">
+                  Remove {deleteTargets.length > 1 ? `${deleteTargets.length} Result Records` : 'Result Record'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTargets([])}
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs">
+              {deleteError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-700">{deleteError}</div>
+              )}
+              <p className="text-slate-600 leading-relaxed">
+                This will permanently remove{' '}
+                {deleteTargets.length === 1
+                  ? 'this exam result from Results & Recording, Rank Lists, Student Portal, and any shared Parent links.'
+                  : `these ${deleteTargets.length} selected exam results from Results & Recording, Rank Lists, Student Portal, and shared Parent links.`}
+              </p>
+
+              <div className="max-h-40 overflow-y-auto border border-[#E2E8F0] rounded-lg divide-y divide-slate-100 bg-slate-50">
+                {deleteTargets.map((att) => (
+                  <div key={att.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-[#0F172A] truncate">{att.studentName}</p>
+                      <p className="text-[11px] font-mono text-slate-500 truncate">{att.examTitle}</p>
+                    </div>
+                    <span className="font-mono font-bold text-slate-700 shrink-0">
+                      {att.finalScore ?? att.autoScore ?? 0}/{att.totalMarks}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#E2E8F0] bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTargets([])}
+                className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-lg text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deleting
+                  ? 'Removing...'
+                  : deleteTargets.length > 1
+                  ? `Remove ${deleteTargets.length} Results`
+                  : 'Remove Result'}
+              </button>
             </div>
           </div>
         </div>
