@@ -6635,11 +6635,22 @@ export function createSalarRouter(): express.Router {
       .map(([id, data]) => ({ id, ...data }))
       .sort((a, b) => Number((a as { orderIndex?: number }).orderIndex ?? 0) - Number((b as { orderIndex?: number }).orderIndex ?? 0));
 
-    const settingsDoc = store.collections['settings']?.['institute'] as { instituteName?: string } | undefined;
+    const settingsDoc = store.collections['settings']?.['institute'] as
+      | { instituteName?: string; portalConfig?: Record<string, unknown> }
+      | undefined;
+    const pc = settingsDoc?.portalConfig;
+    const rawLock = Number(pc?.earlySubmitLockMinutes);
+    const cbtPolicy = {
+      autoSubmitOnExpiry: pc?.autoSubmitOnExpiry !== false,
+      allowEarlySubmit: pc?.allowEarlySubmit !== false,
+      requireEarlySubmitConfirm: pc?.requireEarlySubmitConfirm !== false,
+      earlySubmitLockMinutes: Number.isFinite(rawLock) && rawLock > 0 ? Math.min(180, Math.floor(rawLock)) : 0,
+    };
     res.json({
       found: true,
       orgId: resolved.org.id,
       instituteName: settingsDoc?.instituteName || resolved.org.instituteName,
+      cbtPolicy,
       exam: {
         id: matchedId,
         ...matchedExam,

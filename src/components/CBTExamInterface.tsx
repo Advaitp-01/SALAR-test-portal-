@@ -9,12 +9,22 @@ import {
   Clock,
   Eraser,
   Grid,
+  Lock,
   Send,
+  ShieldAlert,
   X,
   ZoomIn,
 } from 'lucide-react';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreError';
+import {
+  type CbtSubmissionPolicy,
+  evaluateEarlySubmitAvailability,
+  evaluateResumeAttemptState,
+  formatCbtClock,
+  getSafeDurationMinutes,
+  resolveCbtSubmissionPolicy,
+} from '../lib/cbtSubmissionGuard';
 import { gradeExamAttempt } from '../lib/portalService';
 import { triggerAdminCbtRefresh } from '../lib/cbtAdminSync';
 import { useAuth } from '../context/AuthContext';
@@ -39,6 +49,7 @@ interface CBTExamInterfaceProps {
   orgId?: string;
   instituteName?: string;
   skipInstructions?: boolean;
+  cbtPolicy?: Partial<CbtSubmissionPolicy>;
   onExit: () => void;
 }
 
@@ -50,9 +61,17 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
   orgId,
   instituteName,
   skipInstructions = false,
+  cbtPolicy,
   onExit,
 }) => {
-  const { firebaseUser, studentProfile, tenantContext } = useAuth();
+  const { firebaseUser, studentProfile, settings, tenantContext } = useAuth();
+  const safeDurationMinutes = useMemo(() => getSafeDurationMinutes(exam.durationMinutes), [exam.durationMinutes]);
+  const totalDurationSeconds = safeDurationMinutes * 60;
+  const policy = useMemo(
+    () => resolveCbtSubmissionPolicy({ ...(settings?.portalConfig || {}), ...(cbtPolicy || {}) }),
+    [settings?.portalConfig, cbtPolicy]
+  );
+
   const [questions, setQuestions] = useState<ExamQuestion[]>(initialQuestions || []);
   const [loading, setLoading] = useState(!(initialQuestions && initialQuestions.length > 0));
   const [phase, setPhase] = useState<'instructions' | 'active' | 'submitted'>(
@@ -64,26 +83,49 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
   const [attemptRecord, setAttemptRecord] = useState<ExamAttempt | null>(null);
   const [answers, setAnswers] = useState<Record<string, StudentAnswerEntry>>({});
   const [currentIdx, setCurrentIdx] = useState(0);
-  const [secondsLeft, setSecondsLeft] = useState(exam.durationMinutes * 60);
+  const [secondsLeft, setSecondsLeft] = useState(totalDurationSeconds);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [confirmSubmit, setConfirmSubmit] = useState(false);
+  const [earlySubmitChecked, setEarlySubmitChecked] = useState(false);
+  const [earlyLockNotice, setEarlyLockNotice] = useState('');
+  const [timeExpiredModalOpen, setTimeExpiredModalOpen] = useState(false);
+  const [expiredResumeInfo, setExpiredResumeInfo] = useState<{
+    savedCount: number;
+    expiredAtIso?: string;
+  } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
 
-  const expiresAtRef = useRef<number>(Date.now() + exam.durationMinutes * 60 * 1000);
+  const expiresAtRef = useRef<number>(Date.now() + totalDurationSeconds * 1000);
   const startedAtRef = useRef<string>(new Date().toISOString());
   const autoSubmittedRef = useRef(false);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const examSessionStartedRef = useRef<boolean>(skipInstructions);
+  const initialQuestionsRef = useRef(initialQuestions);
+  initialQuestionsRef.current = initialQuestions;
+  const directCandidateRef = useRef(directCandidate);
+  directCandidateRef.current = directCandidate;
+  const loadedSessionKeyRef = useRef<string>('');
+  const handleSubmitRef = useRef<(forcedByTimer?: boolean) => Promise<void>>(async () => {});
 
   const activeCandidateUid = directCandidate?.uid || firebaseUser?.uid || '';
   const localProgressKey = activeCandidateUid ? `salar_cbt_local_${exam.id}_${activeCandidateUid}` : '';
+  const firebaseUid = firebaseUser?.uid || '';
 
-  // Load isolated questions for THIS exam only
+  // Load isolated questions for THIS exam only — guarded so parent re-renders never wipe active exam state
   useEffect(() => {
+    const sessionKey = `${exam.id}::${activeCandidateUid}::${isPreviewMode ? 'preview' : 'live'}`;
+    if (loadedSessionKeyRef.current === sessionKey && phaseRef.current !== 'instructions') {
+      return;
+    }
+
     let active = true;
     const load = async () => {
-      let list: ExamQuestion[] = initialQuestions && initialQuestions.length > 0 ? [...initialQuestions] : [];
+      const providedQuestions = initialQuestionsRef.current;
+      let list: ExamQuestion[] = providedQuestions && providedQuestions.length > 0 ? [...providedQuestions] : [];
       if (list.length === 0) {
         setLoading(true);
         try {
@@ -93,13 +135,18 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
           if (!active) return;
           list = qSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamQuestion, 'id'>) }));
         } catch (err) {
-          if (!isPreviewMode && !directCandidate) {
+          if (!isPreviewMode && !directCandidateRef.current) {
             handleFirestoreError(err, OperationType.GET, `exams/${exam.id}/questions`);
           }
         }
       }
 
       if (!active) return;
+      if (loadedSessionKeyRef.current === sessionKey && phaseRef.current !== 'instructions') {
+        if (active) setLoading(false);
+        return;
+      }
+
       if (exam.randomizeQuestions && !isPreviewMode) {
         list = [...list].sort(() => Math.random() - 0.5);
       }
@@ -107,16 +154,18 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
 
       // Reconcile existing Firestore / tenant attempt first when signed in
       let loadedFromCloud = false;
-      if (!isPreviewMode && firebaseUser) {
+      let cloudQuerySucceeded = false;
+      if (!isPreviewMode && firebaseUid) {
         try {
           const attSnap = await getDocs(
             query(
               collection(db, 'examAttempts'),
-              where('studentUid', '==', firebaseUser.uid),
+              where('studentUid', '==', firebaseUid),
               where('examId', '==', exam.id)
             )
           );
           if (!active) return;
+          cloudQuerySucceeded = true;
           if (!attSnap.empty) {
             const sortedDocs = [...attSnap.docs].sort((a, b) => {
               const ad = a.data() as Partial<ExamAttempt>;
@@ -133,13 +182,40 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
             setAnswers(data.answers || {});
             loadedFromCloud = true;
             if (data.status === 'SUBMITTED' || data.status === 'EVALUATED') {
+              loadedSessionKeyRef.current = sessionKey;
               setPhase('submitted');
               setLoading(false);
               return;
-            } else if (data.expiresAt) {
-              const rem = Math.max(0, Math.floor((new Date(data.expiresAt).getTime() - Date.now()) / 1000));
-              expiresAtRef.current = new Date(data.expiresAt).getTime();
-              setSecondsLeft(rem);
+            }
+            const evalRes = evaluateResumeAttemptState(data, safeDurationMinutes);
+            if (evalRes.hasValidFutureWindow) {
+              expiresAtRef.current = new Date(data.expiresAt!).getTime();
+              startedAtRef.current = data.startedAt || startedAtRef.current;
+              setSecondsLeft(evalRes.remainingSeconds);
+              setExpiredResumeInfo(null);
+            } else if (evalRes.expiredWhileAway) {
+              // Previous abandoned IN_PROGRESS window already passed — NEVER auto-submit silently on entry!
+              expiresAtRef.current = Date.now() + totalDurationSeconds * 1000;
+              setSecondsLeft(totalDurationSeconds);
+              setExpiredResumeInfo({
+                savedCount: evalRes.savedAnswerCount,
+                expiredAtIso: data.expiresAt,
+              });
+              examSessionStartedRef.current = false;
+              setPhase('instructions');
+            }
+          } else if (localProgressKey) {
+            // Firestore explicitly has no attempt (e.g., admin reset attempt) — clear stale local submitted lock
+            try {
+              const raw = window.localStorage.getItem(localProgressKey);
+              if (raw) {
+                const parsed = JSON.parse(raw) as { submittedRecord?: ExamAttempt };
+                if (parsed?.submittedRecord) {
+                  window.localStorage.removeItem(localProgressKey);
+                }
+              }
+            } catch {
+              // ignore storage errors
             }
           }
         } catch {
@@ -148,7 +224,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       }
 
       // Restore local progress if resuming (or if Quick Join / offline mode)
-      if (!loadedFromCloud && localProgressKey) {
+      if (!loadedFromCloud && localProgressKey && !(cloudQuerySucceeded && firebaseUid)) {
         try {
           const raw = window.localStorage.getItem(localProgressKey);
           if (raw) {
@@ -159,6 +235,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
               submittedRecord?: ExamAttempt;
             };
             if (saved.submittedRecord) {
+              loadedSessionKeyRef.current = sessionKey;
               setAttemptRecord(saved.submittedRecord);
               setAnswers(saved.answers || {});
               setPhase('submitted');
@@ -167,22 +244,52 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
             }
             if (saved.attemptId) setAttemptId(saved.attemptId);
             if (saved.answers) setAnswers(saved.answers);
-            if (typeof saved.expiresAt === 'number' && saved.expiresAt > Date.now()) {
-              expiresAtRef.current = saved.expiresAt;
-              setSecondsLeft(Math.max(0, Math.floor((saved.expiresAt - Date.now()) / 1000)));
+            if (typeof saved.expiresAt === 'number') {
+              const localEval = evaluateResumeAttemptState(
+                {
+                  status: 'IN_PROGRESS',
+                  answers: saved.answers || {},
+                  expiresAt: new Date(saved.expiresAt).toISOString(),
+                },
+                safeDurationMinutes
+              );
+              if (localEval.hasValidFutureWindow) {
+                expiresAtRef.current = saved.expiresAt;
+                setSecondsLeft(localEval.remainingSeconds);
+                setExpiredResumeInfo(null);
+              } else if (localEval.expiredWhileAway) {
+                expiresAtRef.current = Date.now() + totalDurationSeconds * 1000;
+                setSecondsLeft(totalDurationSeconds);
+                setExpiredResumeInfo({
+                  savedCount: localEval.savedAnswerCount,
+                  expiredAtIso: new Date(saved.expiresAt).toISOString(),
+                });
+                examSessionStartedRef.current = false;
+                setPhase('instructions');
+              }
             }
           }
         } catch {
           // ignore local storage errors
         }
       }
+      loadedSessionKeyRef.current = sessionKey;
       if (active) setLoading(false);
     };
     load();
     return () => {
       active = false;
     };
-  }, [exam.id, exam.randomizeQuestions, firebaseUser, isPreviewMode, initialQuestions, directCandidate, localProgressKey]);
+  }, [
+    exam.id,
+    exam.randomizeQuestions,
+    firebaseUid,
+    activeCandidateUid,
+    isPreviewMode,
+    localProgressKey,
+    safeDurationMinutes,
+    totalDurationSeconds,
+  ]);
 
   const persistAnswers = useCallback(
     async (nextAnswers: Record<string, StudentAnswerEntry>) => {
@@ -439,33 +546,47 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     ]
   );
 
-  // Countdown timer when active
+  handleSubmitRef.current = handleSubmitExam;
+
+  // Countdown timer when active — kept stable across option clicks via handleSubmitRef
   useEffect(() => {
     if (phase !== 'active') return;
     const interval = setInterval(() => {
       const rem = Math.max(0, Math.floor((expiresAtRef.current - Date.now()) / 1000));
       setSecondsLeft(rem);
-      if (rem === 0 && !autoSubmittedRef.current) {
-        autoSubmittedRef.current = true;
-        handleSubmitExam(true);
+      if (rem === 0 && examSessionStartedRef.current && Date.now() >= expiresAtRef.current) {
+        if (policy.autoSubmitOnExpiry) {
+          if (!autoSubmittedRef.current) {
+            autoSubmittedRef.current = true;
+            void handleSubmitRef.current(true);
+          }
+        } else {
+          setTimeExpiredModalOpen(true);
+        }
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [phase, handleSubmitExam]);
+  }, [phase, policy.autoSubmitOnExpiry]);
 
-  const handleStartExam = async () => {
+  const handleStartExam = async (clearPreviousAnswers = false) => {
     if (questions.length === 0) {
       setErrorMsg('This examination has no questions yet.');
       return;
     }
 
+    setErrorMsg('');
+    setEarlyLockNotice('');
+    setTimeExpiredModalOpen(false);
+    autoSubmittedRef.current = false;
+
     const now = new Date();
-    const expires = new Date(now.getTime() + exam.durationMinutes * 60 * 1000);
+    const expires = new Date(now.getTime() + totalDurationSeconds * 1000);
     startedAtRef.current = now.toISOString();
 
     if (isPreviewMode) {
       expiresAtRef.current = expires.getTime();
-      setSecondsLeft(exam.durationMinutes * 60);
+      setSecondsLeft(totalDurationSeconds);
+      examSessionStartedRef.current = true;
       setPhase('active');
       return;
     }
@@ -473,9 +594,40 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     if (!firebaseUser && !directCandidate) return;
 
     if (attemptId && attemptRecord?.status === 'IN_PROGRESS') {
-      if (attemptRecord.expiresAt) {
-        expiresAtRef.current = new Date(attemptRecord.expiresAt).getTime();
+      const resumeEval = evaluateResumeAttemptState(attemptRecord, safeDurationMinutes, now.getTime());
+      if (resumeEval.hasValidFutureWindow && !clearPreviousAnswers) {
+        expiresAtRef.current = new Date(attemptRecord.expiresAt!).getTime();
+        startedAtRef.current = attemptRecord.startedAt || now.toISOString();
+        setSecondsLeft(resumeEval.remainingSeconds);
+      } else {
+        // Grant a clean fresh window so resuming an expired IN_PROGRESS attempt NEVER auto-submits 1s later
+        expiresAtRef.current = expires.getTime();
+        setSecondsLeft(totalDurationSeconds);
+        if (clearPreviousAnswers) {
+          setAnswers({});
+        }
+        if (localProgressKey) {
+          try {
+            window.localStorage.setItem(
+              localProgressKey,
+              JSON.stringify({
+                attemptId,
+                answers: clearPreviousAnswers ? {} : answers,
+                expiresAt: expires.getTime(),
+              })
+            );
+          } catch {
+            // ignore
+          }
+        }
+        void postAttemptToServer(attemptId, {
+          ...attemptRecord,
+          expiresAt: expires.toISOString(),
+          updatedAt: now.toISOString(),
+        });
       }
+      setExpiredResumeInfo(null);
+      examSessionStartedRef.current = true;
       setPhase('active');
       return;
     }
@@ -507,7 +659,8 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       setAttemptRecord(directAttempt);
       void postAttemptToServer(localAttId, directAttempt);
       expiresAtRef.current = expires.getTime();
-      setSecondsLeft(exam.durationMinutes * 60);
+      setSecondsLeft(totalDurationSeconds);
+      examSessionStartedRef.current = true;
       setPhase('active');
       return;
     }
@@ -537,7 +690,8 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       setAttemptRecord({ id: newAttRef.id, ...payload });
       void postAttemptToServer(newAttRef.id, { id: newAttRef.id, ...payload });
       expiresAtRef.current = expires.getTime();
-      setSecondsLeft(exam.durationMinutes * 60);
+      setSecondsLeft(totalDurationSeconds);
+      examSessionStartedRef.current = true;
       setPhase('active');
     } catch (err) {
       // Fallback gracefully to server-tracked attempt if cloud write is blocked by browser extension
@@ -548,7 +702,8 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
         setAttemptId(fallbackAttId);
         setAttemptRecord(fallbackAttempt);
         expiresAtRef.current = expires.getTime();
-        setSecondsLeft(exam.durationMinutes * 60);
+        setSecondsLeft(totalDurationSeconds);
+        examSessionStartedRef.current = true;
         setPhase('active');
       } else {
         handleFirestoreError(err, OperationType.CREATE, `examAttempts/${newAttRef.id}`);
@@ -587,12 +742,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     updateCurrentResponse(Array.from(set).sort().join(','));
   };
 
-  const formatTimer = (sec: number) => {
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
-  };
+  const formatTimer = formatCbtClock;
 
   const paletteCounts = useMemo(() => {
     let answered = 0;
@@ -606,6 +756,30 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     });
     return { answered, review, unanswered };
   }, [questions, answers]);
+
+  const earlySubmitCheck = useMemo(
+    () =>
+      evaluateEarlySubmitAvailability({
+        policy,
+        totalDurationSeconds,
+        secondsLeft,
+        isPreviewMode,
+      }),
+    [policy, totalDurationSeconds, secondsLeft, isPreviewMode]
+  );
+
+  const handleRequestSubmit = () => {
+    setEarlyLockNotice('');
+    if (!earlySubmitCheck.allowed) {
+      setEarlyLockNotice(
+        earlySubmitCheck.reason ||
+          'Early submission before the exam timer finishes is locked by your institute.'
+      );
+      return;
+    }
+    setEarlySubmitChecked(false);
+    setConfirmSubmit(true);
+  };
 
   if (loading) {
     return (
@@ -646,7 +820,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
               </div>
               <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-lg">
                 <p className="text-[11px] font-mono text-slate-500">DURATION</p>
-                <p className="font-mono text-lg font-bold text-[#0F172A] tabular-nums">{exam.durationMinutes} min</p>
+                <p className="font-mono text-lg font-bold text-[#0F172A] tabular-nums">{safeDurationMinutes} min</p>
               </div>
               <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-lg">
                 <p className="text-[11px] font-mono text-slate-500">TOTAL MARKS</p>
@@ -654,12 +828,42 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
               </div>
             </div>
 
+            {expiredResumeInfo && (
+              <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg space-y-2 text-xs text-amber-900">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      {expiredResumeInfo.savedCount > 0
+                        ? `Previous incomplete session detected (${expiredResumeInfo.savedCount} saved answers)`
+                        : 'Earlier abandoned session had 0 saved answers'}
+                    </p>
+                    <p className="text-amber-800 leading-relaxed">
+                      {expiredResumeInfo.savedCount > 0
+                        ? 'Your previous timer window ended while you were away. Click "Resume & Continue Exam" to continue with your saved answers on a fresh timer, or submit those saved answers now.'
+                        : `Your earlier test window expired without any saved answers. Clicking Start / Resume will begin with a fresh ${safeDurationMinutes}-minute timer.`}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="border border-[#E2E8F0] rounded-lg p-4 space-y-2 text-xs text-slate-700 leading-relaxed">
               <h2 className="font-display font-bold text-sm text-[#0F172A]">Examination Instructions</h2>
               <p className="whitespace-pre-wrap">
                 {exam.instructions ||
                   '1. Answers are auto-saved continuously.\n2. The countdown timer is enforced on submission.\n3. Use the Question Palette to jump directly to any question or mark items for review.\n4. Do not refresh or close the browser tab until you click Submit Exam.'}
               </p>
+              {!policy.allowEarlySubmit && (
+                <p className="text-[11px] font-medium text-[#0032A0] pt-1">
+                  Note: Early submission before the full {safeDurationMinutes}-minute timer completes is locked for this exam.
+                </p>
+              )}
+              {policy.allowEarlySubmit && policy.earlySubmitLockMinutes > 0 && (
+                <p className="text-[11px] font-medium text-[#0032A0] pt-1">
+                  Note: Early submission is locked during the first {policy.earlySubmitLockMinutes} minutes to prevent accidental submits.
+                </p>
+              )}
             </div>
 
             {errorMsg && (
@@ -676,7 +880,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
               <span>I have read the marking scheme and examination instructions and am ready to begin.</span>
             </label>
 
-            <div className="flex items-center justify-end gap-3 pt-2">
+            <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
               <button
                 type="button"
                 onClick={onExit}
@@ -684,13 +888,29 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
               >
                 Cancel
               </button>
+              {expiredResumeInfo && expiredResumeInfo.savedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={submitting || !agreed}
+                  onClick={() => void handleSubmitExam(false)}
+                  className="px-4 py-2 text-xs font-semibold border border-emerald-600 text-emerald-700 hover:bg-emerald-50 rounded-lg disabled:opacity-50"
+                >
+                  {submitting ? 'Submitting...' : 'Submit Saved Answers Now'}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!agreed || questions.length === 0}
-                onClick={handleStartExam}
+                onClick={() => void handleStartExam(false)}
                 className="px-5 py-2.5 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg disabled:opacity-50"
               >
-                {attemptRecord?.status === 'IN_PROGRESS' ? 'Resume Examination' : 'Start Examination'}
+                {attemptRecord?.status === 'IN_PROGRESS'
+                  ? expiredResumeInfo && expiredResumeInfo.savedCount > 0
+                    ? 'Resume & Continue Exam'
+                    : expiredResumeInfo
+                    ? 'Start Fresh Session'
+                    : 'Resume Examination'
+                  : 'Start Examination'}
               </button>
             </div>
           </div>
@@ -745,14 +965,53 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setConfirmSubmit(true)}
-            className="inline-flex items-center gap-1 sm:gap-1.5 px-3 sm:px-3.5 min-h-[38px] py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg"
+            onClick={handleRequestSubmit}
+            className={`inline-flex items-center gap-1 sm:gap-1.5 px-3 sm:px-3.5 min-h-[38px] py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+              earlySubmitCheck.allowed
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                : 'bg-white/15 hover:bg-white/25 text-white border border-white/25'
+            }`}
+            title={
+              earlySubmitCheck.allowed
+                ? 'Review and submit exam'
+                : earlySubmitCheck.reason || 'Early submission locked'
+            }
           >
-            <Send className="w-3.5 h-3.5" />
-            Submit
+            {earlySubmitCheck.allowed ? (
+              <>
+                <Send className="w-3.5 h-3.5" />
+                Submit
+              </>
+            ) : (
+              <>
+                <Lock className="w-3.5 h-3.5" />
+                {policy.allowEarlySubmit
+                  ? `Locked (${formatTimer(earlySubmitCheck.lockRemainingSeconds)})`
+                  : 'Submit Locked'}
+              </>
+            )}
           </button>
         </div>
       </header>
+
+      {earlyLockNotice && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-900">
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+              <span className="font-medium">{earlyLockNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEarlyLockNotice('')}
+              className="p-1 text-amber-700 hover:bg-amber-100 rounded"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Split Workspace */}
       <div className="flex-1 flex flex-col lg:flex-row max-w-7xl w-full mx-auto p-4 gap-5">
@@ -918,6 +1177,11 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                       type="text"
                       value={currentEntry?.response || ''}
                       onChange={(e) => updateCurrentResponse(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                        }
+                      }}
                       placeholder="Type numeric value..."
                       className="w-full px-3.5 py-2.5 text-base font-mono border border-[#E2E8F0] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
                     />
@@ -966,7 +1230,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                     type="button"
                     onClick={() => {
                       if (currentIdx < questions.length - 1) setCurrentIdx((i) => i + 1);
-                      else setConfirmSubmit(true);
+                      else handleRequestSubmit();
                     }}
                     className="inline-flex items-center justify-center gap-1 px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
                   >
@@ -975,8 +1239,10 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                         Save &amp; Next
                         <ChevronRight className="w-4 h-4" />
                       </>
-                    ) : (
+                    ) : earlySubmitCheck.allowed ? (
                       'Review & Submit'
+                    ) : (
+                      'Finish Review'
                     )}
                   </button>
                 </div>
@@ -1044,9 +1310,14 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
       {confirmSubmit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
           <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-4">
-            <div className="flex items-center gap-2.5 text-[#0032A0]">
-              <AlertCircle className="w-5 h-5" />
-              <h3 className="font-display font-bold text-base text-[#0F172A]">Confirm Exam Submission</h3>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 text-[#0032A0]">
+                <AlertCircle className="w-5 h-5" />
+                <h3 className="font-display font-bold text-base text-[#0F172A]">Confirm Exam Submission</h3>
+              </div>
+              <span className="px-2.5 py-1 rounded bg-slate-100 text-[11px] font-mono font-bold text-slate-700 tabular-nums">
+                {formatTimer(secondsLeft)} left
+              </span>
             </div>
             <div className="grid grid-cols-3 gap-2 text-center text-xs font-mono">
               <div className="p-2.5 bg-emerald-50 rounded-lg">
@@ -1062,6 +1333,38 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                 <p className="text-slate-600">Unanswered</p>
               </div>
             </div>
+
+            {earlySubmitCheck.isEarly && !isPreviewMode && (
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg space-y-2.5 text-xs text-amber-900">
+                <div className="flex items-start gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">
+                      Submitting Early — {formatTimer(secondsLeft)} Time Still Remaining
+                    </p>
+                    <p className="text-amber-800 mt-0.5 leading-relaxed">
+                      Once submitted, you cannot return to change answers or use the remaining time.
+                    </p>
+                  </div>
+                </div>
+                {earlySubmitCheck.needsCheckboxConfirm && (
+                  <label className="flex items-start gap-2 pt-1 text-xs font-medium text-amber-950 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={earlySubmitChecked}
+                      onChange={(e) => setEarlySubmitChecked(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>I understand my exam time is not over and I want to submit early now.</span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            {errorMsg && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{errorMsg}</div>
+            )}
+
             <p className="text-xs text-slate-600">
               Once submitted, answers cannot be modified. Proceed to calculate your scorecard?
             </p>
@@ -1075,12 +1378,46 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
               </button>
               <button
                 type="button"
-                disabled={submitting}
-                onClick={() => handleSubmitExam(false)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg"
+                disabled={
+                  submitting ||
+                  (earlySubmitCheck.needsCheckboxConfirm && !earlySubmitChecked)
+                }
+                onClick={() => void handleSubmitExam(false)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg disabled:opacity-50"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 {submitting ? 'Submitting...' : 'Confirm & Submit'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Time Expired Prompt Modal (when Auto-Submit on Expiry is disabled) */}
+      {timeExpiredModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl">
+            <div className="flex items-center gap-2.5 text-red-600">
+              <Clock className="w-5 h-5" />
+              <h3 className="font-display font-bold text-base text-[#0F172A]">Examination Time Ended</h3>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              The allocated {safeDurationMinutes}-minute timer for this examination has reached 00:00:00. All your
+              saved responses are preserved ({paletteCounts.answered} answered, {paletteCounts.review} marked for
+              review). Click below to finalize and view your scorecard.
+            </p>
+            {errorMsg && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{errorMsg}</div>
+            )}
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleSubmitExam(true)}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {submitting ? 'Submitting...' : 'Submit Examination Now'}
               </button>
             </div>
           </div>

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, Shield, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { salarApi } from '../../lib/salarApi';
 import type { OwnerAuthStatus } from '../../types/salar';
 
@@ -123,9 +123,11 @@ export const OwnerLoginView: React.FC<OwnerLoginViewProps> = ({
       <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
         <div className="w-full max-w-md bg-white border border-[#E2E8F0] rounded-xl p-5 sm:p-8">
           <div className="flex flex-col items-center text-center mb-6">
-            <div className="w-12 h-12 rounded-xl bg-[#0F172A] text-white flex items-center justify-center mb-4">
-              <Shield className="w-6 h-6" />
-            </div>
+            <img
+              src="/salar-icon.svg"
+              alt="SALAR Tech Logo"
+              className="w-12 h-12 rounded-xl object-contain mb-4"
+            />
             <h1 className="font-display text-xl font-bold text-[#0F172A]">Owner License Console</h1>
             <p className="text-xs text-slate-500 mt-1">
               {status?.requiresClaim

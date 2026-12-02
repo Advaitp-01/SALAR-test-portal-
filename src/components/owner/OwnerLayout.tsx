@@ -26,7 +26,6 @@ import {
   Repeat,
   Server,
   Settings,
-  Shield,
   Users,
   X,
 } from 'lucide-react';
@@ -92,9 +91,11 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
     <div className="flex flex-col h-full bg-white border-r border-[#E2E8F0]">
       <div className="px-4 h-16 border-b border-[#E2E8F0] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-8 h-8 rounded-lg bg-[#0F172A] text-white flex items-center justify-center shrink-0">
-            <Shield className="w-4 h-4" />
-          </span>
+          <img
+            src="/salar-icon.svg"
+            alt="SALAR Tech Logo"
+            className="w-8 h-8 rounded-lg object-contain shrink-0"
+          />
           <div className="min-w-0">
             <p className="font-display font-bold text-sm text-[#0F172A] truncate">SALAR TECH</p>
             <p className="text-[11px] font-mono text-slate-500 truncate">OWNER CONSOLE</p>

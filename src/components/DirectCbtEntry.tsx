@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { CBTExamInterface, type DirectCandidateInfo } from './CBTExamInterface';
+import type { CbtSubmissionPolicy } from '../lib/cbtSubmissionGuard';
 import type { Exam, ExamQuestion } from '../types/portal';
 
 interface DirectCbtEntryProps {
@@ -49,6 +50,7 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
   const [instituteName, setInstituteName] = useState(fallbackInstituteName);
   const [exam, setExam] = useState<Exam | null>(null);
   const [questions, setQuestions] = useState<ExamQuestion[]>([]);
+  const [cbtPolicy, setCbtPolicy] = useState<Partial<CbtSubmissionPolicy> | null>(null);
 
   // Quick Join Registration form state
   const [fullName, setFullName] = useState('');
@@ -87,6 +89,7 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
           found: boolean;
           orgId: string;
           instituteName?: string;
+          cbtPolicy?: Partial<CbtSubmissionPolicy>;
           exam: Exam;
           questions: ExamQuestion[];
         };
@@ -95,6 +98,7 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
         if (!active) return;
         setResolvedOrgId(data.orgId || orgId || 'SALAR-ORG-00001');
         if (data.instituteName) setInstituteName(data.instituteName);
+        if (data.cbtPolicy) setCbtPolicy(data.cbtPolicy);
         setExam(data.exam);
         setQuestions(Array.isArray(data.questions) ? data.questions : []);
         if (data.exam.classLevel === 'Class 12th') setClassLevel('Class 12th');
@@ -211,6 +215,7 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
         directCandidate={activeCandidate}
         orgId={resolvedOrgId}
         instituteName={instituteName}
+        cbtPolicy={cbtPolicy || undefined}
         onExit={() => {
           setActiveCandidate(null);
           onExitToPortal();

@@ -150,6 +150,9 @@ export interface InstituteSettings {
     allowQuickJoin: boolean;
     allowPublicRegistration: boolean;
     autoSubmitOnExpiry: boolean;
+    allowEarlySubmit?: boolean;
+    requireEarlySubmitConfirm?: boolean;
+    earlySubmitLockMinutes?: number;
     strictNegativeMarking: boolean;
     upiId: string;
     upiPayeeName: string;

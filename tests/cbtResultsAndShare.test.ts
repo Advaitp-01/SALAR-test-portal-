@@ -5,6 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type http from 'node:http';
 import { mergeExamAttempts } from '../src/lib/cbtAdminSync.ts';
+import {
+  evaluateEarlySubmitAvailability,
+  evaluateResumeAttemptState,
+  getSafeDurationMinutes,
+  resolveCbtSubmissionPolicy,
+} from '../src/lib/cbtSubmissionGuard.ts';
 import type { ExamAttempt } from '../src/types/portal.ts';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'salar-cbt-share-test-'));
@@ -402,5 +408,153 @@ describe('CBT Results Sync & Parent Share PDF/WhatsApp Link Suite', () => {
     });
     assert.equal(badEmailRes.status, 401);
   });
+
+  it('guards against silent auto-submit on expired resume and enforces early-submit lock & confirmation rules', () => {
+    assert.equal(getSafeDurationMinutes(0), 60);
+    assert.equal(getSafeDurationMinutes(undefined), 60);
+    assert.equal(getSafeDurationMinutes(180), 180);
+
+    const nowMs = Date.parse('2026-12-02T10:00:00.000Z');
+
+    // Stale expired IN_PROGRESS attempt from yesterday -> must flag expiredWhileAway & NOT supply 0s auto-submit window
+    const expiredEmpty = evaluateResumeAttemptState(
+      {
+        status: 'IN_PROGRESS',
+        expiresAt: '2026-12-01T12:00:00.000Z',
+        answers: {},
+      },
+      90,
+      nowMs
+    );
+    assert.equal(expiredEmpty.expiredWhileAway, true);
+    assert.equal(expiredEmpty.hasValidFutureWindow, false);
+    assert.equal(expiredEmpty.savedAnswerCount, 0);
+
+    const expiredWithAnswers = evaluateResumeAttemptState(
+      {
+        status: 'IN_PROGRESS',
+        expiresAt: '2026-12-01T12:00:00.000Z',
+        answers: {
+          q1: { response: 'A', visited: true },
+          q2: { response: '', markedForReview: true, visited: true },
+        },
+      },
+      90,
+      nowMs
+    );
+    assert.equal(expiredWithAnswers.expiredWhileAway, true);
+    assert.equal(expiredWithAnswers.savedAnswerCount, 2);
+
+    // Valid active window -> keeps remaining seconds
+    const activeResume = evaluateResumeAttemptState(
+      {
+        status: 'IN_PROGRESS',
+        expiresAt: '2026-12-02T10:25:00.000Z',
+        answers: { q1: { response: 'B', visited: true } },
+      },
+      60,
+      nowMs
+    );
+    assert.equal(activeResume.hasValidFutureWindow, true);
+    assert.equal(activeResume.expiredWhileAway, false);
+    assert.equal(activeResume.remainingSeconds, 1500);
+
+    // Policy: allowEarlySubmit = false -> locked while secondsLeft > 0
+    const strictLockPolicy = resolveCbtSubmissionPolicy({ allowEarlySubmit: false, autoSubmitOnExpiry: true });
+    const blocked = evaluateEarlySubmitAvailability({
+      policy: strictLockPolicy,
+      totalDurationSeconds: 3600,
+      secondsLeft: 1800,
+    });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.isEarly, true);
+
+    // Policy: earlySubmitLockMinutes = 15 -> locked at 5 min elapsed, allowed with checkbox at 20 min elapsed
+    const timedLockPolicy = resolveCbtSubmissionPolicy({
+      allowEarlySubmit: true,
+      requireEarlySubmitConfirm: true,
+      earlySubmitLockMinutes: 15,
+    });
+    const tooEarly = evaluateEarlySubmitAvailability({
+      policy: timedLockPolicy,
+      totalDurationSeconds: 3600,
+      secondsLeft: 3300, // 5 mins elapsed
+    });
+    assert.equal(tooEarly.allowed, false);
+    assert.equal(tooEarly.lockRemainingSeconds, 600);
+
+    const unlockedEarly = evaluateEarlySubmitAvailability({
+      policy: timedLockPolicy,
+      totalDurationSeconds: 3600,
+      secondsLeft: 2400, // 20 mins elapsed
+    });
+    assert.equal(unlockedEarly.allowed, true);
+    assert.equal(unlockedEarly.isEarly, true);
+    assert.equal(unlockedEarly.needsCheckboxConfirm, true);
+  });
+
+  it('syncs configured CBT early-submission policy through tenant settings and /api/public/cbt/resolve', async () => {
+    assert.ok(tenantOrgId && tenantAdminCookie);
+
+    const settingsSave = await apiJson<{ ok: boolean }>(`/api/tenant/${tenantOrgId}/db/doc/set`, {
+      method: 'POST',
+      cookie: tenantAdminCookie,
+      body: {
+        collectionPath: 'settings',
+        docId: 'institute',
+        merge: false,
+        data: {
+          instituteName: 'Sync Verification Academy',
+          primaryColor: '#0032A0',
+          secondaryColor: '#2563EB',
+          portalConfig: {
+            autoSubmitOnExpiry: false,
+            allowEarlySubmit: true,
+            requireEarlySubmitConfirm: true,
+            earlySubmitLockMinutes: 15,
+          },
+        },
+      },
+    });
+    assert.equal(settingsSave.status, 200);
+
+    const examSave = await apiJson<{ ok: boolean }>(`/api/tenant/${tenantOrgId}/db/doc/set`, {
+      method: 'POST',
+      cookie: tenantAdminCookie,
+      body: {
+        collectionPath: 'exams',
+        docId: 'exam_guard_1',
+        merge: false,
+        data: {
+          title: 'Early Submit Policy Test',
+          code: 'GUARD-01',
+          classLevel: 'Class 12th',
+          target: 'JEE Main',
+          durationMinutes: 60,
+          totalMarks: 40,
+          status: 'LIVE',
+          isPublic: true,
+        },
+      },
+    });
+    assert.equal(examSave.status, 200);
+
+    const resolveRes = await apiJson<{
+      found: boolean;
+      cbtPolicy?: {
+        autoSubmitOnExpiry: boolean;
+        allowEarlySubmit: boolean;
+        requireEarlySubmitConfirm: boolean;
+        earlySubmitLockMinutes: number;
+      };
+    }>(`/api/public/cbt/resolve?orgId=${tenantOrgId}&code=GUARD-01`);
+    assert.equal(resolveRes.status, 200);
+    assert.equal(resolveRes.data.found, true);
+    assert.equal(resolveRes.data.cbtPolicy?.autoSubmitOnExpiry, false);
+    assert.equal(resolveRes.data.cbtPolicy?.allowEarlySubmit, true);
+    assert.equal(resolveRes.data.cbtPolicy?.requireEarlySubmitConfirm, true);
+    assert.equal(resolveRes.data.cbtPolicy?.earlySubmitLockMinutes, 15);
+  });
 });
+
 

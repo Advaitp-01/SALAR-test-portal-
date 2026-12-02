@@ -266,13 +266,25 @@ const PortalShell: React.FC = () => {
     updateMeta('meta[property="og:title"]', nextTitle);
     updateMeta('meta[property="og:description"]', nextDesc);
 
-    const iconHref = settings.faviconUrl || (!isOwnerRoute ? settings.logoUrl : '');
+    const salarIconHref = '/salar-icon.svg';
+    const customFavicon =
+      settings.faviconUrl && settings.faviconUrl !== '/assets/gurukul/favicon.png'
+        ? settings.faviconUrl
+        : '';
+    const iconHref = isOwnerRoute
+      ? salarIconHref
+      : customFavicon || (isIsolatedTenant && settings.logoUrl ? settings.logoUrl : salarIconHref);
     if (iconHref) {
       let iconEl = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
       if (!iconEl) {
         iconEl = document.createElement('link');
         iconEl.rel = 'icon';
         document.head.appendChild(iconEl);
+      }
+      if (iconHref.endsWith('.svg') || iconHref.startsWith('data:image/svg+xml')) {
+        iconEl.type = 'image/svg+xml';
+      } else {
+        iconEl.removeAttribute('type');
       }
       iconEl.href = iconHref;
     }

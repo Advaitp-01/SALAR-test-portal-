@@ -1517,13 +1517,25 @@ export const SettingsView: React.FC = () => {
                 { key: 'allowQuickJoin', label: 'Enable Quick Join Candidate Registration' },
                 { key: 'allowPublicRegistration', label: 'Enable Public Student Registration' },
                 { key: 'autoSubmitOnExpiry', label: 'Auto-Submit CBT Exam on Timer Expiry' },
+                {
+                  key: 'allowEarlySubmit',
+                  label: 'Allow Early Submission Before Timer Expires',
+                  defaultValue: true,
+                },
+                {
+                  key: 'requireEarlySubmitConfirm',
+                  label: 'Require Confirmation Checkbox Before Early Submit',
+                  defaultValue: true,
+                },
                 { key: 'strictNegativeMarking', label: 'Enforce Negative Marking Rules' },
                 { key: 'enableEmailNotifications', label: 'Enable Email Notification Alerts' },
                 { key: 'enableWhatsAppNotifications', label: 'Enable WhatsApp Contact & Alerts' },
                 { key: 'compactTables', label: 'Use Compact Table Density' },
               ].map((item) => {
                 const k = item.key as keyof InstituteSettings['portalConfig'];
-                const checked = Boolean(form.portalConfig[k]);
+                const rawVal = form.portalConfig[k];
+                const checked =
+                  rawVal === undefined && 'defaultValue' in item ? Boolean(item.defaultValue) : Boolean(rawVal);
                 return (
                   <label
                     key={item.key}
@@ -1543,6 +1555,39 @@ export const SettingsView: React.FC = () => {
                   </label>
                 );
               })}
+
+              <div className="flex items-center justify-between gap-3 p-3 border border-[#E2E8F0] rounded-lg bg-slate-50/70">
+                <div>
+                  <span className="block text-xs font-semibold text-slate-700">
+                    Lock Submit Button During Initial Minutes
+                  </span>
+                  <span className="block text-[11px] text-slate-500">
+                    Prevents accidental submission right after starting an exam
+                  </span>
+                </div>
+                <select
+                  value={Number(form.portalConfig.earlySubmitLockMinutes || 0)}
+                  disabled={form.portalConfig.allowEarlySubmit === false}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      portalConfig: {
+                        ...p.portalConfig,
+                        earlySubmitLockMinutes: Math.max(0, Number(e.target.value) || 0),
+                      },
+                    }))
+                  }
+                  className="px-2.5 py-1.5 text-xs font-mono border border-[#E2E8F0] bg-white rounded-lg disabled:opacity-50"
+                >
+                  <option value={0}>No Lock (0 min)</option>
+                  <option value={5}>First 5 min</option>
+                  <option value={10}>First 10 min</option>
+                  <option value={15}>First 15 min</option>
+                  <option value={30}>First 30 min</option>
+                  <option value={45}>First 45 min</option>
+                  <option value={60}>First 60 min</option>
+                </select>
+              </div>
             </div>
 
             <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs text-slate-500">
