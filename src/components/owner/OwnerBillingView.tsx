@@ -53,10 +53,10 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const [subtotal, setSubtotal] = useState('4999');
   const [desc, setDesc] = useState('PRO Subscription Renewal + Add-on Capacity');
 
-  // Manual Gateway Config State
+  // Manual Gateway Config State (collapsed by default so Payment Ledger Edit/Delete is immediately visible)
   const [mgConfig, setMgConfig] = useState<ManualPaymentGatewayConfig>(data.systemSettings.manualGateway);
   const [uploadingQr, setUploadingQr] = useState(false);
-  const [configOpen, setConfigOpen] = useState(true);
+  const [configOpen, setConfigOpen] = useState(false);
 
   // Record Manual Payment Modal (supports existing open invoice OR direct org payment + partial amount + explicit status)
   const [manualModalInvoice, setManualModalInvoice] = useState<SubscriptionInvoice | null>(null);
@@ -93,6 +93,19 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
   const [deleteTarget, setDeleteTarget] = useState<SaasPaymentRecord | null>(null);
   const [deleteReason, setDeleteReason] = useState('');
   const [deleteRecalcValidity, setDeleteRecalcValidity] = useState(false);
+
+  // Edit Existing Invoice Modal
+  const [editInvoice, setEditInvoice] = useState<SubscriptionInvoice | null>(null);
+  const [editInvSubtotal, setEditInvSubtotal] = useState('');
+  const [editInvGstPercent, setEditInvGstPercent] = useState('18');
+  const [editInvDueDate, setEditInvDueDate] = useState('');
+  const [editInvDesc, setEditInvDesc] = useState('');
+  const [editInvStatus, setEditInvStatus] = useState<SubscriptionInvoice['status']>('PENDING');
+
+  // Delete Invoice Confirmation Modal
+  const [deleteInvoiceTarget, setDeleteInvoiceTarget] = useState<SubscriptionInvoice | null>(null);
+  const [deleteInvReason, setDeleteInvReason] = useState('');
+  const [deleteInvLinkedPayments, setDeleteInvLinkedPayments] = useState(true);
 
   // Official Receipt Modal
   const [officialReceipt, setOfficialReceipt] = useState<PaymentReceiptData | null>(null);
@@ -403,6 +416,78 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
     }
   };
 
+  const openEditInvoiceModal = (inv: SubscriptionInvoice) => {
+    setErr('');
+    setEditInvoice(inv);
+    setEditInvSubtotal(String(inv.subtotal));
+    setEditInvGstPercent(String(inv.gstPercent ?? data.systemSettings.defaultGstPercent ?? 18));
+    setEditInvDueDate((inv.dueDate || inv.createdAt).slice(0, 10));
+    setEditInvDesc(inv.description || '');
+    setEditInvStatus(inv.status);
+  };
+
+  const handleUpdateInvoiceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editInvoice) return;
+    setBusy(true);
+    setErr('');
+    setMsg('');
+    try {
+      const res = await salarApi.updateInvoice(editInvoice.id, {
+        subtotal: editInvSubtotal.trim() ? Number(editInvSubtotal) : undefined,
+        gstPercent: editInvGstPercent.trim() ? Number(editInvGstPercent) : undefined,
+        dueDate: editInvDueDate,
+        description: editInvDesc.trim(),
+        status: editInvStatus,
+      });
+      setMsg(
+        `Updated invoice ${res.invoice.invoiceNumber} (${formatCurrencyINR(res.invoice.totalAmount)} · ${res.invoice.status}). Client Portal synced.`
+      );
+      setEditInvoice(null);
+      await onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to update invoice.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openDeleteInvoiceModal = (inv: SubscriptionInvoice) => {
+    setErr('');
+    setDeleteInvoiceTarget(inv);
+    setDeleteInvReason('Accidentally generated invoice');
+    setDeleteInvLinkedPayments(true);
+  };
+
+  const handleDeleteInvoiceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteInvoiceTarget) return;
+    setBusy(true);
+    setErr('');
+    setMsg('');
+    try {
+      const res = await salarApi.deleteInvoice(deleteInvoiceTarget.id, {
+        deleteLinkedPayments: deleteInvLinkedPayments,
+        reason: deleteInvReason.trim() || 'Deleted by Platform Owner',
+      });
+      if (officialReceipt?.invoiceId === deleteInvoiceTarget.id) {
+        setOfficialReceipt(null);
+      }
+      setMsg(
+        `Deleted invoice ${res.invoiceNumber} (${deleteInvoiceTarget.organizationName})${
+          res.deletedPaymentsCount > 0 ? ` and ${res.deletedPaymentsCount} linked payment(s)` : ''
+        }. Hidden from Client Portal immediately.`
+      );
+      setDeleteInvoiceTarget(null);
+      setDeleteInvReason('');
+      await onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to delete invoice.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleViewOfficialReceipt = async (paymentId: string) => {
     setBusy(true);
     setErr('');
@@ -480,6 +565,238 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
       return { ...prev, acceptedModes: next.length > 0 ? next : prev.acceptedModes };
     });
   };
+
+  const renderPaymentLedger = () => (
+    <div className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
+      <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display font-bold text-sm text-[#0F172A]">
+              Payment Verification Queue &amp; Ledger ({data.payments.length})
+            </h3>
+            <p className="text-xs text-slate-500">
+              Approve, reject, edit, or delete payment entries. Deleted entries are hidden from Client Portal immediately.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => openRecordModalForInvoice()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Record Payment
+          </button>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['ALL', 'PENDING', 'VERIFIED', 'FAILED', 'REJECTED'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setPayTab(t)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                  payTab === t ? 'bg-[#0032A0] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {t === 'PENDING'
+                  ? `Pending Approval (${pendingPaymentsCount})`
+                  : t === 'VERIFIED'
+                  ? 'Verified'
+                  : t === 'FAILED'
+                  ? 'Failed'
+                  : t === 'REJECTED'
+                  ? 'Rejected / Refunded'
+                  : `All (${data.payments.length})`}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full sm:w-auto sm:min-w-[240px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={paySearch}
+              onChange={(e) => setPaySearch(e.target.value)}
+              placeholder="Search UTR, receipt, institute..."
+              className="w-full pl-9 pr-3 py-1.5 text-xs border border-[#E2E8F0] rounded-lg"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr className="border-b border-[#E2E8F0] bg-slate-50 text-[11px] font-mono text-slate-500 uppercase">
+              <th className="py-3 px-3.5">UTR / Ref &amp; Mode</th>
+              <th className="py-3 px-3.5">Client &amp; Source</th>
+              <th className="py-3 px-3.5">Amount</th>
+              <th className="py-3 px-3.5">Proof / Receipt</th>
+              <th className="py-3 px-3.5">Status</th>
+              <th className="py-3 px-3.5 text-right">Owner Action (Edit / Delete)</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {filteredPayments.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="py-8 text-center text-xs text-slate-500">
+                  No payment records match the current filter.
+                </td>
+              </tr>
+            ) : (
+              filteredPayments.map((p) => (
+                <tr key={p.id}>
+                  <td className="py-3 px-3.5 font-mono text-xs">
+                    <p className="font-semibold text-[#0F172A]">{p.utrOrReference || p.gatewayPaymentId}</p>
+                    <p className="text-[11px] text-slate-500">
+                      {p.paymentMode || p.gateway} · {p.paidDate || p.createdAt.slice(0, 10)}
+                    </p>
+                    {p.receiptNumber && <p className="text-[10px] text-[#0032A0]">{p.receiptNumber}</p>}
+                  </td>
+                  <td className="py-3 px-3.5 max-w-[220px]">
+                    <p className="text-xs font-semibold text-[#0F172A] truncate">{p.organizationName}</p>
+                    <p
+                      className="text-[11px] text-slate-500 truncate"
+                      title={`${p.payerName ? `Payer: ${p.payerName}` : p.gatewayOrderId}${p.notes ? ` · ${p.notes}` : ''}`}
+                    >
+                      {p.payerName ? `Payer: ${p.payerName}` : p.gatewayOrderId}
+                      {p.notes ? ` · ${p.notes}` : ''}
+                    </p>
+                    <span
+                      className={`inline-block mt-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                        p.verificationSource === 'GATEWAY_VERIFIED'
+                          ? 'bg-indigo-50 text-indigo-700'
+                          : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      {p.verificationSource === 'GATEWAY_VERIFIED'
+                        ? 'GATEWAY_VERIFIED'
+                        : p.verificationSource === 'CLIENT_SUBMITTED'
+                        ? 'CLIENT_SUBMITTED (MANUAL)'
+                        : 'MANUAL_OWNER'}
+                    </span>
+                  </td>
+                  <td className="py-3 px-3.5 font-mono text-xs font-bold text-[#0F172A] tabular-nums whitespace-nowrap">
+                    {formatCurrencyINR(p.amount)}
+                    {p.partialPayment && (
+                      <span className="block text-[10px] font-normal text-[#0032A0]">Partial</span>
+                    )}
+                  </td>
+                  <td className="py-3 px-3.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {p.receiptUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewReceiptUrl(p.receiptUrl || null)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-[#0032A0] border border-[#E2E8F0] rounded hover:bg-slate-50"
+                        >
+                          <Eye className="w-3 h-3" />
+                          Proof
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleViewOfficialReceipt(p.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-slate-700 border border-[#E2E8F0] rounded hover:bg-slate-50"
+                      >
+                        <FileText className="w-3 h-3" />
+                        Receipt
+                      </button>
+                    </div>
+                  </td>
+                  <td className="py-3 px-3.5">
+                    <span
+                      className={`inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded font-semibold ${
+                        p.status === 'VERIFIED'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : p.status === 'PENDING'
+                          ? 'bg-amber-50 text-amber-800'
+                          : p.status === 'REJECTED' || p.status === 'FAILED'
+                          ? 'bg-red-50 text-red-700'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3 h-3" />
+                      {p.status}
+                    </span>
+                    {(p.rejectionReason || p.failureReason) && (
+                      <p
+                        className="text-[11px] text-red-600 mt-0.5 max-w-[160px] truncate"
+                        title={p.rejectionReason || p.failureReason}
+                      >
+                        {p.rejectionReason || p.failureReason}
+                      </p>
+                    )}
+                  </td>
+                  <td className="py-3 px-3.5 text-right whitespace-nowrap">
+                    <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
+                      {p.status === 'PENDING' && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleApprove(p)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg"
+                          >
+                            <ShieldCheck className="w-3 h-3" />
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setRejectTarget(p);
+                              setRejectReason('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+                          >
+                            <XCircle className="w-3 h-3" />
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {p.status === 'VERIFIED' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRefund(p.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-amber-200 text-amber-800 rounded-lg hover:bg-amber-50"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Refund
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => openEditPaymentModal(p)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-[#E2E8F0] text-slate-700 rounded-lg hover:bg-slate-50"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => openDeletePaymentModal(p)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+                        title="Delete accidental payment entry (hides from client)"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Delete
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-6">
@@ -560,7 +877,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                     <th className="py-3 px-4">Subtotal + GST</th>
                     <th className="py-3 px-4">Total / Paid / Due</th>
                     <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Manual Payment Actions</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -604,32 +921,54 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
                             {inv.status}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-right">
-                          {(inv.status === 'PENDING' || inv.status === 'PARTIAL' || inv.status === 'OVERDUE') && (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleCopyPayLink(inv.organizationId)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-slate-700"
-                                title="Copy Client Manual Payment Link"
-                              >
-                                {copiedOrgId === inv.organizationId ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                                {copiedOrgId === inv.organizationId ? 'Copied' : 'Pay Link'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openRecordModalForInvoice(inv)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
-                              >
-                                <Wallet className="w-3.5 h-3.5" />
-                                Collect Manual
-                              </button>
-                            </div>
-                          )}
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
+                            {(inv.status === 'PENDING' || inv.status === 'PARTIAL' || inv.status === 'OVERDUE') && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPayLink(inv.organizationId)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50 text-slate-700"
+                                  title="Copy Client Manual Payment Link"
+                                >
+                                  {copiedOrgId === inv.organizationId ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                  {copiedOrgId === inv.organizationId ? 'Copied' : 'Pay Link'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openRecordModalForInvoice(inv)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#0032A0] text-white rounded-lg hover:bg-[#00257a]"
+                                >
+                                  <Wallet className="w-3.5 h-3.5" />
+                                  Collect Manual
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => openEditInvoiceModal(inv)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-[#E2E8F0] text-slate-700 rounded-lg hover:bg-slate-50"
+                              title="Edit invoice amount, due date, description or status"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => openDeleteInvoiceModal(inv)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+                              title="Delete accidental invoice (hides from client)"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Delete
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -638,6 +977,8 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
               </table>
             </div>
           </div>
+
+          {renderPaymentLedger()}
         </>
       ) : (
         <>
@@ -891,214 +1232,7 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
             </form>
           )}
 
-          {/* Manual Verification Queue & Settlement Ledger */}
-          <div className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(['ALL', 'PENDING', 'VERIFIED', 'FAILED', 'REJECTED'] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setPayTab(t)}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
-                      payTab === t ? 'bg-[#0032A0] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    {t === 'PENDING'
-                      ? `Pending Approval (${pendingPaymentsCount})`
-                      : t === 'VERIFIED'
-                      ? 'Verified'
-                      : t === 'FAILED'
-                      ? 'Failed'
-                      : t === 'REJECTED'
-                      ? 'Rejected / Refunded'
-                      : `All (${data.payments.length})`}
-                  </button>
-                ))}
-              </div>
-
-              <div className="relative w-full sm:w-auto sm:min-w-[240px]">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={paySearch}
-                  onChange={(e) => setPaySearch(e.target.value)}
-                  placeholder="Search UTR, receipt, institute..."
-                  className="w-full pl-9 pr-3 py-1.5 text-xs border border-[#E2E8F0] rounded-lg"
-                />
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-sm">
-                <thead>
-                  <tr className="border-b border-[#E2E8F0] bg-slate-50 text-[11px] font-mono text-slate-500 uppercase">
-                    <th className="py-3 px-4">UTR / Reference &amp; Mode</th>
-                    <th className="py-3 px-4">Client &amp; Source</th>
-                    <th className="py-3 px-4">Amount</th>
-                    <th className="py-3 px-4">Proof / Receipt</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Owner Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredPayments.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-8 text-center text-xs text-slate-500">
-                        No payment records match the current filter.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredPayments.map((p) => (
-                      <tr key={p.id}>
-                        <td className="py-3 px-4 font-mono text-xs">
-                          <p className="font-semibold text-[#0F172A]">{p.utrOrReference || p.gatewayPaymentId}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {p.paymentMode || p.gateway} · {p.paidDate || p.createdAt.slice(0, 10)}
-                          </p>
-                          {p.receiptNumber && (
-                            <p className="text-[10px] text-[#0032A0]">{p.receiptNumber}</p>
-                          )}
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="text-xs font-semibold text-[#0F172A]">{p.organizationName}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {p.payerName ? `Payer: ${p.payerName}` : p.gatewayOrderId}
-                            {p.notes ? ` · ${p.notes}` : ''}
-                          </p>
-                          <span
-                            className={`inline-block mt-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                              p.verificationSource === 'GATEWAY_VERIFIED'
-                                ? 'bg-indigo-50 text-indigo-700'
-                                : 'bg-slate-100 text-slate-700'
-                            }`}
-                          >
-                            {p.verificationSource === 'GATEWAY_VERIFIED'
-                              ? 'GATEWAY_VERIFIED'
-                              : p.verificationSource === 'CLIENT_SUBMITTED'
-                              ? 'CLIENT_SUBMITTED (MANUAL)'
-                              : 'MANUAL_OWNER'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs font-bold text-[#0F172A] tabular-nums">
-                          {formatCurrencyINR(p.amount)}
-                          {p.partialPayment && (
-                            <span className="block text-[10px] font-normal text-[#0032A0]">Partial</span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {p.receiptUrl && (
-                              <button
-                                type="button"
-                                onClick={() => setPreviewReceiptUrl(p.receiptUrl || null)}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-[#0032A0] border border-[#E2E8F0] rounded hover:bg-slate-50"
-                              >
-                                <Eye className="w-3 h-3" />
-                                Proof
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => handleViewOfficialReceipt(p.id)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-semibold text-slate-700 border border-[#E2E8F0] rounded hover:bg-slate-50"
-                            >
-                              <FileText className="w-3 h-3" />
-                              Receipt
-                            </button>
-                          </div>
-                        </td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={`inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded font-semibold ${
-                              p.status === 'VERIFIED'
-                                ? 'bg-emerald-50 text-emerald-700'
-                                : p.status === 'PENDING'
-                                ? 'bg-amber-50 text-amber-800'
-                                : p.status === 'REJECTED' || p.status === 'FAILED'
-                                ? 'bg-red-50 text-red-700'
-                                : 'bg-slate-100 text-slate-600'
-                            }`}
-                          >
-                            <CheckCircle2 className="w-3 h-3" />
-                            {p.status}
-                          </span>
-                          {(p.rejectionReason || p.failureReason) && (
-                            <p
-                              className="text-[11px] text-red-600 mt-0.5 max-w-[180px] truncate"
-                              title={p.rejectionReason || p.failureReason}
-                            >
-                              {p.rejectionReason || p.failureReason}
-                            </p>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
-                            {p.status === 'PENDING' && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => handleApprove(p)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg"
-                                >
-                                  <ShieldCheck className="w-3 h-3" />
-                                  Approve
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => {
-                                    setRejectTarget(p);
-                                    setRejectReason('');
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
-                                >
-                                  <XCircle className="w-3 h-3" />
-                                  Reject
-                                </button>
-                              </>
-                            )}
-                            {p.status === 'VERIFIED' && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => handleRefund(p.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
-                              >
-                                <RotateCcw className="w-3 h-3" />
-                                Refund
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => openEditPaymentModal(p)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] text-slate-700 rounded-lg hover:bg-slate-50"
-                            >
-                              <Edit3 className="w-3 h-3" />
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => openDeletePaymentModal(p)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
-                              title="Delete accidental payment entry (hides from client)"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Delete
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          {renderPaymentLedger()}
         </>
       )}
 
@@ -1685,6 +1819,224 @@ export const OwnerBillingView: React.FC<OwnerBillingViewProps> = ({ mode, data, 
           </form>
         </div>
       )}
+
+      {/* Edit Invoice Modal */}
+      {editInvoice && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleUpdateInvoiceSubmit}
+            className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-lg max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-3.5"
+          >
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
+              <div>
+                <p className="text-xs font-mono text-[#0032A0]">{editInvoice.invoiceNumber}</p>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">
+                  Edit Invoice — {editInvoice.organizationName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditInvoice(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Base Subtotal (INR)</label>
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  value={editInvSubtotal}
+                  onChange={(e) => setEditInvSubtotal(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">GST (%)</label>
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  max={100}
+                  value={editInvGstPercent}
+                  onChange={(e) => setEditInvGstPercent(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date</label>
+                <input
+                  type="date"
+                  required
+                  value={editInvDueDate}
+                  onChange={(e) => setEditInvDueDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Invoice Status</label>
+                <select
+                  value={editInvStatus}
+                  onChange={(e) => setEditInvStatus(e.target.value as SubscriptionInvoice['status'])}
+                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
+                >
+                  <option value="PENDING">PENDING</option>
+                  <option value="OVERDUE">OVERDUE</option>
+                  <option value="VOID">VOID (Cancelled)</option>
+                  {(editInvoice.status === 'PAID' || editInvoice.status === 'PARTIAL' || editInvoice.status === 'REFUNDED') && (
+                    <option value={editInvoice.status}>{editInvoice.status} (Derived from Payments)</option>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            <div className="p-2.5 rounded-lg bg-slate-50 border border-[#E2E8F0] text-xs font-mono flex items-center justify-between">
+              <span className="text-slate-500">Updated Total (incl. GST):</span>
+              <span className="font-bold text-[#0F172A]">
+                {formatCurrencyINR(
+                  Math.round(
+                    (Number(editInvSubtotal) || 0) +
+                      Math.round(((Number(editInvSubtotal) || 0) * (Number(editInvGstPercent) || 0)) / 100)
+                  )
+                )}
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Description</label>
+              <input
+                type="text"
+                required
+                value={editInvDesc}
+                onChange={(e) => setEditInvDesc(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const target = editInvoice;
+                  setEditInvoice(null);
+                  openDeleteInvoiceModal(target);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Invoice
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditInvoice(null)}
+                  className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+                >
+                  {busy ? 'Saving...' : 'Save Invoice Changes'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete Invoice Confirmation Modal */}
+      {deleteInvoiceTarget && (() => {
+        const linkedCount = data.payments.filter((p) => p.invoiceId === deleteInvoiceTarget.id).length;
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleDeleteInvoiceSubmit}
+              className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md max-h-[92dvh] overflow-y-auto p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-red-50 border border-red-200 flex items-center justify-center shrink-0 mt-0.5">
+                    <AlertTriangle className="w-4 h-4 text-red-600" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F172A]">Delete Invoice</h3>
+                    <p className="text-xs font-mono text-slate-500">
+                      {deleteInvoiceTarget.invoiceNumber} · {deleteInvoiceTarget.organizationName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteInvoiceTarget(null)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-3 rounded-lg bg-red-50/70 border border-red-200 text-xs text-red-900 space-y-1">
+                <p className="font-semibold">
+                  Total: {formatCurrencyINR(deleteInvoiceTarget.totalAmount)} ({deleteInvoiceTarget.status})
+                </p>
+                <p>
+                  This permanently deletes the invoice so the <strong>Client Portal &amp; Payment Page cannot see it</strong> and pending dues update immediately.
+                </p>
+              </div>
+
+              {linkedCount > 0 && (
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={deleteInvLinkedPayments}
+                    onChange={(e) => setDeleteInvLinkedPayments(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    Also remove <strong>{linkedCount}</strong> linked payment record(s) so clients do not see orphaned payment rows
+                  </span>
+                </label>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Audit Reason</label>
+                <input
+                  type="text"
+                  value={deleteInvReason}
+                  onChange={(e) => setDeleteInvReason(e.target.value)}
+                  placeholder="e.g. Accidentally generated duplicate invoice"
+                  className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setDeleteInvoiceTarget(null)}
+                  className="px-4 py-2 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg disabled:opacity-60"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {busy ? 'Deleting...' : 'Delete Invoice'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {/* Official Payment Receipt Modal */}
       {officialReceipt && (

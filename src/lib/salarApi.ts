@@ -747,6 +747,32 @@ export const salarApi = {
       body: JSON.stringify(payload),
     }),
 
+  updateInvoice: (
+    id: string,
+    payload: {
+      subtotal?: number;
+      gstPercent?: number;
+      dueDate?: string;
+      description?: string;
+      status?: SubscriptionInvoice['status'];
+    }
+  ) =>
+    apiRequest<{ invoice: SubscriptionInvoice }>(`/api/owner/billing/invoices/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteInvoice: (id: string, payload?: { deleteLinkedPayments?: boolean; reason?: string }) =>
+    apiRequest<{
+      deletedInvoiceId: string;
+      invoiceNumber: string;
+      organizationId: string;
+      deletedPaymentsCount: number;
+    }>(`/api/owner/billing/invoices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify(payload || {}),
+    }),
+
   verifyPayment: (payload: {
     invoiceId: string;
     gateway: 'MANUAL' | 'BANK_TRANSFER';

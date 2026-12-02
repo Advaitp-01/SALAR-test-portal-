@@ -38,6 +38,7 @@ import type {
   ClientAccessPolicy,
   ClientLoginEvent,
   DeploymentType,
+  ManualPaymentMode,
   Organization,
   OwnerBootstrapData,
   PlanCode,
@@ -176,6 +177,30 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
   const [studentIdentifier, setStudentIdentifier] = useState('');
   const [newStudentPassword, setNewStudentPassword] = useState('');
   const [passcodeSaving, setPasscodeSaving] = useState(false);
+
+  // Payment Edit / Delete inside Client 360 Inspect modal
+  const [inspectEditPay, setInspectEditPay] = useState<SaasPaymentRecord | null>(null);
+  const [inspectEditAmount, setInspectEditAmount] = useState('');
+  const [inspectEditMode, setInspectEditMode] = useState<ManualPaymentMode>('UPI');
+  const [inspectEditStatus, setInspectEditStatus] = useState<SaasPaymentRecord['status']>('VERIFIED');
+  const [inspectEditUtr, setInspectEditUtr] = useState('');
+  const [inspectEditDate, setInspectEditDate] = useState('');
+  const [inspectEditPayer, setInspectEditPayer] = useState('');
+  const [inspectEditNotes, setInspectEditNotes] = useState('');
+  const [inspectDeletePay, setInspectDeletePay] = useState<SaasPaymentRecord | null>(null);
+  const [inspectDeleteReason, setInspectDeleteReason] = useState('');
+  const [inspectDeleteRecalc, setInspectDeleteRecalc] = useState(false);
+
+  // Invoice Edit / Delete inside Client 360 Inspect modal
+  const [inspectEditInv, setInspectEditInv] = useState<SubscriptionInvoice | null>(null);
+  const [inspectEditInvSubtotal, setInspectEditInvSubtotal] = useState('');
+  const [inspectEditInvGstPercent, setInspectEditInvGstPercent] = useState('18');
+  const [inspectEditInvDueDate, setInspectEditInvDueDate] = useState('');
+  const [inspectEditInvDesc, setInspectEditInvDesc] = useState('');
+  const [inspectEditInvStatus, setInspectEditInvStatus] = useState<SubscriptionInvoice['status']>('PENDING');
+  const [inspectDeleteInv, setInspectDeleteInv] = useState<SubscriptionInvoice | null>(null);
+  const [inspectDeleteInvReason, setInspectDeleteInvReason] = useState('');
+  const [inspectDeleteInvLinkedPayments, setInspectDeleteInvLinkedPayments] = useState(true);
 
   const loadOrgSummary = async (orgId: string) => {
     setInspectLoading(true);
@@ -665,6 +690,127 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
       await onRefresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to delete client organization.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openInspectEditPayment = (p: SaasPaymentRecord) => {
+    setError('');
+    setInspectEditPay(p);
+    setInspectEditStatus(p.status);
+    setInspectEditMode(p.paymentMode || 'UPI');
+    setInspectEditAmount(String(p.amount));
+    setInspectEditUtr(p.utrOrReference || p.gatewayPaymentId);
+    setInspectEditDate((p.paidDate || p.createdAt).slice(0, 10));
+    setInspectEditPayer(p.payerName || '');
+    setInspectEditNotes(p.notes || '');
+  };
+
+  const handleInspectEditPaymentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectEditPay || !selectedOrg) return;
+    setSaving(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await salarApi.updatePayment(inspectEditPay.id, {
+        status: inspectEditStatus,
+        paymentMode: inspectEditMode,
+        amount: inspectEditAmount.trim() ? Number(inspectEditAmount) : undefined,
+        utrOrReference: inspectEditUtr.trim(),
+        paidDate: inspectEditDate,
+        payerName: inspectEditPayer.trim(),
+        notes: inspectEditNotes.trim(),
+        recalculateValidity: true,
+      });
+      setMessage(`Updated payment ${res.payment.utrOrReference || res.payment.gatewayPaymentId} (${res.payment.status}).`);
+      setInspectEditPay(null);
+      await Promise.all([loadOrgSummary(selectedOrg.id), onRefresh()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update payment.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleInspectDeletePaymentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectDeletePay || !selectedOrg) return;
+    setSaving(true);
+    setError('');
+    setMessage('');
+    try {
+      await salarApi.deletePayment(inspectDeletePay.id, {
+        reason: inspectDeleteReason.trim() || 'Deleted by Platform Owner',
+        recalculateValidity: inspectDeleteRecalc,
+      });
+      setMessage(`Deleted payment ${inspectDeletePay.utrOrReference || inspectDeletePay.gatewayPaymentId}. Client portal updated.`);
+      setInspectDeletePay(null);
+      setInspectDeleteReason('');
+      await Promise.all([loadOrgSummary(selectedOrg.id), onRefresh()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to delete payment.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openInspectEditInvoice = (inv: SubscriptionInvoice) => {
+    setError('');
+    setInspectEditInv(inv);
+    setInspectEditInvSubtotal(String(inv.subtotal));
+    setInspectEditInvGstPercent(String(inv.gstPercent ?? data.systemSettings.defaultGstPercent ?? 18));
+    setInspectEditInvDueDate((inv.dueDate || inv.createdAt).slice(0, 10));
+    setInspectEditInvDesc(inv.description || '');
+    setInspectEditInvStatus(inv.status);
+  };
+
+  const handleInspectEditInvoiceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectEditInv || !selectedOrg) return;
+    setSaving(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await salarApi.updateInvoice(inspectEditInv.id, {
+        subtotal: inspectEditInvSubtotal.trim() ? Number(inspectEditInvSubtotal) : undefined,
+        gstPercent: inspectEditInvGstPercent.trim() ? Number(inspectEditInvGstPercent) : undefined,
+        dueDate: inspectEditInvDueDate,
+        description: inspectEditInvDesc.trim(),
+        status: inspectEditInvStatus,
+      });
+      setMessage(`Updated invoice ${res.invoice.invoiceNumber} (${res.invoice.status}). Client portal synced.`);
+      setInspectEditInv(null);
+      await Promise.all([loadOrgSummary(selectedOrg.id), onRefresh()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update invoice.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleInspectDeleteInvoiceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectDeleteInv || !selectedOrg) return;
+    setSaving(true);
+    setError('');
+    setMessage('');
+    try {
+      const res = await salarApi.deleteInvoice(inspectDeleteInv.id, {
+        deleteLinkedPayments: inspectDeleteInvLinkedPayments,
+        reason: inspectDeleteInvReason.trim() || 'Deleted by Platform Owner',
+      });
+      setMessage(
+        `Deleted invoice ${res.invoiceNumber}${
+          res.deletedPaymentsCount > 0 ? ` and ${res.deletedPaymentsCount} linked payment(s)` : ''
+        }. Hidden from Client Portal.`
+      );
+      setInspectDeleteInv(null);
+      setInspectDeleteInvReason('');
+      await Promise.all([loadOrgSummary(selectedOrg.id), onRefresh()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to delete invoice.');
     } finally {
       setSaving(false);
     }
@@ -2159,12 +2305,13 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                           <th className="py-2 px-3">Total / Paid / Due</th>
                           <th className="py-2 px-3">Due Date</th>
                           <th className="py-2 px-3">Status</th>
+                          <th className="py-2 px-3 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {inspectSummary?.invoices.length === 0 ? (
                           <tr>
-                            <td colSpan={4} className="py-4 text-center text-slate-500">
+                            <td colSpan={5} className="py-4 text-center text-slate-500">
                               No invoices generated yet.
                             </td>
                           </tr>
@@ -2181,6 +2328,33 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                                 </td>
                                 <td className="py-2 px-3 font-mono">{inv.dueDate.slice(0, 10)}</td>
                                 <td className="py-2 px-3 font-mono font-semibold">{inv.status}</td>
+                                <td className="py-2 px-3 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={() => openInspectEditInvoice(inv)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] text-slate-700 rounded hover:bg-slate-50"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={() => {
+                                        setError('');
+                                        setInspectDeleteInv(inv);
+                                        setInspectDeleteInvReason('Accidentally generated invoice');
+                                        setInspectDeleteInvLinkedPayments(true);
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-red-200 text-red-700 rounded hover:bg-red-50"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Delete
+                                    </button>
+                                  </div>
+                                </td>
                               </tr>
                             );
                           })
@@ -2199,12 +2373,13 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                           <th className="py-2 px-3">Amount</th>
                           <th className="py-2 px-3">Verification</th>
                           <th className="py-2 px-3">Status</th>
+                          <th className="py-2 px-3 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {inspectSummary?.payments.length === 0 ? (
                           <tr>
-                            <td colSpan={4} className="py-4 text-center text-slate-500">
+                            <td colSpan={5} className="py-4 text-center text-slate-500">
                               No payments recorded yet.
                             </td>
                           </tr>
@@ -2218,6 +2393,33 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                               <td className="py-2 px-3 font-mono">{formatCurrencyINR(p.amount)}</td>
                               <td className="py-2 px-3 font-mono text-[11px]">{p.verificationSource || 'CLIENT_SUBMITTED'}</td>
                               <td className="py-2 px-3 font-mono font-semibold">{p.status}</td>
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => openInspectEditPayment(p)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] text-slate-700 rounded hover:bg-slate-50"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => {
+                                      setError('');
+                                      setInspectDeletePay(p);
+                                      setInspectDeleteReason('Accidentally created payment entry');
+                                      setInspectDeleteRecalc(false);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-red-200 text-red-700 rounded hover:bg-red-50"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    Delete
+                                  </button>
+                                </div>
+                              </td>
                             </tr>
                           ))
                         )}
@@ -2819,6 +3021,329 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
           </div>
         </div>
       )}
+      {/* Inspect Edit Payment Modal */}
+      {inspectEditPay && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleInspectEditPaymentSubmit}
+            className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md max-h-[92dvh] overflow-y-auto p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+              <h3 className="font-display font-bold text-base text-[#0F172A]">Edit Payment Entry</h3>
+              <button type="button" onClick={() => setInspectEditPay(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                <select
+                  value={inspectEditStatus}
+                  onChange={(e) => setInspectEditStatus(e.target.value as SaasPaymentRecord['status'])}
+                  className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white"
+                >
+                  <option value="VERIFIED">VERIFIED</option>
+                  <option value="PENDING">PENDING</option>
+                  <option value="FAILED">FAILED</option>
+                  <option value="REJECTED">REJECTED</option>
+                  <option value="REFUNDED">REFUNDED</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Mode</label>
+                <select
+                  value={inspectEditMode}
+                  onChange={(e) => setInspectEditMode(e.target.value as ManualPaymentMode)}
+                  className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white"
+                >
+                  <option value="UPI">UPI</option>
+                  <option value="NEFT_IMPS_RTGS">NEFT / IMPS / RTGS</option>
+                  <option value="BANK_TRANSFER">Bank Transfer</option>
+                  <option value="CHEQUE">Cheque</option>
+                  <option value="CASH">Cash</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Amount (INR)</label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={inspectEditAmount}
+                  onChange={(e) => setInspectEditAmount(e.target.value)}
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Date</label>
+                <input
+                  type="date"
+                  required
+                  value={inspectEditDate}
+                  onChange={(e) => setInspectEditDate(e.target.value)}
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">UTR / Reference *</label>
+              <input
+                type="text"
+                minLength={4}
+                required
+                value={inspectEditUtr}
+                onChange={(e) => setInspectEditUtr(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Payer Name</label>
+              <input
+                type="text"
+                value={inspectEditPayer}
+                onChange={(e) => setInspectEditPayer(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
+              <input
+                type="text"
+                value={inspectEditNotes}
+                onChange={(e) => setInspectEditNotes(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                onClick={() => setInspectEditPay(null)}
+                className="px-3.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+              >
+                {saving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Inspect Delete Payment Confirmation Modal */}
+      {inspectDeletePay && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleInspectDeletePaymentSubmit}
+            className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+              <h3 className="font-display font-bold text-base text-[#0F172A]">Delete Payment Entry</h3>
+              <button type="button" onClick={() => setInspectDeletePay(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-red-900 bg-red-50 border border-red-200 rounded-lg p-3">
+              Permanently delete <strong>{inspectDeletePay.utrOrReference || inspectDeletePay.gatewayPaymentId}</strong> ({formatCurrencyINR(inspectDeletePay.amount)})? Clients will immediately stop seeing this payment and the invoice due balance will recalculate.
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Reason</label>
+              <input
+                type="text"
+                value={inspectDeleteReason}
+                onChange={(e) => setInspectDeleteReason(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+            {inspectDeletePay.status === 'VERIFIED' && (
+              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={inspectDeleteRecalc}
+                  onChange={(e) => setInspectDeleteRecalc(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>Also mark subscription PAST_DUE if linked invoice becomes unpaid</span>
+              </label>
+            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                onClick={() => setInspectDeletePay(null)}
+                className="px-3.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-red-600 text-white rounded-lg"
+              >
+                {saving ? 'Deleting...' : 'Delete Payment'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Inspect Edit Invoice Modal */}
+      {inspectEditInv && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleInspectEditInvoiceSubmit}
+            className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md max-h-[92dvh] overflow-y-auto p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+              <div>
+                <p className="text-[11px] font-mono text-[#0032A0]">{inspectEditInv.invoiceNumber}</p>
+                <h3 className="font-display font-bold text-base text-[#0F172A]">Edit Invoice</h3>
+              </div>
+              <button type="button" onClick={() => setInspectEditInv(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Subtotal (INR)</label>
+                <input
+                  type="number"
+                  min={0}
+                  required
+                  value={inspectEditInvSubtotal}
+                  onChange={(e) => setInspectEditInvSubtotal(e.target.value)}
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">GST (%)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  required
+                  value={inspectEditInvGstPercent}
+                  onChange={(e) => setInspectEditInvGstPercent(e.target.value)}
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date</label>
+                <input
+                  type="date"
+                  required
+                  value={inspectEditInvDueDate}
+                  onChange={(e) => setInspectEditInvDueDate(e.target.value)}
+                  className="w-full px-2.5 py-2 text-xs font-mono border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                <select
+                  value={inspectEditInvStatus}
+                  onChange={(e) => setInspectEditInvStatus(e.target.value as SubscriptionInvoice['status'])}
+                  className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white"
+                >
+                  <option value="PENDING">PENDING</option>
+                  <option value="OVERDUE">OVERDUE</option>
+                  <option value="VOID">VOID</option>
+                  {(inspectEditInv.status === 'PAID' || inspectEditInv.status === 'PARTIAL' || inspectEditInv.status === 'REFUNDED') && (
+                    <option value={inspectEditInv.status}>{inspectEditInv.status}</option>
+                  )}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Description</label>
+              <input
+                type="text"
+                required
+                value={inspectEditInvDesc}
+                onChange={(e) => setInspectEditInvDesc(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+              <button
+                type="button"
+                onClick={() => setInspectEditInv(null)}
+                className="px-3.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+              >
+                {saving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Inspect Delete Invoice Confirmation Modal */}
+      {inspectDeleteInv && (() => {
+        const linkedCount = (inspectSummary?.payments || []).filter((p) => p.invoiceId === inspectDeleteInv.id).length;
+        return (
+          <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleInspectDeleteInvoiceSubmit}
+              className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-md p-5 space-y-3"
+            >
+              <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+                <h3 className="font-display font-bold text-base text-[#0F172A]">Delete Invoice</h3>
+                <button type="button" onClick={() => setInspectDeleteInv(null)} className="text-slate-400 hover:text-slate-700">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <p className="text-xs text-red-900 bg-red-50 border border-red-200 rounded-lg p-3">
+                Permanently delete invoice <strong>{inspectDeleteInv.invoiceNumber}</strong> ({formatCurrencyINR(inspectDeleteInv.totalAmount)})? Clients will immediately stop seeing it on their portal and payment page.
+              </p>
+              {linkedCount > 0 && (
+                <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={inspectDeleteInvLinkedPayments}
+                    onChange={(e) => setInspectDeleteInvLinkedPayments(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>Also remove {linkedCount} linked payment record(s)</span>
+                </label>
+              )}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Reason</label>
+                <input
+                  type="text"
+                  value={inspectDeleteInvReason}
+                  onChange={(e) => setInspectDeleteInvReason(e.target.value)}
+                  className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  onClick={() => setInspectDeleteInv(null)}
+                  className="px-3.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-3.5 py-1.5 text-xs font-semibold bg-red-600 text-white rounded-lg"
+                >
+                  {saving ? 'Deleting...' : 'Delete Invoice'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 };

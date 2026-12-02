@@ -35,6 +35,7 @@ import {
   buildPaymentReceipt,
   createClientUpgradeInvoiceTx,
   createSupportTicketTx,
+  deleteInvoiceTx,
   deletePaymentTx,
   DomainHttpError,
   evaluateOrganizationAccess,
@@ -47,6 +48,7 @@ import {
   recordPaymentTx,
   resolveOrganizationFromRequestParams,
   runSyncedTransaction,
+  updateInvoiceTx,
   updatePaymentStatusTx,
 } from './saasService.ts';
 import { ALL_ORG_CONFIG_TYPES } from './firestoreSync.ts';
@@ -4230,6 +4232,65 @@ export function createSalarRouter(): express.Router {
           });
           return { invoice: inv };
         }
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  router.patch('/owner/billing/invoices/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { invoice: { organizationId: string } }) => [resObj.invoice.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          updateInvoiceTx(db, {
+            invoiceId: String(req.params.id || '').trim(),
+            subtotal: b.subtotal !== undefined && b.subtotal !== '' ? Number(b.subtotal) : undefined,
+            gstPercent: b.gstPercent !== undefined && b.gstPercent !== '' ? Number(b.gstPercent) : undefined,
+            dueDate: typeof b.dueDate === 'string' ? b.dueDate : undefined,
+            description: typeof b.description === 'string' ? b.description : undefined,
+            status:
+              typeof b.status === 'string' &&
+              ['PENDING', 'OVERDUE', 'VOID', 'PAID', 'PARTIAL', 'REFUNDED'].includes(b.status.toUpperCase())
+                ? (b.status.toUpperCase() as 'PENDING' | 'OVERDUE' | 'VOID' | 'PAID' | 'PARTIAL' | 'REFUNDED')
+                : undefined,
+            actor,
+            ip: getClientIp(req),
+          })
+      );
+      res.json(out);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  router.delete('/owner/billing/invoices/:id', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
+    try {
+      const b = req.body || {};
+      const actor = req.ownerUsername || 'OWNER';
+      const out = await runSyncedTransaction(
+        {
+          actor,
+          orgIds: (resObj: { organizationId: string }) => [resObj.organizationId],
+          configTypes: ['BILLING_INVOICES', 'SUBSCRIPTION', 'LICENSE', 'TRIAL', 'PORTAL_SETTINGS'],
+          syncRootInstitute: true,
+        },
+        (db) =>
+          deleteInvoiceTx(db, {
+            invoiceId: String(req.params.id || '').trim(),
+            deleteLinkedPayments: b.deleteLinkedPayments !== false,
+            reason: typeof b.reason === 'string' ? b.reason : undefined,
+            actor,
+            ip: getClientIp(req),
+          })
       );
       res.json(out);
     } catch (err) {

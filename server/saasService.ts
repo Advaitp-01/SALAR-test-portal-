@@ -1115,6 +1115,145 @@ export function deletePaymentTx(
   };
 }
 
+/**
+ * Updates an existing subscription invoice's subtotal, GST %, due date, description, or status
+ * and recalculates balanceDue & payment reconciliation state.
+ */
+export function updateInvoiceTx(
+  db: SalarDatabaseSchema,
+  input: {
+    invoiceId: string;
+    subtotal?: number;
+    gstPercent?: number;
+    dueDate?: string;
+    description?: string;
+    status?: SubscriptionInvoice['status'];
+    actor: string;
+    ip: string;
+  }
+): { invoice: SubscriptionInvoice } {
+  const inv = db.subscriptionInvoices.find((i) => i.id === input.invoiceId);
+  if (!inv) throw new DomainHttpError(404, 'Invoice not found.');
+
+  const prevTotal = inv.totalAmount;
+  const prevStatus = inv.status;
+
+  if (input.subtotal !== undefined) {
+    const sub = Math.round(Number(input.subtotal) * 100) / 100;
+    if (!Number.isFinite(sub) || sub < 0) {
+      throw new DomainHttpError(400, 'Invoice subtotal must be zero or positive.');
+    }
+    inv.subtotal = sub;
+  }
+
+  if (input.gstPercent !== undefined) {
+    const gst = Math.round(Number(input.gstPercent) * 100) / 100;
+    if (!Number.isFinite(gst) || gst < 0 || gst > 100) {
+      throw new DomainHttpError(400, 'GST percent must be between 0 and 100.');
+    }
+    inv.gstPercent = gst;
+  }
+
+  inv.gstAmount = Math.round((inv.subtotal * inv.gstPercent) / 100);
+  inv.totalAmount = Math.round((inv.subtotal + inv.gstAmount) * 100) / 100;
+
+  if (input.dueDate !== undefined && input.dueDate.trim()) {
+    const parsedDue = parseDateInput(input.dueDate);
+    if (!parsedDue) {
+      throw new DomainHttpError(400, 'Provide a valid invoice due date.');
+    }
+    inv.dueDate = input.dueDate.trim().slice(0, 10);
+  }
+
+  if (input.description !== undefined) {
+    const cleanDesc = input.description.trim();
+    if (!cleanDesc) {
+      throw new DomainHttpError(400, 'Invoice description cannot be empty.');
+    }
+    inv.description = cleanDesc.slice(0, 240);
+  }
+
+  if (input.status === 'VOID') {
+    inv.status = 'VOID';
+    inv.balanceDue = 0;
+    inv.paidAt = undefined;
+  } else {
+    if (inv.status === 'VOID' && input.status) {
+      inv.status = 'PENDING';
+    }
+    recalculateInvoice(db, inv.id);
+    if ((inv.paidAmount || 0) === 0 && (input.status === 'PENDING' || input.status === 'OVERDUE')) {
+      inv.status = input.status;
+    }
+  }
+
+  appendAuditLog(db, {
+    actor: input.actor,
+    actorType: 'OWNER',
+    action: 'INVOICE_UPDATED',
+    resourceType: 'SubscriptionInvoice',
+    resourceId: inv.invoiceNumber,
+    ip: input.ip,
+    details: `Updated invoice ${inv.invoiceNumber} (${inv.organizationName}): ₹${prevTotal} (${prevStatus}) -> ₹${inv.totalAmount} (${inv.status}).`,
+    status: 'SUCCESS',
+  });
+
+  return { invoice: inv };
+}
+
+/**
+ * Permanently deletes an accidentally generated invoice from the database and removes it from
+ * Client Portal billing views. Optionally deletes any payment entries linked to that invoice.
+ */
+export function deleteInvoiceTx(
+  db: SalarDatabaseSchema,
+  input: {
+    invoiceId: string;
+    deleteLinkedPayments?: boolean;
+    reason?: string;
+    actor: string;
+    ip: string;
+  }
+): {
+  deletedInvoiceId: string;
+  invoiceNumber: string;
+  organizationId: string;
+  deletedPaymentsCount: number;
+} {
+  const idx = db.subscriptionInvoices.findIndex((i) => i.id === input.invoiceId);
+  if (idx === -1) throw new DomainHttpError(404, 'Invoice not found.');
+
+  const inv = db.subscriptionInvoices[idx];
+  db.subscriptionInvoices.splice(idx, 1);
+
+  let deletedPaymentsCount = 0;
+  if (input.deleteLinkedPayments !== false) {
+    const remainingPayments = db.payments.filter((p) => p.invoiceId !== inv.id);
+    deletedPaymentsCount = db.payments.length - remainingPayments.length;
+    db.payments = remainingPayments;
+  }
+
+  appendAuditLog(db, {
+    actor: input.actor,
+    actorType: 'OWNER',
+    action: 'INVOICE_DELETED',
+    resourceType: 'SubscriptionInvoice',
+    resourceId: inv.invoiceNumber,
+    ip: input.ip,
+    details: `Deleted invoice ${inv.invoiceNumber} (${inv.organizationName}, ₹${inv.totalAmount}, status=${inv.status})${
+      deletedPaymentsCount > 0 ? ` and removed ${deletedPaymentsCount} linked payment(s)` : ''
+    }${input.reason ? ` | Reason: ${input.reason.trim()}` : ''}.`,
+    status: 'SUCCESS',
+  });
+
+  return {
+    deletedInvoiceId: inv.id,
+    invoiceNumber: inv.invoiceNumber,
+    organizationId: inv.organizationId,
+    deletedPaymentsCount,
+  };
+}
+
 export function buildPaymentReceipt(db: SalarDatabaseSchema, paymentId: string): PaymentReceiptData {
   const pay = db.payments.find((p) => p.id === paymentId);
   if (!pay) throw new DomainHttpError(404, 'Payment record not found.');

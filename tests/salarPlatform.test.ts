@@ -1330,5 +1330,126 @@ describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () 
       bootAfterDel.data.auditLogs.some((a) => a.action === 'PAYMENT_DELETED' && a.resourceId === payId)
     );
   });
+
+  it('21. Owner Edit & Delete Invoice updates client portal immediately and removes deleted invoice & linked payments from client', async () => {
+    const createRes = await apiJson<{ invoice: { id: string; invoiceNumber: string; totalAmount: number } }>(
+      '/api/owner/billing/invoices',
+      {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          organizationId: clientAId,
+          subtotal: 2000,
+          gstPercent: 18,
+          dueDate: '2026-12-31',
+          description: 'Accidental Invoice Draft',
+        },
+      }
+    );
+    assert.equal(createRes.status, 200);
+    const inv = createRes.data.invoice;
+    assert.equal(inv.totalAmount, 2360);
+
+    // 1. Edit invoice subtotal, due date, description
+    const editRes = await apiJson<{
+      invoice: { id: string; invoiceNumber: string; subtotal: number; gstAmount: number; totalAmount: number; description: string; dueDate: string; status: string };
+    }>(`/api/owner/billing/invoices/${inv.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: {
+        subtotal: 3000,
+        gstPercent: 18,
+        dueDate: '2027-01-15',
+        description: 'Corrected Invoice Charge',
+        status: 'PENDING',
+      },
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.data.invoice.subtotal, 3000);
+    assert.equal(editRes.data.invoice.gstAmount, 540);
+    assert.equal(editRes.data.invoice.totalAmount, 3540);
+    assert.equal(editRes.data.invoice.description, 'Corrected Invoice Charge');
+    assert.equal(editRes.data.invoice.dueDate, '2027-01-15');
+
+    // Client portal reflects the edited invoice
+    const clientAfterEdit = await apiJson<{
+      invoices: Array<{ id: string; totalAmount: number; description: string }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    assert.equal(clientAfterEdit.status, 200);
+    const editedOnClient = clientAfterEdit.data.invoices.find((i) => i.id === inv.id);
+    assert.ok(editedOnClient);
+    assert.equal(editedOnClient.totalAmount, 3540);
+    assert.equal(editedOnClient.description, 'Corrected Invoice Charge');
+
+    // Record a payment linked to this invoice so we also verify cascade deletion
+    const payRes = await apiJson<{ payment: { id: string } }>('/api/owner/billing/payments/manual', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        invoiceId: inv.id,
+        organizationId: clientAId,
+        amount: 1000,
+        paymentMode: 'UPI',
+        utrOrReference: 'INV-CASCADE-1000',
+        status: 'PENDING',
+        extendSubscription: false,
+      },
+    });
+    assert.equal(payRes.status, 200);
+    const linkedPayId = payRes.data.payment.id;
+
+    // 2. Delete the invoice (with default deleteLinkedPayments = true)
+    const delRes = await apiJson<{
+      deletedInvoiceId: string;
+      invoiceNumber: string;
+      organizationId: string;
+      deletedPaymentsCount: number;
+    }>(`/api/owner/billing/invoices/${inv.id}`, {
+      method: 'DELETE',
+      token: ownerToken,
+      body: { deleteLinkedPayments: true, reason: 'Accidentally generated duplicate invoice' },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.data.deletedInvoiceId, inv.id);
+    assert.equal(delRes.data.deletedPaymentsCount, 1);
+
+    // Owner bootstrap & payments list no longer contain the deleted invoice or linked payment
+    const ownerBoot = await apiJson<{
+      subscriptionInvoices: Array<{ id: string }>;
+      auditLogs: Array<{ action: string; resourceId: string }>;
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.equal(ownerBoot.data.subscriptionInvoices.some((i) => i.id === inv.id), false);
+    assert.ok(
+      ownerBoot.data.auditLogs.some((a) => a.action === 'INVOICE_DELETED' && a.resourceId === inv.invoiceNumber)
+    );
+
+    // Client portal & manual-payment-info & sync config no longer show the deleted invoice or linked payment
+    const clientAfterDel = await apiJson<{
+      invoices: Array<{ id: string }>;
+      payments: Array<{ id: string }>;
+    }>(`/api/public/portal-billing?slug=${clientASlug}`);
+    assert.equal(clientAfterDel.data.invoices.some((i) => i.id === inv.id), false);
+    assert.equal(clientAfterDel.data.payments.some((p) => p.id === linkedPayId), false);
+
+    const payInfoAfterDel = await apiJson<{
+      pendingInvoices: Array<{ id: string }>;
+      allInvoices: Array<{ id: string }>;
+      recentPayments?: Array<{ id: string }>;
+    }>(`/api/public/manual-payment-info?org=${clientAId}`);
+    assert.equal(payInfoAfterDel.data.pendingInvoices.some((i) => i.id === inv.id), false);
+    assert.equal(payInfoAfterDel.data.allInvoices.some((i) => i.id === inv.id), false);
+    assert.equal((payInfoAfterDel.data.recentPayments || []).some((p) => p.id === linkedPayId), false);
+
+    const orgConfigAfterDel = await apiJson<{
+      configs: Array<{
+        configurationType: string;
+        configurationData: { invoices?: Array<{ id: string }>; payments?: Array<{ id: string }> };
+      }>;
+    }>(`/api/owner/organizations/${clientAId}/sync-configs`, { token: ownerToken });
+    const billingCfg = orgConfigAfterDel.data.configs.find((c) => c.configurationType === 'BILLING_INVOICES');
+    assert.ok(billingCfg);
+    assert.equal((billingCfg.configurationData.invoices || []).some((i) => i.id === inv.id), false);
+    assert.equal((billingCfg.configurationData.payments || []).some((p) => p.id === linkedPayId), false);
+  });
 });
 
