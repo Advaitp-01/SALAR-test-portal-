@@ -1451,5 +1451,137 @@ describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () 
     assert.equal((billingCfg.configurationData.invoices || []).some((i) => i.id === inv.id), false);
     assert.equal((billingCfg.configurationData.payments || []).some((p) => p.id === linkedPayId), false);
   });
+
+  it('22. Assigning new independent client platforms never removes/replaces root or existing clients, and protects primary portal reassignment', async () => {
+    const bootBefore = await apiJson<{
+      organizations: Array<{
+        id: string;
+        instituteName: string;
+        status: string;
+        portalAllocationId?: string;
+        portalPath?: string;
+        licenseId?: string;
+      }>;
+      portalAllocations: Array<{ id: string; code: string; status: string; currentOrganizationId: string | null }>;
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.equal(bootBefore.status, 200);
+
+    const rootBefore = bootBefore.data.organizations.find((o) => o.id === 'SALAR-ORG-00001');
+    const clientABefore = bootBefore.data.organizations.find((o) => o.id === clientAId);
+    const clientBBefore = bootBefore.data.organizations.find((o) => o.id === clientBId);
+    assert.ok(rootBefore);
+    assert.ok(clientABefore);
+    assert.ok(clientBBefore);
+
+    // 1. Provision a new client platform with auto-slot provisioning
+    const newAutoClient = await apiJson<{
+      organization: { id: string; instituteName: string; status: string; portalPath: string; portalAllocationId: string };
+      allocation: { id: string; status: string; currentOrganizationId: string };
+      portalPath: string;
+    }>('/api/owner/organizations', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        instituteName: 'Vanguard Independent Classes',
+        email: 'admin@vanguardclasses.in',
+        planCode: 'PRO',
+        billingCycle: 'YEARLY',
+        deploymentType: 'SHARED_MULTI_TENANT',
+      },
+    });
+    assert.equal(newAutoClient.status, 201);
+    assert.notEqual(newAutoClient.data.organization.id, rootBefore.id);
+    assert.notEqual(newAutoClient.data.organization.id, clientAId);
+    assert.notEqual(newAutoClient.data.organization.id, clientBId);
+    assert.ok(newAutoClient.data.portalPath.startsWith('/p/'));
+    assert.notEqual(newAutoClient.data.allocation.id, rootBefore.portalAllocationId);
+    assert.notEqual(newAutoClient.data.allocation.id, clientABefore.portalAllocationId);
+
+    // 2. Create a fresh AVAILABLE slot and assign another separate client directly onto it
+    const slotRes = await apiJson<{ allocation: { id: string; status: string } }>('/api/owner/allocations', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Dedicated Independent Slot',
+        deploymentType: 'SHARED_MULTI_TENANT',
+        region: 'asia-south1',
+        environment: 'production',
+      },
+    });
+    assert.equal(slotRes.status, 200);
+    assert.equal(slotRes.data.allocation.status, 'AVAILABLE');
+
+    const newSlotClient = await apiJson<{
+      organization: { id: string; portalPath: string; portalAllocationId: string };
+      allocation: { id: string; status: string; currentOrganizationId: string };
+      portalPath: string;
+    }>('/api/owner/organizations', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        instituteName: 'Horizon Independent Prep',
+        email: 'admin@horizonprep.in',
+        planCode: 'STARTER',
+        billingCycle: 'TRIAL',
+        trialDays: 14,
+        deploymentType: 'SHARED_MULTI_TENANT',
+        portalAllocationId: slotRes.data.allocation.id,
+      },
+    });
+    assert.equal(newSlotClient.status, 201);
+    assert.equal(newSlotClient.data.organization.portalAllocationId, slotRes.data.allocation.id);
+    assert.equal(newSlotClient.data.allocation.currentOrganizationId, newSlotClient.data.organization.id);
+    assert.ok(newSlotClient.data.portalPath.startsWith('/p/'));
+
+    // 3. Root '/' endpoints still resolve to SALAR-ORG-00001 — never hijacked by newly added clients
+    const rootCtx = await apiJson<{ organizationId: string; instituteName: string }>('/api/public/tenant-context');
+    assert.equal(rootCtx.status, 200);
+    assert.equal(rootCtx.data.organizationId, 'SALAR-ORG-00001');
+
+    const rootCfg = await apiJson<{ organizationId: string }>('/api/public/organization-config');
+    assert.equal(rootCfg.status, 200);
+    assert.equal(rootCfg.data.organizationId, 'SALAR-ORG-00001');
+
+    // 4. All old clients keep exact same status, allocation, portal path, and license
+    const bootAfter = await apiJson<{
+      organizations: Array<{
+        id: string;
+        instituteName: string;
+        status: string;
+        portalAllocationId?: string;
+        portalPath?: string;
+        licenseId?: string;
+      }>;
+    }>('/api/owner/bootstrap', { token: ownerToken });
+    assert.equal(bootAfter.status, 200);
+
+    const rootAfter = bootAfter.data.organizations.find((o) => o.id === 'SALAR-ORG-00001');
+    const clientAAfter = bootAfter.data.organizations.find((o) => o.id === clientAId);
+    const clientBAfter = bootAfter.data.organizations.find((o) => o.id === clientBId);
+    assert.equal(rootAfter?.status, rootBefore.status);
+    assert.equal(rootAfter?.portalAllocationId, rootBefore.portalAllocationId);
+    assert.equal(rootAfter?.licenseId, rootBefore.licenseId);
+    assert.equal(clientAAfter?.status, 'ACTIVE');
+    assert.equal(clientAAfter?.portalAllocationId, clientABefore.portalAllocationId);
+    assert.equal(clientAAfter?.portalPath, clientABefore.portalPath);
+    assert.equal(clientBAfter?.portalAllocationId, clientBBefore.portalAllocationId);
+    assert.equal(clientBAfter?.portalPath, clientBBefore.portalPath);
+
+    // 5. Primary root allocation cannot be removed/replaced by 18-step reassignment
+    const rootAllocId = rootBefore.portalAllocationId || 'alloc-001';
+    const blockReassign = await apiJson<{ error?: string }>(`/api/owner/allocations/${rootAllocId}/reassign`, {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        authorizedRelease: true,
+        forceWaiveDues: true,
+        targetMode: 'NEW_CLIENT',
+        newInstituteName: 'Attempted Hijack',
+        newEmail: 'hijack@test.in',
+        releaseReason: 'Testing primary portal protection',
+      },
+    });
+    assert.equal(blockReassign.status, 400);
+  });
 });
 

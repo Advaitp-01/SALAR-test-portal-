@@ -1429,12 +1429,12 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                           <Globe className="w-3.5 h-3.5" />
                         </button>
 
-                        {onReassignPortal && org.portalAllocationId && (
+                        {onReassignPortal && org.portalAllocationId && !isProtectedOrg(org) && (
                           <button
                             type="button"
                             onClick={() => onReassignPortal(org.portalAllocationId!)}
                             className="p-1.5 rounded border border-[#E2E8F0] text-slate-600 hover:text-[#0032A0] hover:bg-slate-50"
-                            title="Reassign Portal Allocation"
+                            title="Release / Replace Client's Portal Slot (Archives Current Client)"
                           >
                             <ArrowRightLeft className="w-3.5 h-3.5" />
                           </button>

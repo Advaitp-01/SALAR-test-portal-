@@ -594,6 +594,15 @@ export function createSalarRouter(): express.Router {
     };
   }
 
+  function resolveDefaultRootOrganization(db: import('./salarTypes.ts').SalarDatabaseSchema): Organization | undefined {
+    return (
+      db.organizations.find((o) => o.id === 'SALAR-ORG-00001') ||
+      db.organizations.find((o) => o.portalPath === '/' && o.status !== 'ARCHIVED') ||
+      db.organizations.find((o) => o.status !== 'ARCHIVED') ||
+      db.organizations[0]
+    );
+  }
+
   router.get('/public/tenant-context', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     const db = readSalarDb();
@@ -613,7 +622,7 @@ export function createSalarRouter(): express.Router {
         res.json({ found: false });
         return;
       }
-      org = db.organizations[0];
+      org = resolveDefaultRootOrganization(db);
     }
     if (!org) {
       res.json({ found: false });
@@ -636,7 +645,7 @@ export function createSalarRouter(): express.Router {
       .toLowerCase();
 
     const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
-    const org = resolved.org || (!orgParam && !slugParam ? db.organizations[0] : undefined);
+    const org = resolved.org || (!orgParam && !slugParam ? resolveDefaultRootOrganization(db) : undefined);
     if (!org) {
       res.status(404).json({ error: 'Organization not found.' });
       return;
@@ -749,7 +758,7 @@ export function createSalarRouter(): express.Router {
     const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
     let org = resolved.org;
     if (!org && !orgParam && !slugParam) {
-      org = db.organizations[0];
+      org = resolveDefaultRootOrganization(db);
     }
 
     if (!org) {
@@ -820,7 +829,7 @@ export function createSalarRouter(): express.Router {
             .trim()
             .toLowerCase();
           const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
-          const org = resolved.org || (!orgParam && !slugParam ? db.organizations[0] : undefined);
+          const org = resolved.org || (!orgParam && !slugParam ? resolveDefaultRootOrganization(db) : undefined);
           if (!org) throw new DomainHttpError(404, 'Organization not found.');
 
           return createClientUpgradeInvoiceTx(db, {
@@ -852,7 +861,7 @@ export function createSalarRouter(): express.Router {
     const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
     let org = resolved.org;
     if (!org && !orgParam && !slugParam) {
-      org = db.organizations[0];
+      org = resolveDefaultRootOrganization(db);
     }
     if (!org) {
       res.status(404).json({ error: 'Organization not found.' });
@@ -923,7 +932,7 @@ export function createSalarRouter(): express.Router {
       .toLowerCase();
     const resolved = resolveOrganizationFromRequestParams(db, orgParam, slugParam, hostHeader);
     let org = resolved.org;
-    if (!org && !orgParam && !slugParam) org = db.organizations[0];
+    if (!org && !orgParam && !slugParam) org = resolveDefaultRootOrganization(db);
     if (!org) {
       res.status(404).json({ error: 'Organization not found.' });
       return;
@@ -1660,7 +1669,7 @@ export function createSalarRouter(): express.Router {
           createdAt: now,
           updatedAt: now,
         };
-        db.organizations.unshift(newOrg);
+        db.organizations.push(newOrg);
 
         db.tenants.unshift({
           id: tenantId,
@@ -3495,6 +3504,13 @@ export function createSalarRouter(): express.Router {
             ? db.organizations.find((o) => o.id === alloc.currentOrganizationId)
             : undefined;
 
+          if (oldOrg && (oldOrg.id === 'SALAR-ORG-00001' || oldOrg.id === 'SALAR-ORG-TEST')) {
+            throw new DomainHttpError(
+              400,
+              'Primary portal and SALAR Test Sandbox cannot be removed or replaced by allocation reassignment. Provision a separate new client platform instead.'
+            );
+          }
+
           // Upfront validations BEFORE any mutations so failures are 100% atomic
           let pendingDuesCount = 0;
           if (oldOrg) {
@@ -3790,7 +3806,7 @@ export function createSalarRouter(): express.Router {
               createdAt: now,
               updatedAt: now,
             };
-            db.organizations.unshift(newOrg);
+            db.organizations.push(newOrg);
           }
 
           // Step 11 & 12: Verify storage isolation & create fresh tenant for the new client
