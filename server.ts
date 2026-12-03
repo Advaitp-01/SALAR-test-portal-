@@ -24,6 +24,7 @@ async function startServer() {
         server: {
           middlewareMode: true,
           hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+          allowedHosts: true,
         },
         appType: 'spa',
       });
