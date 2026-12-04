@@ -26,10 +26,12 @@ async function apiJson<T = Record<string, unknown>>(
     method?: string;
     token?: string;
     body?: unknown;
+    headers?: Record<string, string>;
   } = {}
 ): Promise<{ status: number; data: T }> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
+    ...(options.headers || {}),
   };
   if (options.token) {
     headers['Authorization'] = `Bearer ${options.token}`;
@@ -1583,5 +1585,120 @@ describe('SALAR Tech Owner Dashboard & Client Portal Full-Stack Sync Suite', () 
     });
     assert.equal(blockReassign.status, 400);
   });
+
+  it('23. Custom domain assignment & immediate connection supports normalization, www matching, conflict guard, and isolated routing', async () => {
+    const client1 = await createIsolatedClient('Domain Connect Alpha', 'alpha-domain@test.in');
+    const client2 = await createIsolatedClient('Domain Connect Beta', 'beta-domain@test.in');
+    const org1Id = client1.organization.id;
+    const org2Id = client2.organization.id;
+
+    // 1. Assign & immediately activate custom domain with messy URL input via POST /api/owner/domains
+    const addRes = await apiJson<{
+      domain: { id: string; domain: string; isActive: boolean; dnsVerified: boolean; sslStatus: string };
+      organization: { id: string; customDomain?: string };
+    }>('/api/owner/domains', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        organizationId: org1Id,
+        domain: 'https://portal.alphaconnect.in/login/',
+        type: 'CUSTOM_DOMAIN',
+        activateNow: true,
+      },
+    });
+    assert.equal(addRes.status, 200);
+    assert.equal(addRes.data.domain.domain, 'portal.alphaconnect.in');
+    assert.equal(addRes.data.domain.isActive, true);
+    assert.equal(addRes.data.domain.dnsVerified, true);
+    assert.equal(addRes.data.domain.sslStatus, 'ACTIVE');
+    assert.equal(addRes.data.organization.customDomain, 'portal.alphaconnect.in');
+
+    // 2. Host resolution works for both exact domain and www.-prefixed variant
+    const exactHostCtx = await apiJson<{ organizationId: string; instituteName: string }>('/api/public/tenant-context', {
+      headers: { 'X-Forwarded-Host': 'portal.alphaconnect.in' },
+    });
+    assert.equal(exactHostCtx.status, 200);
+    assert.equal(exactHostCtx.data.organizationId, org1Id);
+
+    const wwwHostCtx = await apiJson<{ organizationId: string; instituteName: string }>('/api/public/tenant-context', {
+      headers: { 'X-Forwarded-Host': 'www.portal.alphaconnect.in' },
+    });
+    assert.equal(wwwHostCtx.status, 200);
+    assert.equal(wwwHostCtx.data.organizationId, org1Id);
+
+    // 3. Cross-tenant duplicate active domain assignment is blocked with 409
+    const conflictRes = await apiJson<{ error?: string }>('/api/owner/domains', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        organizationId: org2Id,
+        domain: 'portal.alphaconnect.in',
+        type: 'CUSTOM_DOMAIN',
+        activateNow: true,
+      },
+    });
+    assert.equal(conflictRes.status, 409);
+
+    // 4. Add inactive domain then force-activate via POST /api/owner/domains/:id/verify
+    const pendingRes = await apiJson<{ domain: { id: string; isActive: boolean; dnsVerified: boolean; sslStatus: string } }>('/api/owner/domains', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        organizationId: org2Id,
+        domain: 'exam.betaconnect.in',
+        type: 'CUSTOM_DOMAIN',
+        activateNow: false,
+      },
+    });
+    assert.equal(pendingRes.status, 200);
+    assert.equal(pendingRes.data.domain.isActive, false);
+    assert.equal(pendingRes.data.domain.dnsVerified, false);
+
+    const activateRes = await apiJson<{ domain: { isActive: boolean; dnsVerified: boolean; sslStatus: string } }>(
+      `/api/owner/domains/${pendingRes.data.domain.id}/verify`,
+      {
+        method: 'POST',
+        token: ownerToken,
+        body: { forceActivate: true },
+      }
+    );
+    assert.equal(activateRes.status, 200);
+    assert.equal(activateRes.data.domain.isActive, true);
+    assert.equal(activateRes.data.domain.dnsVerified, true);
+    assert.equal(activateRes.data.domain.sslStatus, 'ACTIVE');
+
+    const betaHostCtx = await apiJson<{ organizationId: string }>('/api/public/tenant-context', {
+      headers: { 'X-Forwarded-Host': 'exam.betaconnect.in' },
+    });
+    assert.equal(betaHostCtx.status, 200);
+    assert.equal(betaHostCtx.data.organizationId, org2Id);
+
+    // 5. Update custom domain directly from client domain settings modal endpoint
+    const changeRes = await apiJson<{ organization: { customDomain?: string } }>(
+      `/api/owner/organizations/${org2Id}/change-domain`,
+      {
+        method: 'POST',
+        token: ownerToken,
+        body: {
+          customDomain: 'https://test.betanewportal.in/',
+          activateCustomDomain: true,
+        },
+      }
+    );
+    assert.equal(changeRes.status, 200);
+    assert.equal(changeRes.data.organization.customDomain, 'test.betanewportal.in');
+
+    const updatedBetaCtx = await apiJson<{ organizationId: string }>('/api/public/tenant-context', {
+      headers: { 'X-Forwarded-Host': 'test.betanewportal.in' },
+    });
+    assert.equal(updatedBetaCtx.status, 200);
+    assert.equal(updatedBetaCtx.data.organizationId, org2Id);
+
+    // 6. Root '/' without custom Host header still belongs exclusively to SALAR-ORG-00001
+    const rootCtx = await apiJson<{ organizationId: string }>('/api/public/tenant-context');
+    assert.equal(rootCtx.status, 200);
+    assert.equal(rootCtx.data.organizationId, 'SALAR-ORG-00001');
+  });
 });
+
 

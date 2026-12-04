@@ -1,5 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRightLeft, BarChart3, CheckCircle2, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import {
+  ArrowRightLeft,
+  BarChart3,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Globe,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -19,20 +32,38 @@ interface OwnerDomainsViewProps {
 }
 
 export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, onRefresh }) => {
-  const [orgId, setOrgId] = useState(data.organizations[0]?.id || '');
+  const activeOrgs = data.organizations.filter((o) => o.status !== 'ARCHIVED');
+  const [orgId, setOrgId] = useState(activeOrgs[0]?.id || data.organizations[0]?.id || '');
   const [domainInput, setDomainInput] = useState('');
   const [domainType, setDomainType] = useState<'CUSTOM_DOMAIN' | 'SUBDOMAIN'>('CUSTOM_DOMAIN');
+  const [activateNow, setActivateNow] = useState(true);
   const [transferDom, setTransferDom] = useState<TenantDomain | null>(null);
   const [transferTargetOrgId, setTransferTargetOrgId] = useState('');
+  const [copiedTarget, setCopiedTarget] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  useEffect(() => {
-    if (data.organizations.length > 0 && !data.organizations.some((o) => o.id === orgId)) {
-      setOrgId(data.organizations[0].id);
+  const liveHost = typeof window !== 'undefined' ? window.location.hostname : '';
+  const isVercelHost = liveHost.endsWith('.vercel.app') || liveHost === 'salar-client.vercel.app';
+  const recommendedCname = isVercelHost ? 'cname.vercel-dns.com' : liveHost || 'cname.vercel-dns.com';
+
+  const copyText = async (key: string, val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedTarget(key);
+      setTimeout(() => setCopiedTarget(''), 2000);
+    } catch {
+      // ignore clipboard errors
     }
-  }, [data.organizations, orgId]);
+  };
+
+  useEffect(() => {
+    const pool = activeOrgs.length > 0 ? activeOrgs : data.organizations;
+    if (pool.length > 0 && !pool.some((o) => o.id === orgId)) {
+      setOrgId(pool[0].id);
+    }
+  }, [data.organizations, orgId, activeOrgs]);
 
   const handleAddDomain = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,8 +76,16 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
         organizationId: orgId,
         domain: domainInput.trim(),
         type: domainType,
+        activateNow,
       });
-      setMsg(`Added ${res.domain.domain}. Run DNS & SSL verification before activation.`);
+      const vercelNote = res.vercelAttach?.attempted
+        ? ` (${res.vercelAttach.detail || (res.vercelAttach.ok ? 'Registered on Vercel' : 'Vercel check failed')})`
+        : '';
+      setMsg(
+        res.domain.isActive
+          ? `Connected & activated ${res.domain.domain} for client host routing${vercelNote}. Make sure your DNS (${res.domain.dnsTarget}) and hosting domain settings point here.`
+          : `Added ${res.domain.domain}. Point DNS to ${res.domain.dnsTarget} and click Verify DNS/SSL or Connect Now.`
+      );
       setDomainInput('');
       await onRefresh();
     } catch (e: unknown) {
@@ -56,15 +95,15 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
     }
   };
 
-  const handleVerifyDomain = async (id: string) => {
+  const handleVerifyDomain = async (id: string, forceActivate = false) => {
     setBusy(true);
     setErr('');
     setMsg('');
     try {
-      const res = await salarApi.verifyDomain(id);
+      const res = await salarApi.verifyDomain(id, { forceActivate });
       setMsg(
         res.domain.isActive
-          ? `Verified & activated ${res.domain.domain} (${res.domain.verificationNotes}).`
+          ? `Connected & active: ${res.domain.domain} (${res.domain.verificationNotes}).`
           : `Verification incomplete for ${res.domain.domain}: ${res.domain.verificationNotes}`
       );
       await onRefresh();
@@ -77,9 +116,14 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
 
   const handleDeleteDomain = async (id: string) => {
     setBusy(true);
+    setErr('');
+    setMsg('');
     try {
       await salarApi.deleteDomain(id);
+      setMsg('Unbound domain cleanly.');
       await onRefresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : 'Failed to unbind domain.');
     } finally {
       setBusy(false);
     }
@@ -190,13 +234,17 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
       {msg && <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">{msg}</div>}
       {err && <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{err}</div>}
 
-      <form onSubmit={handleAddDomain} className="bg-white border border-[#E2E8F0] rounded-xl p-5 space-y-3">
-        <div className="flex items-center gap-2">
-          <Globe className="w-4 h-4 text-[#0032A0]" />
-          <h2 className="font-display font-bold text-sm text-[#0F172A]">
-            Bind Tenant Subdomain or Custom Domain (Duplicate Guard Enforced)
-          </h2>
+      <form onSubmit={handleAddDomain} className="bg-white border border-[#E2E8F0] rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Globe className="w-4 h-4 text-[#0032A0]" />
+            <h2 className="font-display font-bold text-sm text-[#0F172A]">
+              Assign &amp; Connect Client Custom Domain or Subdomain
+            </h2>
+          </div>
+          <span className="text-[11px] font-mono text-slate-500">HOST-ROUTED TENANT DNS</span>
         </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">Client Organization</label>
@@ -205,7 +253,7 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
               onChange={(e) => setOrgId(e.target.value)}
               className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white"
             >
-              {data.organizations.map((o) => (
+              {(activeOrgs.length > 0 ? activeOrgs : data.organizations).map((o) => (
                 <option key={o.id} value={o.id}>
                   {o.id} — {o.instituteName}
                 </option>
@@ -219,7 +267,7 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
               required
               value={domainInput}
               onChange={(e) => setDomainInput(e.target.value)}
-              placeholder="tests.institute.in"
+              placeholder="portal.institute.in"
               className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
             />
           </div>
@@ -237,11 +285,65 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
           <button
             type="submit"
             disabled={busy}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg h-[38px]"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg h-[38px]"
           >
             <Plus className="w-4 h-4" />
-            Bind Domain
+            {activateNow ? 'Assign & Connect Domain' : 'Bind Domain'}
           </button>
+        </div>
+
+        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={activateNow}
+            onChange={(e) => setActivateNow(e.target.checked)}
+            className="rounded border-slate-300"
+          />
+          <span>
+            Connect &amp; activate host routing immediately (recommended when DNS/hosting is configured or propagating)
+          </span>
+        </label>
+
+        {/* DNS Connection Instructions */}
+        <div className="p-3.5 rounded-lg bg-slate-50 border border-[#E2E8F0] text-xs space-y-2">
+          <p className="font-semibold text-[#0F172A]">
+            DNS Records to Connect Any Client Domain (GoDaddy / Namecheap / Cloudflare / Hostinger):
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="p-2.5 rounded bg-white border border-[#E2E8F0] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-mono text-slate-500">Subdomain (e.g. portal.domain.com)</p>
+                <p className="font-mono font-semibold text-[#0032A0] truncate">CNAME → {recommendedCname}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText('cname', recommendedCname)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded bg-slate-50 hover:bg-slate-100 shrink-0"
+              >
+                {copiedTarget === 'cname' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                {copiedTarget === 'cname' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <div className="p-2.5 rounded bg-white border border-[#E2E8F0] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-mono text-slate-500">Apex / Root Domain (@ e.g. domain.com)</p>
+                <p className="font-mono font-semibold text-[#0032A0] truncate">A Record (@) → 76.76.21.21</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText('arecord', '76.76.21.21')}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded bg-slate-50 hover:bg-slate-100 shrink-0"
+              >
+                {copiedTarget === 'arecord' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                {copiedTarget === 'arecord' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+          {isVercelHost && (
+            <p className="text-[11px] text-slate-600">
+              Hosting on Vercel: also add the domain under <strong>Vercel Project → Settings → Domains</strong> so HTTPS/SSL certificates issue automatically for <span className="font-mono">{liveHost}</span>.
+            </p>
+          )}
         </div>
       </form>
 
@@ -281,12 +383,34 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => handleVerifyDomain(dom.id)}
+                  onClick={() => handleVerifyDomain(dom.id, false)}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-lg"
                 >
                   <RefreshCw className="w-3 h-3 text-[#0032A0]" />
                   Verify DNS/SSL
                 </button>
+                {!dom.isActive && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleVerifyDomain(dom.id, true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
+                  >
+                    <Zap className="w-3 h-3" />
+                    Connect Now
+                  </button>
+                )}
+                {dom.isActive && (
+                  <a
+                    href={`https://${dom.domain}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-700 rounded-lg"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    Open
+                  </a>
+                )}
                 <button
                   type="button"
                   disabled={busy}
@@ -370,12 +494,34 @@ export const OwnerDomainsView: React.FC<OwnerDomainsViewProps> = ({ mode, data, 
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handleVerifyDomain(dom.id)}
+                          onClick={() => handleVerifyDomain(dom.id, false)}
                           className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-[#E2E8F0] rounded-lg hover:bg-slate-50"
                         >
                           <RefreshCw className="w-3 h-3 text-[#0032A0]" />
                           Verify DNS/SSL
                         </button>
+                        {!dom.isActive && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleVerifyDomain(dom.id, true)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg"
+                          >
+                            <Zap className="w-3 h-3" />
+                            Connect Now
+                          </button>
+                        )}
+                        {dom.isActive && (
+                          <a
+                            href={`https://${dom.domain}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-700 rounded-lg hover:bg-emerald-100"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            Open
+                          </a>
+                        )}
                         <button
                           type="button"
                           disabled={busy}

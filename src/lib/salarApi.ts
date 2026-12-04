@@ -363,6 +363,7 @@ export const salarApi = {
     city?: string;
     website?: string;
     customDomain?: string;
+    activateCustomDomain?: boolean;
     planCode: PlanCode;
     billingCycle: BillingCycle;
     deploymentType: DeploymentType;
@@ -606,9 +607,15 @@ export const salarApi = {
       subdomain?: string;
       customDomain?: string;
       keepOldRedirect?: boolean;
+      activateCustomDomain?: boolean;
+      activateSubdomain?: boolean;
     }
   ) =>
-    apiRequest<{ organization: Organization; tenantDomains: TenantDomain[] }>(
+    apiRequest<{
+      organization: Organization;
+      tenantDomains: TenantDomain[];
+      vercelAttach?: { attempted: boolean; ok?: boolean; detail?: string };
+    }>(
       `/api/owner/organizations/${encodeURIComponent(id)}/change-domain`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
@@ -894,15 +901,27 @@ export const salarApi = {
       archivedTenants: number;
     }>('/api/owner/infrastructure/probe-db', { method: 'POST' }),
 
-  addDomain: (payload: { organizationId: string; domain: string; type: 'SUBDOMAIN' | 'CUSTOM_DOMAIN' }) =>
-    apiRequest<{ domain: TenantDomain }>('/api/owner/domains', {
+  addDomain: (payload: {
+    organizationId: string;
+    domain: string;
+    type: 'SUBDOMAIN' | 'CUSTOM_DOMAIN';
+    activateNow?: boolean;
+  }) =>
+    apiRequest<{
+      domain: TenantDomain;
+      vercelAttach?: { attempted: boolean; ok?: boolean; detail?: string };
+    }>('/api/owner/domains', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  verifyDomain: (id: string) =>
-    apiRequest<{ domain: TenantDomain }>(`/api/owner/domains/${encodeURIComponent(id)}/verify`, {
+  verifyDomain: (id: string, options?: { forceActivate?: boolean }) =>
+    apiRequest<{
+      domain: TenantDomain;
+      vercelAttach?: { attempted: boolean; ok?: boolean; detail?: string };
+    }>(`/api/owner/domains/${encodeURIComponent(id)}/verify`, {
       method: 'POST',
+      body: JSON.stringify({ forceActivate: Boolean(options?.forceActivate) }),
     }),
 
   deleteDomain: (id: string) =>

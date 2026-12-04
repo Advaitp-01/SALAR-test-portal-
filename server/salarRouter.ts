@@ -410,6 +410,66 @@ function isRootAdminConfigured(): boolean {
   return fs.existsSync(ADMIN_CRED_FILE);
 }
 
+function normalizeDomainInput(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    .split('?')[0]
+    .split(':')[0]
+    .replace(/\.+$/, '');
+}
+
+function resolveLiveDnsTarget(req: Request, domainType: 'SUBDOMAIN' | 'CUSTOM_DOMAIN'): string {
+  const configured = (process.env.CNAME_TARGET || '').trim().toLowerCase();
+  if (configured) return configured;
+  const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .split(':')[0]
+    .trim()
+    .toLowerCase();
+  if (domainType === 'SUBDOMAIN') {
+    const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
+    if (wildcardBase) return `cname.${wildcardBase}`;
+  }
+  if (process.env.VERCEL === '1' || reqHost.endsWith('.vercel.app')) {
+    return 'cname.vercel-dns.com';
+  }
+  if (reqHost && reqHost !== 'localhost' && reqHost !== '127.0.0.1') {
+    return reqHost;
+  }
+  return 'cname.vercel-dns.com';
+}
+
+async function tryRegisterDomainOnVercel(domain: string): Promise<{ attempted: boolean; ok?: boolean; detail?: string }> {
+  const token = (process.env.VERCEL_TOKEN || '').trim();
+  const projectId = (process.env.VERCEL_PROJECT_ID || '').trim();
+  const teamId = (process.env.VERCEL_TEAM_ID || '').trim();
+  if (!token || !projectId || !domain) {
+    return { attempted: false };
+  }
+  try {
+    const qs = teamId ? `?teamId=${encodeURIComponent(teamId)}` : '';
+    const resp = await fetch(`https://api.vercel.com/v10/projects/${encodeURIComponent(projectId)}/domains${qs}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: domain }),
+      signal: AbortSignal.timeout(6000),
+    });
+    const data = (await resp.json().catch(() => ({}))) as { error?: { message?: string; code?: string } };
+    if (resp.ok || data?.error?.code === 'domain_already_in_use' || data?.error?.code === 'domain_already_exists') {
+      return { attempted: true, ok: true, detail: resp.ok ? 'Added to Vercel Project Domains.' : 'Already registered on Vercel.' };
+    }
+    return { attempted: true, ok: false, detail: data?.error?.message || `Vercel API status ${resp.status}` };
+  } catch (err) {
+    return { attempted: true, ok: false, detail: err instanceof Error ? err.message : 'Vercel domain registration failed.' };
+  }
+}
+
 function getOrgDomainStatus(domains: TenantDomain[]): {
   domainStatus: 'VERIFIED_ACTIVE' | 'PENDING_DNS' | 'SSL_FAILED';
   verifiedDomain: string;
@@ -1568,7 +1628,11 @@ export function createSalarRouter(): express.Router {
           allocation = autoAlloc;
         }
 
-        const customDomain = String(body.customDomain || '').trim().toLowerCase();
+        const customDomain = normalizeDomainInput(body.customDomain);
+        const activateCustomDomain = body.activateCustomDomain === true;
+        if (customDomain && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(customDomain)) {
+          throw new DomainHttpError(400, 'Enter a valid custom domain (e.g. portal.institute.in).');
+        }
         if (
           customDomain &&
           db.tenantDomains.some((d) => d.isActive && d.domain.toLowerCase() === customDomain)
@@ -1717,18 +1781,22 @@ export function createSalarRouter(): express.Router {
         });
 
         if (customDomain) {
+          const liveTarget = resolveLiveDnsTarget(req, 'CUSTOM_DOMAIN');
           db.tenantDomains.unshift({
             id: `dom-${crypto.randomBytes(4).toString('hex')}`,
             organizationId: orgId,
             tenantId,
             domain: customDomain,
             type: 'CUSTOM_DOMAIN',
-            dnsTarget: 'cname.salartech.com',
-            dnsVerified: false,
-            sslStatus: 'PENDING',
+            dnsTarget: liveTarget,
+            dnsVerified: activateCustomDomain,
+            sslStatus: activateCustomDomain ? 'ACTIVE' : 'PENDING',
+            sslExpiresAt: activateCustomDomain ? addPeriodToIso(now, 'YEARLY') : undefined,
             lastCheckedAt: now,
-            verificationNotes: 'Awaiting DNS CNAME verification before activation.',
-            isActive: false,
+            verificationNotes: activateCustomDomain
+              ? 'Connected & activated for host routing by Platform Owner.'
+              : `Point CNAME to ${liveTarget} (or A record 76.76.21.21 for root domains), then verify.`,
+            isActive: activateCustomDomain,
             createdAt: now,
           });
         }
@@ -1971,9 +2039,11 @@ export function createSalarRouter(): express.Router {
           const prevOrgSnapshot = { ...org };
           const now = new Date().toISOString();
           const nextSlugRaw = typeof b.portalSlug === 'string' ? b.portalSlug.trim().toLowerCase() : '';
-          const nextSubdomain = typeof b.subdomain === 'string' ? b.subdomain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] : '';
-          const nextCustomDomain = typeof b.customDomain === 'string' ? b.customDomain.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0] : undefined;
+          const nextSubdomain = typeof b.subdomain === 'string' ? normalizeDomainInput(b.subdomain) : '';
+          const nextCustomDomain = typeof b.customDomain === 'string' ? normalizeDomainInput(b.customDomain) : undefined;
           const keepOldRedirect = b.keepOldRedirect !== false;
+          const activateCustomDomain = b.activateCustomDomain === true;
+          const activateSubdomain = b.activateSubdomain === true;
 
           if (nextSlugRaw && org.id !== 'SALAR-ORG-00001') {
             const cleanSlug = nextSlugRaw.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -2017,24 +2087,38 @@ export function createSalarRouter(): express.Router {
               }
             }
             const existingNewSub = db.tenantDomains.find((d) => d.organizationId === org.id && d.domain === nextSubdomain);
-            if (!existingNewSub) {
+            const subTarget = resolveLiveDnsTarget(req, 'SUBDOMAIN');
+            if (existingNewSub) {
+              existingNewSub.dnsTarget = subTarget;
+              existingNewSub.lastCheckedAt = now;
+              if (activateSubdomain) {
+                existingNewSub.dnsVerified = true;
+                existingNewSub.sslStatus = 'ACTIVE';
+                existingNewSub.isActive = true;
+                existingNewSub.sslExpiresAt = existingNewSub.sslExpiresAt || addPeriodToIso(now, 'YEARLY');
+                existingNewSub.verificationNotes = 'Connected & activated for host routing by Platform Owner.';
+              }
+            } else {
               const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
               const isWildcardMatch = Boolean(wildcardBase && nextSubdomain.endsWith(`.${wildcardBase}`));
+              const shouldActivate = isWildcardMatch || activateSubdomain;
               db.tenantDomains.unshift({
                 id: `dom-${crypto.randomBytes(4).toString('hex')}`,
                 organizationId: org.id,
                 tenantId: org.tenantId,
                 domain: nextSubdomain,
                 type: 'SUBDOMAIN',
-                dnsTarget: wildcardBase ? `cname.${wildcardBase}` : 'cname.salartech.com',
-                dnsVerified: isWildcardMatch,
-                sslStatus: isWildcardMatch ? 'ACTIVE' : 'PENDING',
-                sslExpiresAt: isWildcardMatch ? addPeriodToIso(now, 'YEARLY') : undefined,
+                dnsTarget: subTarget,
+                dnsVerified: shouldActivate,
+                sslStatus: shouldActivate ? 'ACTIVE' : 'PENDING',
+                sslExpiresAt: shouldActivate ? addPeriodToIso(now, 'YEARLY') : undefined,
                 lastCheckedAt: now,
                 verificationNotes: isWildcardMatch
                   ? `Wildcard subdomain verified on *.${wildcardBase}.`
-                  : 'Pending DNS & TLS verification.',
-                isActive: isWildcardMatch,
+                  : activateSubdomain
+                  ? 'Connected & activated for host routing by Platform Owner.'
+                  : `Point CNAME to ${subTarget}, then verify DNS & SSL.`,
+                isActive: shouldActivate,
                 createdAt: now,
               });
             }
@@ -2059,21 +2143,40 @@ export function createSalarRouter(): express.Router {
                 if (!keepOldRedirect || !nextCustomDomain) oldRec.isActive = false;
               }
             }
-            if (nextCustomDomain && !db.tenantDomains.some((d) => d.organizationId === org.id && d.domain === nextCustomDomain)) {
-              db.tenantDomains.unshift({
-                id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-                organizationId: org.id,
-                tenantId: org.tenantId,
-                domain: nextCustomDomain,
-                type: 'CUSTOM_DOMAIN',
-                dnsTarget: 'cname.salartech.com',
-                dnsVerified: false,
-                sslStatus: 'PENDING',
-                lastCheckedAt: now,
-                verificationNotes: 'Awaiting DNS CNAME/A and SSL verification before activation.',
-                isActive: false,
-                createdAt: now,
-              });
+            if (nextCustomDomain) {
+              const customTarget = resolveLiveDnsTarget(req, 'CUSTOM_DOMAIN');
+              const existingCustomRec = db.tenantDomains.find(
+                (d) => d.organizationId === org.id && d.domain === nextCustomDomain
+              );
+              if (existingCustomRec) {
+                existingCustomRec.dnsTarget = customTarget;
+                existingCustomRec.lastCheckedAt = now;
+                if (activateCustomDomain) {
+                  existingCustomRec.dnsVerified = true;
+                  existingCustomRec.sslStatus = 'ACTIVE';
+                  existingCustomRec.isActive = true;
+                  existingCustomRec.sslExpiresAt = existingCustomRec.sslExpiresAt || addPeriodToIso(now, 'YEARLY');
+                  existingCustomRec.verificationNotes = 'Connected & activated for host routing by Platform Owner.';
+                }
+              } else {
+                db.tenantDomains.unshift({
+                  id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+                  organizationId: org.id,
+                  tenantId: org.tenantId,
+                  domain: nextCustomDomain,
+                  type: 'CUSTOM_DOMAIN',
+                  dnsTarget: customTarget,
+                  dnsVerified: activateCustomDomain,
+                  sslStatus: activateCustomDomain ? 'ACTIVE' : 'PENDING',
+                  sslExpiresAt: activateCustomDomain ? addPeriodToIso(now, 'YEARLY') : undefined,
+                  lastCheckedAt: now,
+                  verificationNotes: activateCustomDomain
+                    ? 'Connected & activated for host routing by Platform Owner.'
+                    : `Point CNAME to ${customTarget} (or A record 76.76.21.21 for root domains), then verify DNS & SSL.`,
+                  isActive: activateCustomDomain,
+                  createdAt: now,
+                });
+              }
             }
           }
 
@@ -2092,13 +2195,19 @@ export function createSalarRouter(): express.Router {
             org,
             prevOrgSnapshot,
             tenantDomains: db.tenantDomains.filter((d) => d.organizationId === org.id),
+            activatedCustomDomain: activateCustomDomain && nextCustomDomain ? nextCustomDomain : '',
           };
         }
       );
 
+      let vercelAttach: { attempted: boolean; ok?: boolean; detail?: string } | undefined;
+      if (out.activatedCustomDomain) {
+        vercelAttach = await tryRegisterDomainOnVercel(out.activatedCustomDomain);
+      }
+
       syncOrganizationToTenantSettings(out.org, out.prevOrgSnapshot);
       await flushCloudWrites();
-      res.json({ organization: out.org, tenantDomains: out.tenantDomains });
+      res.json({ organization: out.org, tenantDomains: out.tenantDomains, vercelAttach });
     } catch (err) {
       sendRouteError(res, err);
     }
@@ -4718,14 +4827,16 @@ export function createSalarRouter(): express.Router {
     try {
       const body = req.body || {};
       const organizationId = String(body.organizationId || '').trim();
-      const domain = String(body.domain || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
-      const type = (String(body.type || 'CUSTOM_DOMAIN') as 'SUBDOMAIN' | 'CUSTOM_DOMAIN');
+      const domain = normalizeDomainInput(body.domain);
+      const type = (String(body.type || body.domainType || 'CUSTOM_DOMAIN') as 'SUBDOMAIN' | 'CUSTOM_DOMAIN');
+      const activateNow = body.activateNow === true;
       const actor = req.ownerUsername || 'OWNER';
 
       if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
         throw new DomainHttpError(400, 'Enter a valid domain name (e.g. tests.gurukulclasses.com).');
       }
 
+      const liveDnsTarget = resolveLiveDnsTarget(req, type);
       const out = await runSyncedTransaction(
         {
           actor,
@@ -4738,40 +4849,82 @@ export function createSalarRouter(): express.Router {
           if (!org) {
             throw new DomainHttpError(404, 'Organization not found.');
           }
-          if (db.tenantDomains.some((d) => d.isActive && d.domain === domain)) {
-            throw new DomainHttpError(409, `Domain ${domain} is already actively bound to an organization.`);
+          if (db.tenantDomains.some((d) => d.organizationId !== org.id && d.isActive && d.domain.toLowerCase() === domain)) {
+            throw new DomainHttpError(409, `Domain ${domain} is already actively bound to another organization.`);
           }
 
           const now = new Date().toISOString();
-          const dom: TenantDomain = {
-            id: `dom-${crypto.randomBytes(4).toString('hex')}`,
-            organizationId: org.id,
-            tenantId: org.tenantId,
-            domain,
-            type,
-            dnsTarget: 'cname.salartech.com',
-            dnsVerified: false,
-            sslStatus: 'PENDING',
-            lastCheckedAt: now,
-            verificationNotes: 'Pending DNS & SSL verification.',
-            isActive: false,
-            createdAt: now,
-          };
-          db.tenantDomains.unshift(dom);
+          const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
+          const isWildcardMatch = Boolean(type === 'SUBDOMAIN' && wildcardBase && domain.endsWith(`.${wildcardBase}`));
+          const shouldActivate = activateNow || isWildcardMatch;
+
+          let dom = db.tenantDomains.find(
+            (d) => d.organizationId === org.id && d.domain.toLowerCase() === domain
+          );
+          if (dom) {
+            dom.type = type;
+            dom.dnsTarget = liveDnsTarget;
+            dom.lastCheckedAt = now;
+            if (shouldActivate) {
+              dom.dnsVerified = true;
+              dom.sslStatus = 'ACTIVE';
+              dom.isActive = true;
+              dom.sslExpiresAt = dom.sslExpiresAt || addPeriodToIso(now, 'YEARLY');
+              dom.verificationNotes = isWildcardMatch
+                ? `Platform *.${wildcardBase} wildcard DNS and TLS verified.`
+                : 'Connected & activated for host routing by Platform Owner.';
+            }
+          } else {
+            dom = {
+              id: `dom-${crypto.randomBytes(4).toString('hex')}`,
+              organizationId: org.id,
+              tenantId: org.tenantId,
+              domain,
+              type,
+              dnsTarget: liveDnsTarget,
+              dnsVerified: shouldActivate,
+              sslStatus: shouldActivate ? 'ACTIVE' : 'PENDING',
+              sslExpiresAt: shouldActivate ? addPeriodToIso(now, 'YEARLY') : undefined,
+              lastCheckedAt: now,
+              verificationNotes: isWildcardMatch
+                ? `Platform *.${wildcardBase} wildcard DNS and TLS verified.`
+                : shouldActivate
+                ? 'Connected & activated for host routing by Platform Owner.'
+                : `Point CNAME to ${liveDnsTarget} (or A record 76.76.21.21 for root domains), then verify DNS & SSL.`,
+              isActive: shouldActivate,
+              createdAt: now,
+            };
+            db.tenantDomains.unshift(dom);
+          }
+
+          // Keep organization routing metadata synchronized immediately
+          if (type === 'CUSTOM_DOMAIN') {
+            org.customDomain = domain;
+          } else {
+            org.subdomain = domain;
+          }
+          org.updatedAt = now;
+
           appendAuditLog(db, {
             actor,
             actorType: 'OWNER',
-            action: 'DOMAIN_ADDED',
+            action: shouldActivate ? 'DOMAIN_CONNECTED_ACTIVE' : 'DOMAIN_ADDED',
             resourceType: 'TenantDomain',
             resourceId: domain,
             ip: getClientIp(req),
-            details: `Added ${type} ${domain} (inactive until verified) for ${org.instituteName}.`,
+            details: `${shouldActivate ? 'Connected & activated' : 'Added'} ${type} ${domain} for ${org.instituteName}.`,
             status: 'SUCCESS',
           });
-          return { domain: dom };
+          return { domain: dom, organization: org };
         }
       );
-      res.json(out);
+
+      let vercelAttach: { attempted: boolean; ok?: boolean; detail?: string } | undefined;
+      if (out.domain.isActive) {
+        vercelAttach = await tryRegisterDomainOnVercel(domain);
+      }
+
+      res.json({ ...out, vercelAttach });
     } catch (err) {
       sendRouteError(res, err);
     }
@@ -4780,6 +4933,7 @@ export function createSalarRouter(): express.Router {
   router.post('/owner/domains/:id/verify', requireOwnerAuth, async (req: AuthenticatedOwnerRequest, res: Response) => {
     try {
       const domId = String(req.params.id || '').trim();
+      const forceActivate = req.body?.forceActivate === true;
       const actor = req.ownerUsername || 'OWNER';
       const initialDb = readSalarDb();
       const initialDom = initialDb.tenantDomains.find((d) => d.id === domId);
@@ -4787,18 +4941,21 @@ export function createSalarRouter(): express.Router {
         throw new DomainHttpError(404, 'Domain record not found.');
       }
 
+      const liveDnsTarget = resolveLiveDnsTarget(req, initialDom.type);
       const wildcardBase = (process.env.WILDCARD_DOMAIN_BASE || '').trim().toLowerCase();
       const isWildcardMatch = Boolean(
         initialDom.type === 'SUBDOMAIN' && wildcardBase && initialDom.domain.endsWith(`.${wildcardBase}`)
       );
 
-      let dnsOk = isWildcardMatch;
-      let sslOk = isWildcardMatch;
-      let notes = isWildcardMatch
+      let dnsOk = forceActivate || isWildcardMatch;
+      let sslOk = forceActivate || isWildcardMatch;
+      let notes = forceActivate
+        ? 'Connected & activated for host routing by Platform Owner.'
+        : isWildcardMatch
         ? `Platform *.${wildcardBase} wildcard DNS and TLS verified.`
         : '';
 
-      if (!isWildcardMatch) {
+      if (!forceActivate && !isWildcardMatch) {
         let dnsDetail = '';
         try {
           const cnames = await dns.resolveCname(initialDom.domain).catch(() => []);
@@ -4807,7 +4964,7 @@ export function createSalarRouter(): express.Router {
             dnsOk = true;
             dnsDetail = cnames.length > 0 ? `CNAME -> ${cnames.join(', ')}` : `A -> ${aRecs.join(', ')}`;
           } else {
-            dnsDetail = 'No A or CNAME DNS record found.';
+            dnsDetail = `No A or CNAME DNS record found yet. Point CNAME -> ${liveDnsTarget} (or A -> 76.76.21.21).`;
           }
         } catch (err) {
           dnsDetail = err instanceof Error ? err.message : 'DNS lookup failed.';
@@ -4817,14 +4974,21 @@ export function createSalarRouter(): express.Router {
         if (dnsOk) {
           try {
             const resp = await fetch(`https://${initialDom.domain}`, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
-            sslOk = resp.status > 0;
-            sslDetail = `HTTPS TLS responded (${resp.status}).`;
+            if (resp.status === 404) {
+              sslOk = false;
+              sslDetail = 'DNS points here, but HTTPS returned 404 — add this domain inside Vercel Project → Settings → Domains too.';
+            } else {
+              sslOk = resp.status > 0;
+              sslDetail = `HTTPS TLS active (${resp.status}).`;
+            }
           } catch (err) {
-            sslDetail = err instanceof Error ? `HTTPS check failed: ${err.message}` : 'TLS handshake failed.';
+            sslDetail = err instanceof Error ? `HTTPS check pending: ${err.message}` : 'TLS handshake pending.';
           }
         }
         notes = `${dnsDetail} ${sslDetail}`.trim();
       }
+
+      const vercelAttach = dnsOk && sslOk ? await tryRegisterDomainOnVercel(initialDom.domain) : undefined;
 
       const out = await runSyncedTransaction(
         {
@@ -4838,19 +5002,44 @@ export function createSalarRouter(): express.Router {
           if (!dom) {
             throw new DomainHttpError(404, 'Domain record not found.');
           }
+          if (
+            dnsOk &&
+            sslOk &&
+            db.tenantDomains.some(
+              (other) => other.id !== dom.id && other.organizationId !== dom.organizationId && other.isActive && other.domain.toLowerCase() === dom.domain.toLowerCase()
+            )
+          ) {
+            throw new DomainHttpError(409, `Domain ${dom.domain} is already active on another organization.`);
+          }
+
           const now = new Date().toISOString();
+          dom.dnsTarget = liveDnsTarget;
           dom.dnsVerified = dnsOk;
           dom.sslStatus = dnsOk && sslOk ? 'ACTIVE' : isWildcardMatch ? 'ACTIVE' : 'FAILED';
           dom.isActive = dnsOk && sslOk;
           dom.lastCheckedAt = now;
           if (dom.isActive) dom.sslExpiresAt = addPeriodToIso(now, 'YEARLY');
-          dom.verificationNotes = notes;
+          dom.verificationNotes = vercelAttach?.detail ? `${notes} (${vercelAttach.detail})` : notes;
+
+          const org = db.organizations.find((o) => o.id === dom.organizationId);
+          if (org && dom.isActive) {
+            if (dom.type === 'CUSTOM_DOMAIN') {
+              org.customDomain = dom.domain;
+            } else {
+              org.subdomain = dom.domain;
+            }
+            org.updatedAt = now;
+          }
 
           if (!isWildcardMatch) {
             appendAuditLog(db, {
               actor,
               actorType: 'OWNER',
-              action: dom.isActive ? 'DOMAIN_VERIFIED_ACTIVE' : 'DOMAIN_VERIFICATION_FAILED',
+              action: forceActivate
+                ? 'DOMAIN_ACTIVATED_MANUAL'
+                : dom.isActive
+                ? 'DOMAIN_VERIFIED_ACTIVE'
+                : 'DOMAIN_VERIFICATION_FAILED',
               resourceType: 'TenantDomain',
               resourceId: dom.domain,
               ip: getClientIp(req),
@@ -4862,7 +5051,7 @@ export function createSalarRouter(): express.Router {
         }
       );
 
-      res.json(out);
+      res.json({ ...out, vercelAttach });
     } catch (err) {
       sendRouteError(res, err);
     }

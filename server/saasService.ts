@@ -2005,7 +2005,12 @@ export function resolveOrganizationFromRequestParams(
   }
 
   if (!org && hostHeader) {
-    const dom = db.tenantDomains.find((d) => d.isActive && d.domain.toLowerCase() === hostHeader);
+    const normalizedHost = hostHeader.replace(/^www\./, '');
+    const dom =
+      db.tenantDomains.find((d) => d.isActive && d.domain.toLowerCase() === hostHeader) ||
+      db.tenantDomains.find(
+        (d) => d.isActive && d.domain.toLowerCase().replace(/^www\./, '') === normalizedHost
+      );
     if (dom) {
       if (dom.redirectToDomain) {
         const targetDom = db.tenantDomains.find(

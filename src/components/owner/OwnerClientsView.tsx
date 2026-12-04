@@ -167,6 +167,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
   const [editSubdomain, setEditSubdomain] = useState('');
   const [editCustomDomain, setEditCustomDomain] = useState('');
   const [keepOldRedirect, setKeepOldRedirect] = useState(true);
+  const [activateCustomDomain, setActivateCustomDomain] = useState(true);
 
   // Shareable portal link & password reset helpers
   const [lastCreatedOrg, setLastCreatedOrg] = useState<Organization | null>(null);
@@ -328,7 +329,8 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
         state: stateName,
         city,
         website,
-        customDomain: customDomain || undefined,
+        customDomain: customDomain.trim() || undefined,
+        activateCustomDomain: customDomain.trim() ? true : undefined,
         planCode,
         billingCycle,
         deploymentType,
@@ -440,6 +442,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
     setEditSubdomain(org.subdomain || '');
     setEditCustomDomain(org.customDomain || '');
     setKeepOldRedirect(true);
+    setActivateCustomDomain(true);
     setDomainOrg(org);
   };
 
@@ -450,16 +453,27 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
     setError('');
     setMessage('');
     try {
+      const cleanedCustom = editCustomDomain.trim();
+      const cleanedSub = editSubdomain.trim();
       const res = await salarApi.changeClientDomain(domainOrg.id, {
         portalSlug: domainOrg.id === 'SALAR-ORG-00001' ? undefined : editSlug.trim(),
-        subdomain: editSubdomain.trim() || undefined,
-        customDomain: editCustomDomain.trim(),
+        subdomain: cleanedSub || undefined,
+        customDomain: cleanedCustom,
         keepOldRedirect,
+        activateCustomDomain: cleanedCustom ? activateCustomDomain : false,
+        activateSubdomain: cleanedSub ? true : false,
       });
+      const domainSummary = res.organization.customDomain
+        ? `${res.organization.customDomain} / ${res.organization.subdomain}`
+        : res.organization.subdomain;
+      const vercelNote =
+        res.vercelAttach?.attempted && !res.vercelAttach.ok && res.vercelAttach.detail
+          ? ` Also add ${res.organization.customDomain} in Vercel → Project Settings → Domains.`
+          : '';
       setMessage(
-        `Updated portal routing for ${res.organization.instituteName}: ${window.location.origin}${getPortalPath(
+        `Connected portal routing for ${res.organization.instituteName}: ${window.location.origin}${getPortalPath(
           res.organization
-        )} (${res.organization.subdomain})`
+        )} (${domainSummary}).${vercelNote}`
       );
       setDomainOrg(null);
       await onRefresh();
@@ -1816,6 +1830,12 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleSaveDomain} className="space-y-3.5">
+              {error && (
+                <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-3 py-2 text-xs flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
               {domainOrg.id !== 'SALAR-ORG-00001' && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1854,7 +1874,40 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   placeholder="portal.apexacademy.in"
                   className="w-full px-3 py-2 text-sm font-mono border border-[#E2E8F0] rounded-lg"
                 />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Enter domain name only (e.g. <span className="font-mono">exam.institute.com</span>). Protocol or trailing slashes are cleaned automatically.
+                </p>
               </div>
+              {editCustomDomain.trim() && (
+                <div className="bg-slate-50 border border-[#E2E8F0] rounded-lg p-3 space-y-2 text-xs">
+                  <label className="flex items-start gap-2 text-slate-800 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activateCustomDomain}
+                      onChange={(e) => setActivateCustomDomain(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-[#0032A0]"
+                    />
+                    <span>
+                      Connect &amp; activate custom domain host routing immediately
+                    </span>
+                  </label>
+                  <div className="text-[11px] text-slate-600 space-y-1 pl-5">
+                    <p>
+                      Point subdomain DNS <span className="font-semibold">CNAME</span> to{' '}
+                      <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-[#E2E8F0]">
+                        {window.location.hostname.endsWith('.vercel.app')
+                          ? 'cname.vercel-dns.com'
+                          : window.location.hostname}
+                      </code>
+                    </p>
+                    <p>
+                      Or root domain <span className="font-semibold">A Record (@)</span> to{' '}
+                      <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-[#E2E8F0]">76.76.21.21</code>{' '}
+                      and attach the domain in Vercel Settings → Domains if hosted on Vercel.
+                    </p>
+                  </div>
+                </div>
+              )}
               <label className="flex items-start gap-2 text-xs text-slate-600 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1879,7 +1932,7 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
                   disabled={saving}
                   className="px-4 py-2 text-xs font-semibold bg-[#0032A0] text-white rounded-lg"
                 >
-                  {saving ? 'Updating...' : 'Save Domain Routing'}
+                  {saving ? 'Connecting...' : 'Save & Connect Domain'}
                 </button>
               </div>
             </form>
@@ -1904,6 +1957,12 @@ export const OwnerClientsView: React.FC<OwnerClientsViewProps> = ({
             </div>
 
             <form onSubmit={handleCreate} className="p-4 sm:p-6 space-y-4">
+              {error && (
+                <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-3 py-2 text-xs flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Institute Name *</label>
