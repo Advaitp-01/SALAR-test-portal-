@@ -125,6 +125,17 @@ const EXAM_TAG_PRESETS: Array<{
   },
 ];
 
+const PRESET_CLASS_OPTIONS = [
+  'Class 7th',
+  'Class 8th',
+  'Class 9th',
+  'Class 10th',
+  'Class 11th',
+  'Class 12th',
+  'Dropper / Repeater',
+  'All Classes',
+];
+
 const SUBJECT_OPTIONS = [
   'Combined PCMB',
   'Physics',
@@ -148,11 +159,38 @@ function generateExamCode(prefix = 'EX'): string {
   return `${clean}-${1000 + Math.floor(Math.random() * 8999)}`;
 }
 
+function buildDefaultMarkingInstructions(pos: number, neg: number): string {
+  return neg === 0
+    ? `Read each question carefully. Marks: +${pos} correct, 0 negative marking.`
+    : `Read each question carefully. Marks: +${pos} correct, -${neg} wrong.`;
+}
+
 function getPresetMarksFromExam(ex?: Exam | null): { pos: number; neg: number } {
   if (!ex) return { pos: 4, neg: 1 };
-  const tag = ex.examTag || ex.target;
+  if (
+    typeof ex.defaultPositiveMarks === 'number' &&
+    Number.isFinite(ex.defaultPositiveMarks) &&
+    ex.defaultPositiveMarks >= 0
+  ) {
+    return {
+      pos: ex.defaultPositiveMarks,
+      neg:
+        typeof ex.defaultNegativeMarks === 'number' &&
+        Number.isFinite(ex.defaultNegativeMarks) &&
+        ex.defaultNegativeMarks >= 0
+          ? Math.abs(ex.defaultNegativeMarks)
+          : 0,
+    };
+  }
+  const tag = (ex.examTag || ex.target || '').toUpperCase();
   if (tag.includes('MHT-CET')) return { pos: 2, neg: 0 };
+  if (tag.includes('FOUNDATION')) return { pos: 4, neg: 0 };
   return { pos: 4, neg: 1 };
+}
+
+function isMcqOnlyByDefaultForExam(ex?: Exam | null): boolean {
+  const tag = (ex?.examTag || ex?.target || '').toUpperCase();
+  return tag.includes('NEET') || tag.includes('MHT-CET') || tag.includes('FOUNDATION');
 }
 
 export const ExamsView: React.FC = () => {
@@ -224,10 +262,19 @@ export const ExamsView: React.FC = () => {
   const [folderName, setFolderName] = useState('');
   const [title, setTitle] = useState('');
   const [code, setCode] = useState(() => generateExamCode(examCodePrefix));
-  const [classLevel, setClassLevel] = useState<'Class 11th' | 'Class 12th' | 'All Classes'>('Class 11th');
+  const [classLevel, setClassLevel] = useState<string>('Class 11th');
+  const [customClassMode, setCustomClassMode] = useState(false);
+  const [customClassInput, setCustomClassInput] = useState('');
   const [selectedPresetLabel, setSelectedPresetLabel] = useState('JEE Mains (+4/-1)');
-  const [target, setTarget] = useState<Exam['target']>('JEE Main');
+  const [target, setTarget] = useState<string>('JEE Main');
+  const [isCustomExamTag, setIsCustomExamTag] = useState(false);
+  const [customExamNameInput, setCustomExamNameInput] = useState('');
+  const [defaultPosMarks, setDefaultPosMarks] = useState<number>(4);
+  const [defaultNegMarks, setDefaultNegMarks] = useState<number>(1);
+  const [applyMarkingToExisting, setApplyMarkingToExisting] = useState(false);
   const [subject, setSubject] = useState('Combined PCMB');
+  const [customSubjectMode, setCustomSubjectMode] = useState(false);
+  const [customSubjectInput, setCustomSubjectInput] = useState('');
   const [passingMarks, setPassingMarks] = useState(0);
   const [durationMinutes, setDurationMinutes] = useState(180);
   const [totalMarks, setTotalMarks] = useState(0);
@@ -260,7 +307,9 @@ export const ExamsView: React.FC = () => {
   const [qEditingOrderIndex, setQEditingOrderIndex] = useState<number>(0);
   const [qIsDirty, setQIsDirty] = useState(false);
   const [qSavedBadge, setQSavedBadge] = useState('');
-  const [qClassLevel, setQClassLevel] = useState<'Class 11th' | 'Class 12th' | 'All Classes'>('Class 11th');
+  const [qClassLevel, setQClassLevel] = useState<string>('Class 11th');
+  const [qCustomClassMode, setQCustomClassMode] = useState(false);
+  const [qCustomClassInput, setQCustomClassInput] = useState('');
   const [qSubject, setQSubject] = useState('Physics');
   const [qText, setQText] = useState('');
   const [qImageUrl, setQImageUrl] = useState('');
@@ -281,6 +330,7 @@ export const ExamsView: React.FC = () => {
   const [qError, setQError] = useState('');
   const [qModalMode, setQModalMode] = useState<'single' | 'bulk'>('single');
   const [bulkDefaultMode, setBulkDefaultMode] = useState<BulkQuestionMode>('SINGLE_MCQ');
+  const [bulkMcqOnly, setBulkMcqOnly] = useState(false);
   const [bulkImages, setBulkImages] = useState<BulkImageDraft[]>([]);
   const [bulkKeyPaste, setBulkKeyPaste] = useState('');
   const [bulkDragOver, setBulkDragOver] = useState(false);
@@ -521,6 +571,26 @@ export const ExamsView: React.FC = () => {
     return Array.from(map.entries());
   }, [filteredExams]);
 
+  const classOptions = useMemo(() => {
+    const extras = new Set<string>();
+    exams.forEach((ex) => {
+      if (ex.classLevel && !PRESET_CLASS_OPTIONS.includes(ex.classLevel)) {
+        extras.add(ex.classLevel);
+      }
+    });
+    return [...PRESET_CLASS_OPTIONS, ...Array.from(extras)];
+  }, [exams]);
+
+  const subjectDropdownOptions = useMemo(() => {
+    const extras = new Set<string>();
+    exams.forEach((ex) => {
+      if (ex.subject && !SUBJECT_OPTIONS.includes(ex.subject)) {
+        extras.add(ex.subject);
+      }
+    });
+    return [...SUBJECT_OPTIONS, ...Array.from(extras)];
+  }, [exams]);
+
   const openCreateFolderModal = (presetFolder?: string, isOnlineExamClick = false) => {
     setEditingExam(null);
     setFolderError('');
@@ -534,9 +604,18 @@ export const ExamsView: React.FC = () => {
     setTitle('');
     setCode(generateExamCode(examCodePrefix));
     setClassLevel('Class 11th');
+    setCustomClassMode(false);
+    setCustomClassInput('');
     setSelectedPresetLabel('JEE Mains (+4/-1)');
     setTarget('JEE Main');
+    setIsCustomExamTag(false);
+    setCustomExamNameInput('');
+    setDefaultPosMarks(4);
+    setDefaultNegMarks(1);
+    setApplyMarkingToExisting(false);
     setSubject('Combined PCMB');
+    setCustomSubjectMode(false);
+    setCustomSubjectInput('');
     setPassingMarks(0);
     setDurationMinutes(180);
     setTotalMarks(0);
@@ -562,12 +641,29 @@ export const ExamsView: React.FC = () => {
     setFolderName(ex.folderName || '');
     setTitle(ex.title);
     setCode(ex.code);
-    setClassLevel(ex.classLevel);
-    const matchingPreset =
-      EXAM_TAG_PRESETS.find((p) => p.label === ex.examTag || p.target === ex.target) || EXAM_TAG_PRESETS[0];
-    setSelectedPresetLabel(ex.examTag || matchingPreset.label);
-    setTarget(ex.target);
+    setClassLevel(ex.classLevel || 'Class 11th');
+    setCustomClassMode(false);
+    setCustomClassInput('');
+    const marks = getPresetMarksFromExam(ex);
+    setDefaultPosMarks(marks.pos);
+    setDefaultNegMarks(marks.neg);
+    setApplyMarkingToExisting(false);
+
+    const matchingPreset = EXAM_TAG_PRESETS.find((p) => p.target === ex.target);
+    if (matchingPreset) {
+      setIsCustomExamTag(false);
+      setCustomExamNameInput('');
+      setTarget(matchingPreset.target);
+      setSelectedPresetLabel(ex.examTag || matchingPreset.label);
+    } else {
+      setIsCustomExamTag(true);
+      setCustomExamNameInput(ex.target || '');
+      setTarget(ex.target || '');
+      setSelectedPresetLabel(ex.examTag || `${ex.target || 'Custom'} (+${marks.pos}/-${marks.neg})`);
+    }
     setSubject(ex.subject || 'Combined PCMB');
+    setCustomSubjectMode(false);
+    setCustomSubjectInput('');
     setPassingMarks(ex.passingMarks ?? 0);
     setDurationMinutes(ex.durationMinutes || 180);
     setTotalMarks(ex.totalMarks || 0);
@@ -575,7 +671,7 @@ export const ExamsView: React.FC = () => {
     setWebcamEnabled(Boolean(ex.webcamEnabled));
     setRandomizeQuestions(Boolean(ex.randomizeQuestions));
     setIsPublic(ex.isPublic !== false);
-    setInstructions(ex.instructions || 'Read each question carefully. Marks: +4 correct, -1 wrong.');
+    setInstructions(ex.instructions || buildDefaultMarkingInstructions(marks.pos, marks.neg));
     setStartAt(ex.startAt || '');
     setEndAt(ex.endAt || '');
     setFolderAssignedBatches(ex.assignedBatchIds || []);
@@ -584,17 +680,33 @@ export const ExamsView: React.FC = () => {
     setFolderModalOpen(true);
   };
 
+  const maybeUpdateAutoMarkingInstructions = (nextPos: number, nextNeg: number) => {
+    const trimmed = instructions.trim();
+    if (!trimmed || /^Read each question carefully\. Marks: \+\d+(?:\.\d+)? correct,/i.test(trimmed)) {
+      setInstructions(buildDefaultMarkingInstructions(nextPos, nextNeg));
+    }
+  };
+
   const handleSelectTagPreset = (preset: (typeof EXAM_TAG_PRESETS)[number]) => {
+    setIsCustomExamTag(false);
+    setCustomExamNameInput('');
     setSelectedPresetLabel(preset.label);
     setTarget(preset.target);
+    setDefaultPosMarks(preset.pos);
+    setDefaultNegMarks(preset.neg);
+    if (editingExam && examQuestions.length > 0) {
+      setApplyMarkingToExisting(true);
+    }
     if ((preset.target === 'NEET' || preset.target === 'PCMB Foundation') && (subject === 'Combined PCM' || subject === 'Mathematics')) {
       setSubject('Combined PCMB');
     }
-    if (
-      !instructions ||
-      EXAM_TAG_PRESETS.some((p) => p.defaultInstructions === instructions.trim())
-    ) {
-      setInstructions(preset.defaultInstructions);
+    maybeUpdateAutoMarkingInstructions(preset.pos, preset.neg);
+  };
+
+  const handleSelectCustomExamTag = () => {
+    setIsCustomExamTag(true);
+    if (!customExamNameInput.trim()) {
+      setCustomExamNameInput(EXAM_TAG_PRESETS.some((p) => p.target === target) ? '' : target);
     }
   };
 
@@ -623,6 +735,8 @@ export const ExamsView: React.FC = () => {
     const preset = getPresetMarksFromExam(ex);
     clearBulkImageDrafts();
     setQModalMode(initialMode);
+    setBulkDefaultMode('SINGLE_MCQ');
+    setBulkMcqOnly(isMcqOnlyByDefaultForExam(ex));
     setQTargetExamId(ex.id);
     setQFallbackExam(ex);
     setQTargetExamQuestionsCount(ex.questionCount || 0);
@@ -630,7 +744,9 @@ export const ExamsView: React.FC = () => {
     setQEditingOrderIndex(ex.questionCount || 0);
     setQIsDirty(false);
     setQSavedBadge('');
-    setQClassLevel(ex.classLevel);
+    setQClassLevel(ex.classLevel || 'Class 11th');
+    setQCustomClassMode(false);
+    setQCustomClassInput('');
     setQSubject(
       ex.subject === 'Combined PCM' || ex.subject === 'Combined PCMB'
         ? 'Combined PCMB'
@@ -657,6 +773,7 @@ export const ExamsView: React.FC = () => {
 
   const openQuestionEditorForExam = (ex: Exam, q: ExamQuestion, displayIdx: number) => {
     clearBulkImageDrafts();
+    const preset = getPresetMarksFromExam(ex);
     setQModalMode('single');
     setQTargetExamId(ex.id);
     setQFallbackExam(ex);
@@ -665,7 +782,9 @@ export const ExamsView: React.FC = () => {
     setQEditingOrderIndex(typeof q.orderIndex === 'number' ? q.orderIndex : displayIdx);
     setQIsDirty(false);
     setQSavedBadge(`Q${displayIdx + 1}`);
-    setQClassLevel(ex.classLevel);
+    setQClassLevel(ex.classLevel || 'Class 11th');
+    setQCustomClassMode(false);
+    setQCustomClassInput('');
     setQSubject(
       q.subject ||
         (ex.subject === 'Combined PCM' || ex.subject === 'Combined PCMB'
@@ -682,8 +801,8 @@ export const ExamsView: React.FC = () => {
     });
     setQOptions(opts);
     setShowOptionTexts(opts.some((o) => Boolean(o.text.trim())));
-    setQPosMarks(Number(q.positiveMarks ?? 4));
-    setQNegMarks(Number(q.negativeMarks ?? 1));
+    setQPosMarks(q.positiveMarks !== undefined && Number.isFinite(Number(q.positiveMarks)) ? Number(q.positiveMarks) : preset.pos);
+    setQNegMarks(q.negativeMarks !== undefined && Number.isFinite(Number(q.negativeMarks)) ? Math.abs(Number(q.negativeMarks)) : preset.neg);
     setQError('');
     if (qUploadInputRef.current) qUploadInputRef.current.value = '';
     if (qReplaceInputRef.current) qReplaceInputRef.current.value = '';
@@ -725,9 +844,12 @@ export const ExamsView: React.FC = () => {
       setQFallbackExam(chosen);
       setQTargetExamQuestionsCount(chosen.questionCount || 0);
       const preset = getPresetMarksFromExam(chosen);
-      setQClassLevel(chosen.classLevel);
+      setQClassLevel(chosen.classLevel || 'Class 11th');
+      setQCustomClassMode(false);
+      setQCustomClassInput('');
       setQPosMarks(preset.pos);
       setQNegMarks(preset.neg);
+      setBulkMcqOnly(isMcqOnlyByDefaultForExam(chosen));
       if (
         chosen.subject &&
         QUESTION_SUBJECT_OPTIONS.includes(chosen.subject) &&
@@ -749,6 +871,33 @@ export const ExamsView: React.FC = () => {
       return;
     }
 
+    const finalClassLevel = (customClassMode ? customClassInput : classLevel).trim();
+    if (!finalClassLevel) {
+      const msg = 'Please select or enter a Class / Batch name.';
+      setFolderError(msg);
+      pushToast(msg, 'error');
+      return;
+    }
+
+    const finalTarget = (isCustomExamTag ? customExamNameInput : target).trim();
+    if (!finalTarget) {
+      const msg = 'Please select an Exam Tag or enter a Custom Exam Name.';
+      setFolderError(msg);
+      pushToast(msg, 'error');
+      return;
+    }
+
+    const finalSubject = (customSubjectMode ? customSubjectInput : subject).trim() || 'Combined PCMB';
+    const rawPos = Number(defaultPosMarks);
+    const safePos = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 4;
+    const rawNeg = Number(defaultNegMarks);
+    const safeNeg = Number.isFinite(rawNeg) && rawNeg >= 0 ? Math.abs(rawNeg) : 0;
+
+    const matchedPreset = !isCustomExamTag
+      ? EXAM_TAG_PRESETS.find((p) => p.target === finalTarget && p.pos === safePos && p.neg === safeNeg)
+      : undefined;
+    const finalExamTag = matchedPreset ? matchedPreset.label : `${finalTarget} (+${safePos}/-${safeNeg})`;
+
     setFolderSaving(true);
     const now = new Date().toISOString();
     const assignedCount = students.filter((s) => s.batchId && folderAssignedBatches.includes(s.batchId)).length;
@@ -756,17 +905,41 @@ export const ExamsView: React.FC = () => {
     try {
       if (editingExam) {
         const nextStatus: 'LIVE' | 'DRAFT' = publishImmediate ? 'LIVE' : 'DRAFT';
+        let nextTotalMarks = editingExam.totalMarks || 0;
+
+        if (applyMarkingToExisting) {
+          const existingQSnap = await getDocs(collection(db, 'exams', editingExam.id, 'questions'));
+          if (existingQSnap.size > 0) {
+            const CHUNK = 40;
+            const docs = existingQSnap.docs;
+            for (let i = 0; i < docs.length; i += CHUNK) {
+              const batch = writeBatch(db);
+              docs.slice(i, i + CHUNK).forEach((qd) => {
+                batch.update(qd.ref, {
+                  positiveMarks: safePos,
+                  negativeMarks: safeNeg,
+                });
+              });
+              await batch.commit();
+            }
+            nextTotalMarks = docs.length * safePos;
+          }
+        }
+
         const updatedPayload = {
           title: title.trim(),
           code: code.trim() || editingExam.code,
-          classLevel,
-          target,
-          subject,
-          examTag: selectedPresetLabel,
+          classLevel: finalClassLevel,
+          target: finalTarget,
+          subject: finalSubject,
+          examTag: finalExamTag,
           folderName: folderName.trim(),
-          examType: selectedPresetLabel,
+          examType: finalExamTag,
           durationMinutes: Number(durationMinutes) || 180,
           passingMarks: Number(passingMarks) || 0,
+          defaultPositiveMarks: safePos,
+          defaultNegativeMarks: safeNeg,
+          totalMarks: nextTotalMarks,
           openingDate: startAt ? startAt.slice(0, 10) : editingExam.openingDate || now.slice(0, 10),
           startAt: startAt || '',
           endAt: endAt || '',
@@ -788,7 +961,11 @@ export const ExamsView: React.FC = () => {
         if (nextStatus === 'LIVE') {
           void syncExamSnapshotQuietly(refreshedExam);
         }
-        pushToast(`Exam "${title.trim()}" updated successfully.`);
+        pushToast(
+          applyMarkingToExisting
+            ? `Exam "${title.trim()}" & existing questions updated (+${safePos}/-${safeNeg}).`
+            : `Exam "${title.trim()}" updated successfully.`
+        );
         setFolderModalOpen(false);
         return;
       }
@@ -812,15 +989,17 @@ export const ExamsView: React.FC = () => {
       const payload: Omit<Exam, 'id'> = {
         title: title.trim(),
         code: generatedCode,
-        classLevel,
-        target,
-        subject,
-        examTag: selectedPresetLabel,
+        classLevel: finalClassLevel,
+        target: finalTarget,
+        subject: finalSubject,
+        examTag: finalExamTag,
         folderName: folderName.trim(),
-        examType: selectedPresetLabel,
+        examType: finalExamTag,
         durationMinutes: Number(durationMinutes) || 180,
         totalMarks: Number(totalMarks) || 0,
         passingMarks: Number(passingMarks) || 0,
+        defaultPositiveMarks: safePos,
+        defaultNegativeMarks: safeNeg,
         questionCount: 0,
         openingDate: startAt ? startAt.slice(0, 10) : now.slice(0, 10),
         startAt: startAt || '',
@@ -844,7 +1023,7 @@ export const ExamsView: React.FC = () => {
       if (createMode === 'bank' && selectedBankIds.length > 0) {
         const chosen = bankQuestions.filter((q) => selectedBankIds.includes(q.id));
         await importBankQuestionsIntoExam(createdExam, chosen);
-        const importedTotalMarks = chosen.reduce((s, q) => s + Number(q.positiveMarks || 4), 0);
+        const importedTotalMarks = chosen.reduce((s, q) => s + Number(q.positiveMarks ?? 4), 0);
         const finalExam = { ...createdExam, questionCount: chosen.length, totalMarks: importedTotalMarks };
         if (initialStatus === 'LIVE') {
           void syncExamSnapshotQuietly(finalExam);
@@ -860,7 +1039,7 @@ export const ExamsView: React.FC = () => {
 
       // Close Create Exam Folder modal, fire toast & launch Q1 Question Builder immediately!
       setFolderModalOpen(false);
-      pushToast(`Exam folder "${folderName.trim()}" (${classLevel}) created! Now upload or type your questions.`);
+      pushToast(`Exam folder "${folderName.trim()}" (${finalClassLevel}) created! Now upload or type your questions.`);
       openQuestionBuilderForExam(createdExam);
     } catch (err) {
       const msg = formatActionError(err, 'Failed to save exam folder. Please try again.');
@@ -911,8 +1090,10 @@ export const ExamsView: React.FC = () => {
     setQError('');
     setQSaving(true);
     const now = new Date().toISOString();
-    const pos = Math.max(0, Number(qPosMarks) || 0);
-    const neg = Math.abs(Number(qNegMarks) || 0);
+    const rawPos = Number(qPosMarks);
+    const pos = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;
+    const rawNeg = Number(qNegMarks);
+    const neg = Number.isFinite(rawNeg) && rawNeg >= 0 ? Math.abs(rawNeg) : 0;
     const isMcq = qType === 'SINGLE_MCQ' || qType === 'MULTI_MCQ' || qType === 'IMAGE_BASED';
 
     try {
@@ -1145,6 +1326,9 @@ export const ExamsView: React.FC = () => {
 
   const handleSetAllBulkMode = (nextMode: BulkQuestionMode) => {
     setBulkDefaultMode(nextMode);
+    if (nextMode === 'NUMERICAL') {
+      setBulkMcqOnly(false);
+    }
     if (bulkImages.length > 0) {
       setQError('');
       setBulkImages((prev) => prev.map((item) => convertBulkDraftToMode(item, nextMode)));
@@ -1180,10 +1364,12 @@ export const ExamsView: React.FC = () => {
 
   const handleApplyBulkAnswerKeys = () => {
     if (bulkImages.length === 0) return;
-    const parsed = parseQuickAnswerKeys(bulkKeyPaste, bulkImages.length);
+    const parsed = parseQuickAnswerKeys(bulkKeyPaste, bulkImages.length, { mcqOnly: bulkMcqOnly });
     if (parsed.size === 0) {
       setQError(
-        'Could not detect keys. Try "1.A  2.A,C  3.42  4.-3.5" or "A; A,C; 42" or "A, B, C, D".'
+        bulkMcqOnly
+          ? 'No MCQ keys detected. Paste keys like "1 B 2 B 3 C 4 D" or "1. A, 2. A,C" (disable MCQ Only to allow numerical keys).'
+          : 'Could not detect keys. Try "1.A  2.A,C  3.42  4.-3.5" or "1 B 2 B 3 C 4 D".'
       );
       return;
     }
@@ -1220,11 +1406,16 @@ export const ExamsView: React.FC = () => {
     }
     setQError('');
     setBulkDetecting(true);
-    setBulkStatusText('Scanning Answer Key Sheet with AI (Single / Multi / Numerical)...');
+    setBulkStatusText(
+      bulkMcqOnly
+        ? 'Scanning Answer Key Sheet (MCQ Only)...'
+        : 'Scanning Answer Key Sheet with AI (Single / Multi / Numerical)...'
+    );
     try {
       const detected = await scanAnswerKeySheetWithAI({
         file,
         expectedCount: bulkImages.length,
+        mcqOnly: bulkMcqOnly,
       });
       if (detected.length === 0) {
         setQError('No answer keys could be read from that image. Try a clearer crop or Quick Paste.');
@@ -1268,9 +1459,13 @@ export const ExamsView: React.FC = () => {
         index: idx + 1,
         file: item.file,
       }));
-      const detectedMap = await detectBulkQuestionImagesWithAI(payload, (done, total) => {
-        setBulkStatusText(`AI analyzing question images ${done}/${total}...`);
-      });
+      const detectedMap = await detectBulkQuestionImagesWithAI(
+        payload,
+        (done, total) => {
+          setBulkStatusText(`AI analyzing question images ${done}/${total}...`);
+        },
+        { mcqOnly: bulkMcqOnly }
+      );
 
       let updatedCount = 0;
       setBulkImages((prev) =>
@@ -1322,8 +1517,11 @@ export const ExamsView: React.FC = () => {
     setQError('');
     setQSaving(true);
     const total = bulkImages.length;
-    const pos = Math.max(0, Number(qPosMarks) || getPresetMarksFromExam(targetExam).pos);
-    const neg = Math.abs(Number(qNegMarks) || getPresetMarksFromExam(targetExam).neg);
+    const fallbackMarks = getPresetMarksFromExam(targetExam);
+    const rawPos = Number(qPosMarks);
+    const pos = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : fallbackMarks.pos;
+    const rawNeg = Number(qNegMarks);
+    const neg = Number.isFinite(rawNeg) && rawNeg >= 0 ? Math.abs(rawNeg) : fallbackMarks.neg;
     const now = new Date().toISOString();
 
     try {
@@ -1546,8 +1744,12 @@ export const ExamsView: React.FC = () => {
       const validTypes = new Set<QuestionType>(['SINGLE_MCQ', 'MULTI_MCQ', 'NUMERICAL', 'INTEGER', 'IMAGE_BASED']);
       const validDiffs = new Set(['EASY', 'MEDIUM', 'HARD']);
 
+      const examPreset = getPresetMarksFromExam(editingExam);
       ocrDrafts.forEach((d, idx) => {
-        const pos = Math.max(0, Number(d.positiveMarks ?? 4) || 4);
+        const rawPos = Number(d.positiveMarks);
+        const pos = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : examPreset.pos;
+        const rawNeg = Number(d.negativeMarks);
+        const neg = Number.isFinite(rawNeg) && rawNeg >= 0 ? Math.abs(rawNeg) : examPreset.neg;
         addedMarks += pos;
         const qTypeVal: QuestionType = validTypes.has(d.questionType as QuestionType)
           ? (d.questionType as QuestionType)
@@ -1566,7 +1768,7 @@ export const ExamsView: React.FC = () => {
           correctAnswer: String(d.correctAnswer || '').slice(0, 490),
           explanation: String(d.explanation || '').slice(0, 9500),
           positiveMarks: pos,
-          negativeMarks: Math.abs(Number(d.negativeMarks ?? 1) || 0),
+          negativeMarks: neg,
           difficulty: diffVal,
           chapter: String(d.chapter || '').slice(0, 110),
           topic: String(d.topic || '').slice(0, 110),
@@ -1614,11 +1816,11 @@ export const ExamsView: React.FC = () => {
     return <CBTExamInterface exam={cbtTestExam} isPreviewMode onExit={() => setCbtTestExam(null)} />;
   }
 
-  const classLabelForModal =
-    classLevel === 'Class 11th' ? 'Class 11th' : classLevel === 'Class 12th' ? 'Class 12th' : 'All Classes';
+  const resolvedModalClass = (customClassMode ? customClassInput : classLevel).trim() || 'All Classes';
+  const classLabelForModal = resolvedModalClass;
 
   const matchingClassStudents = students.filter(
-    (s) => classLevel === 'All Classes' || s.classLevel === classLevel
+    (s) => resolvedModalClass === 'All Classes' || s.classLevel === resolvedModalClass
   );
 
   return (
@@ -2094,29 +2296,52 @@ export const ExamsView: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Row 2: Class / Section & Exam Tag */}
+                  {/* Row 2: Class / Section & Exam Name / Custom Marking */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
                         Class / Section
                       </label>
                       <select
-                        value={classLevel}
-                        onChange={(e) => setClassLevel(e.target.value as typeof classLevel)}
+                        value={customClassMode ? '__CUSTOM__' : classLevel}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__CUSTOM__') {
+                            setCustomClassMode(true);
+                            setCustomClassInput(PRESET_CLASS_OPTIONS.includes(classLevel) ? '' : classLevel);
+                          } else {
+                            setCustomClassMode(false);
+                            setClassLevel(val);
+                          }
+                        }}
                         className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white focus:outline-none focus:border-[#2563EB]"
                       >
-                        <option value="Class 11th">11th Standard</option>
-                        <option value="Class 12th">12th Standard</option>
-                        <option value="All Classes">All Classes</option>
+                        {classOptions.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                        <option value="__CUSTOM__">+ Custom Class / Batch...</option>
                       </select>
+                      {customClassMode && (
+                        <input
+                          type="text"
+                          required
+                          maxLength={60}
+                          value={customClassInput}
+                          onChange={(e) => setCustomClassInput(e.target.value)}
+                          placeholder="e.g. Class 10th, GPAT Batch, B.Pharm..."
+                          className="mt-2 w-full px-3 py-2 text-sm border border-[#0032A0] rounded-lg focus:outline-none"
+                        />
+                      )}
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
-                        Exam Tag
+                        Exam Tag / Custom Exam Name
                       </label>
                       <div className="grid grid-cols-2 gap-2">
                         {EXAM_TAG_PRESETS.map((preset) => {
-                          const active = selectedPresetLabel === preset.label;
+                          const active = !isCustomExamTag && target === preset.target;
                           return (
                             <button
                               key={preset.label}
@@ -2132,8 +2357,97 @@ export const ExamsView: React.FC = () => {
                             </button>
                           );
                         })}
+                        <button
+                          type="button"
+                          onClick={handleSelectCustomExamTag}
+                          className={`px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors text-center ${
+                            isCustomExamTag
+                              ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                              : 'bg-white text-[#0032A0] border-dashed border-[#0032A0]/60 hover:bg-blue-50'
+                          }`}
+                        >
+                          + Custom Exam
+                        </button>
+                      </div>
+                      {isCustomExamTag && (
+                        <input
+                          type="text"
+                          required
+                          maxLength={80}
+                          value={customExamNameInput}
+                          onChange={(e) => setCustomExamNameInput(e.target.value)}
+                          placeholder="e.g. GPAT, CUET, Olympiad, Board Mock..."
+                          className="mt-2 w-full px-3 py-2 text-sm border border-[#0032A0] rounded-lg focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Custom Marking per Question */}
+                  <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-lg space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#0F172A]">
+                        Custom Marking Scheme (Default per Question)
+                      </span>
+                      <span className="text-[11px] font-mono text-[#0032A0] font-semibold">
+                        +{Number.isFinite(Number(defaultPosMarks)) ? defaultPosMarks : 0} / -{Number.isFinite(Number(defaultNegMarks)) ? Math.abs(Number(defaultNegMarks)) : 0}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Correct Marks (+)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.25"
+                          value={defaultPosMarks}
+                          onChange={(e) => {
+                            const v = Math.max(0, Number(e.target.value));
+                            setDefaultPosMarks(v);
+                            maybeUpdateAutoMarkingInstructions(v, defaultNegMarks);
+                            if (editingExam && examQuestions.length > 0) {
+                              setApplyMarkingToExisting(true);
+                            }
+                          }}
+                          className="w-full px-3 py-1.5 text-sm font-mono bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Negative Marks (-, 0 for none)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.25"
+                          value={defaultNegMarks}
+                          onChange={(e) => {
+                            const v = Math.max(0, Number(e.target.value));
+                            setDefaultNegMarks(v);
+                            maybeUpdateAutoMarkingInstructions(defaultPosMarks, v);
+                            if (editingExam && examQuestions.length > 0) {
+                              setApplyMarkingToExisting(true);
+                            }
+                          }}
+                          className="w-full px-3 py-1.5 text-sm font-mono bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB]"
+                        />
                       </div>
                     </div>
+                    {editingExam && examQuestions.length > 0 && (
+                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                        <input
+                          type="checkbox"
+                          checked={applyMarkingToExisting}
+                          onChange={(e) => setApplyMarkingToExisting(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-[#0032A0]"
+                        />
+                        <span>
+                          Apply (+{defaultPosMarks}/-{defaultNegMarks}) marking to all {examQuestions.length} existing question(s) &amp; recalculate total marks
+                        </span>
+                      </label>
+                    )}
                   </div>
 
                   {/* Row 3: Subject, Passing marks, Duration */}
@@ -2143,16 +2457,36 @@ export const ExamsView: React.FC = () => {
                         Subject
                       </label>
                       <select
-                        value={subject}
-                        onChange={(e) => setSubject(e.target.value)}
+                        value={customSubjectMode ? '__CUSTOM__' : subject}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__CUSTOM__') {
+                            setCustomSubjectMode(true);
+                            setCustomSubjectInput(SUBJECT_OPTIONS.includes(subject) ? '' : subject);
+                          } else {
+                            setCustomSubjectMode(false);
+                            setSubject(val);
+                          }
+                        }}
                         className="w-full px-3 py-2 text-sm border border-[#E2E8F0] rounded-lg bg-white focus:outline-none focus:border-[#2563EB]"
                       >
-                        {SUBJECT_OPTIONS.map((opt) => (
+                        {subjectDropdownOptions.map((opt) => (
                           <option key={opt} value={opt}>
                             {opt}
                           </option>
                         ))}
+                        <option value="__CUSTOM__">+ Custom Subject...</option>
                       </select>
+                      {customSubjectMode && (
+                        <input
+                          type="text"
+                          maxLength={80}
+                          value={customSubjectInput}
+                          onChange={(e) => setCustomSubjectInput(e.target.value)}
+                          placeholder="e.g. Pharmacology, English..."
+                          className="mt-2 w-full px-3 py-1.5 text-sm border border-[#0032A0] rounded-lg focus:outline-none"
+                        />
+                      )}
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
@@ -2695,17 +3029,46 @@ export const ExamsView: React.FC = () => {
                     Target Class <span className="text-red-500">*</span>
                   </label>
                   <select
-                    value={qClassLevel}
+                    value={qCustomClassMode ? '__CUSTOM__' : qClassLevel}
                     onChange={(e) => {
-                      setQClassLevel(e.target.value as typeof qClassLevel);
+                      const val = e.target.value;
+                      if (val === '__CUSTOM__') {
+                        setQCustomClassMode(true);
+                        setQCustomClassInput('');
+                      } else {
+                        setQCustomClassMode(false);
+                        setQClassLevel(val);
+                      }
                       setQIsDirty(true);
                     }}
                     className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white focus:outline-none focus:border-[#2563EB]"
                   >
-                    <option value="Class 11th">Class 11th</option>
-                    <option value="Class 12th">Class 12th</option>
-                    <option value="All Classes">All Classes</option>
+                    {Array.from(
+                      new Set([
+                        ...classOptions,
+                        ...(qClassLevel ? [qClassLevel] : []),
+                      ])
+                    ).map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                    <option value="__CUSTOM__">+ Custom Class...</option>
                   </select>
+                  {qCustomClassMode && (
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={qCustomClassInput}
+                      onChange={(e) => {
+                        setQCustomClassInput(e.target.value);
+                        setQClassLevel(e.target.value);
+                        setQIsDirty(true);
+                      }}
+                      placeholder="Custom class name..."
+                      className="mt-1.5 w-full px-2.5 py-1.5 text-xs border border-[#0032A0] rounded-lg focus:outline-none"
+                    />
+                  )}
                 </div>
                 <div className="sm:col-span-3">
                   <label className="block text-xs font-semibold text-[#0032A0] mb-1">
@@ -2719,7 +3082,12 @@ export const ExamsView: React.FC = () => {
                     }}
                     className="w-full px-2.5 py-2 text-xs border border-[#E2E8F0] rounded-lg bg-white focus:outline-none focus:border-[#2563EB]"
                   >
-                    {QUESTION_SUBJECT_OPTIONS.map((opt) => (
+                    {Array.from(
+                      new Set([
+                        ...QUESTION_SUBJECT_OPTIONS,
+                        ...(qSubject ? [qSubject] : []),
+                      ])
+                    ).map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
                       </option>
@@ -2765,37 +3133,82 @@ export const ExamsView: React.FC = () => {
 
               {qModalMode === 'bulk' && !qEditingId ? (
                 <div className="space-y-4">
-                  {/* Default Type Selector for New Uploads / Quick Convert */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-[#E2E8F0] rounded-xl px-3.5 py-2.5">
-                    <div>
-                      <p className="text-[11px] font-bold text-[#0F172A]">
-                        Default Answer Type {bulkImages.length > 0 ? '(or click to switch all)' : ''}
-                      </p>
-                      <p className="text-[10px] text-slate-500">
-                        Single MCQ, Multiple Choice (e.g. A,C), or Numerical (e.g. 42, -3.5) — mix freely per question!
-                      </p>
+                  {/* Default Type + Custom Marking + MCQ-Only Guard */}
+                  <div className="bg-slate-50 border border-[#E2E8F0] rounded-xl px-3.5 py-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] font-bold text-[#0F172A]">
+                          Default Answer Type {bulkImages.length > 0 ? '(or click to switch all)' : ''}
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          Single MCQ, Multiple Choice (e.g. A,C), or Numerical (e.g. 42, -3.5) — mix freely per question!
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {(
+                          [
+                            { mode: 'SINGLE_MCQ', label: 'Single' },
+                            { mode: 'MULTI_MCQ', label: 'Multiple' },
+                            { mode: 'NUMERICAL', label: 'Numerical' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            onClick={() => handleSetAllBulkMode(opt.mode)}
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors ${
+                              bulkDefaultMode === opt.mode
+                                ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-100'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      {(
-                        [
-                          { mode: 'SINGLE_MCQ', label: 'Single' },
-                          { mode: 'MULTI_MCQ', label: 'Multiple' },
-                          { mode: 'NUMERICAL', label: 'Numerical' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.mode}
-                          type="button"
-                          onClick={() => handleSetAllBulkMode(opt.mode)}
-                          className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors ${
-                            bulkDefaultMode === opt.mode
-                              ? 'bg-[#0032A0] text-white border-[#0032A0]'
-                              : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-100'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F172A] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={bulkMcqOnly}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setBulkMcqOnly(checked);
+                            if (checked && bulkDefaultMode === 'NUMERICAL') {
+                              setBulkDefaultMode('SINGLE_MCQ');
+                            }
+                          }}
+                          className="h-3.5 w-3.5 accent-[#0032A0]"
+                        />
+                        <span>MCQ Only (Block Numerical Auto-Assign)</span>
+                      </label>
+
+                      <div className="flex items-center gap-2 text-xs">
+                        <label className="flex items-center gap-1.5 font-semibold text-slate-700">
+                          <span>Marks (+)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step="0.25"
+                            value={qPosMarks}
+                            onChange={(e) => setQPosMarks(Number(e.target.value))}
+                            className="w-16 px-2 py-1 text-xs font-mono bg-white border border-[#E2E8F0] rounded-md focus:outline-none focus:border-[#0032A0]"
+                          />
+                        </label>
+                        <label className="flex items-center gap-1.5 font-semibold text-slate-700">
+                          <span>Negative (-)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step="0.25"
+                            value={qNegMarks}
+                            onChange={(e) => setQNegMarks(Number(e.target.value))}
+                            className="w-16 px-2 py-1 text-xs font-mono bg-white border border-[#E2E8F0] rounded-md focus:outline-none focus:border-[#0032A0]"
+                          />
+                        </label>
+                      </div>
                     </div>
                   </div>
 

@@ -249,15 +249,22 @@ export const ExamScorecardView: React.FC<ExamScorecardViewProps> = ({
 
   const defaultPos = useMemo(() => {
     const first = questions[0]?.positiveMarks;
-    if (typeof first === 'number') return first;
+    if (typeof first === 'number' && Number.isFinite(first)) return first;
+    if (typeof exam.defaultPositiveMarks === 'number' && Number.isFinite(exam.defaultPositiveMarks)) {
+      return exam.defaultPositiveMarks;
+    }
     return (exam.examTag || exam.target || '').toUpperCase().includes('MHT-CET') ? 2 : 4;
-  }, [questions, exam.examTag, exam.target]);
+  }, [questions, exam.defaultPositiveMarks, exam.examTag, exam.target]);
 
   const defaultNeg = useMemo(() => {
     const first = questions[0]?.negativeMarks;
-    if (typeof first === 'number') return first;
-    return (exam.examTag || exam.target || '').toUpperCase().includes('MHT-CET') ? 0 : 1;
-  }, [questions, exam.examTag, exam.target]);
+    if (typeof first === 'number' && Number.isFinite(first)) return first;
+    if (typeof exam.defaultNegativeMarks === 'number' && Number.isFinite(exam.defaultNegativeMarks)) {
+      return exam.defaultNegativeMarks;
+    }
+    const tag = (exam.examTag || exam.target || '').toUpperCase();
+    return tag.includes('MHT-CET') || tag.includes('FOUNDATION') ? 0 : 1;
+  }, [questions, exam.defaultNegativeMarks, exam.examTag, exam.target]);
 
   const whatsappShareUrl = useMemo(() => {
     const text = [

@@ -71,13 +71,20 @@ export function sanitizeNumericalInput(raw: string): string {
   return `${sign}${body.slice(0, dotIdx + 1)}${body.slice(dotIdx + 1).replace(/\./g, '')}`;
 }
 
+export interface DetectAnswerOptions {
+  mcqOnly?: boolean;
+}
+
 /**
  * Automatically detects whether a single answer key token is:
- * - NUMERICAL (e.g. "42", "-3.14", "0.5", "+12")
+ * - NUMERICAL (e.g. "42", "-3.14", "0.5", "+12") unless options.mcqOnly is true
  * - MULTI_MCQ (e.g. "A,C", "AC", "A+B+D", "B/D")
  * - SINGLE_MCQ (e.g. "A", "B", "C", "D")
  */
-export function detectAnswerTypeAndKey(rawValue: string): ParsedBulkAnswerEntry | null {
+export function detectAnswerTypeAndKey(
+  rawValue: string,
+  options?: DetectAnswerOptions
+): ParsedBulkAnswerEntry | null {
   let cleaned = rawValue.trim();
   if (!cleaned) return null;
 
@@ -85,8 +92,8 @@ export function detectAnswerTypeAndKey(rawValue: string): ParsedBulkAnswerEntry 
   cleaned = cleaned.replace(/^[\[(]+|[\]),;\s]+$/g, '').trim();
   if (!cleaned) return null;
 
-  // 1. Numerical check (integers, decimals, signed values)
-  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) {
+  // 1. Numerical check (integers, decimals, signed values) — skipped when mcqOnly is active
+  if (!options?.mcqOnly && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) {
     const normalizedNum = cleaned.startsWith('+') ? cleaned.slice(1) : cleaned;
     return {
       questionType: 'NUMERICAL',
@@ -118,22 +125,24 @@ export function detectAnswerTypeAndKey(rawValue: string): ParsedBulkAnswerEntry 
 
 /**
  * Parses quick answer keys pasted in mixed Single / Multiple / Numerical formats:
- * - Indexed pairs: "1. A, 2. A,C, 3. 42, 4. -3.5" or "Q1: A  Q2: B+D  Q3: 12.5"
+ * - Indexed punctuated pairs: "1. A, 2. A,C, 3. 42, 4. -3.5" or "(1) A (2) B" or "Q1: A  Q2: B+D"
+ * - Space / tab / newline indexed pairs: "1 B 2 B 3 C 4 D ..." or "1 B\n2 C\n3 42"
  * - Multi-line / semicolon / pipe lists: "A\nA,C\n42\n-3.5" or "A; A,C; 42"
  * - Comma / space sequential lists: "A, AC, 42, B+D" or "A AC 42"
  * - Compact single-MCQ string: "ABCDA" (for multiple images)
  */
 export function parseQuickAnswerKeys(
   raw: string,
-  count: number
+  count: number,
+  options?: DetectAnswerOptions
 ): Map<number, ParsedBulkAnswerEntry> {
   const result = new Map<number, ParsedBulkAnswerEntry>();
   const trimmed = raw.trim();
   if (!trimmed || count <= 0) return result;
 
-  // 1. Indexed markers: "1. A", "2) A,C", "3: 42", "Q4- -3.5", "Q5 AC"
+  // 1. Indexed punctuated / Q-prefixed markers: "1. A", "2) A,C", "(3) B", "[4] C", "3: 42", "Q4- -3.5", "Q5 AC"
   const markerRegex =
-    /(?:^|[\s,;|])(?:(?:q|qu|ques|question)\s*(\d{1,3})\s*(?:[.:)\-=]|\s+)|(\d{1,3})\s*[.:)\-=])\s*/gi;
+    /(?:^|[\s,;|])(?:(?:q|qu|ques|question)\s*(\d{1,3})\s*(?:[.:)\-=]|\s+)|[([]?(\d{1,3})\s*[.:)\]\-=])\s*/gi;
   const markers: Array<{ idxNum: number; valueStart: number; markerStart: number }> = [];
   let match: RegExpExecArray | null;
   while ((match = markerRegex.exec(trimmed)) !== null) {
@@ -151,7 +160,7 @@ export function parseQuickAnswerKeys(
       const curr = markers[i];
       const nextStart = i + 1 < markers.length ? markers[i + 1].markerStart : trimmed.length;
       const rawSlice = trimmed.slice(curr.valueStart, nextStart).replace(/[,;|\s]+$/g, '').trim();
-      const parsed = detectAnswerTypeAndKey(rawSlice);
+      const parsed = detectAnswerTypeAndKey(rawSlice, options);
       if (parsed && curr.idxNum >= 0 && curr.idxNum < count) {
         result.set(curr.idxNum, parsed);
       }
@@ -159,43 +168,116 @@ export function parseQuickAnswerKeys(
     if (result.size > 0) return result;
   }
 
-  // 2. Multi-line, semicolon, or pipe separated (preserves commas inside "A,C")
+  // 2. Unpunctuated space / tab / newline indexed pairs: "1 B 2 B 3 C 4 D 5 A ..." or "1 A, C 2 B"
+  let collapsedOptionSpaces = trimmed;
+  for (let pass = 0; pass < 3; pass += 1) {
+    collapsedOptionSpaces = collapsedOptionSpaces.replace(
+      /\b([A-Da-d](?:[,+/&][A-Da-d])*)\s*([,+/&])\s*([A-Da-d])\b/gi,
+      '$1$2$3'
+    );
+  }
+  const tokens = collapsedOptionSpaces
+    .split(/[\s;|]+/)
+    .map((t) => t.replace(/[,;:]+$/g, '').trim())
+    .filter(Boolean);
+
+  if (tokens.length >= 2) {
+    const cleanIdxToken = (tok: string) =>
+      tok
+        .replace(/^(?:question|ques|qu|q)\s*/i, '')
+        .replace(/^[(\[]+|[).:\]\-=]+$/g, '');
+
+    if (tokens.length === 2) {
+      const idxRaw = cleanIdxToken(tokens[0]);
+      if (/^\d{1,3}$/.test(idxRaw) && Number(idxRaw) === 1) {
+        const singlePairParsed = detectAnswerTypeAndKey(tokens[1], { mcqOnly: true });
+        if (singlePairParsed) {
+          result.set(0, singlePairParsed);
+          return result;
+        }
+      }
+    }
+
+    if (tokens.length >= 4) {
+      const pairs: Array<{ idxNum: number; parsed: ParsedBulkAnswerEntry | null }> = [];
+      for (let i = 0; i + 1 < tokens.length; i += 2) {
+        const idxRaw = cleanIdxToken(tokens[i]);
+        if (!/^\d{1,3}$/.test(idxRaw)) {
+          pairs.length = 0;
+          break;
+        }
+        const idxNum = Number(idxRaw);
+        if (idxNum < 1 || idxNum > Math.max(count, 200)) {
+          pairs.length = 0;
+          break;
+        }
+        const valParsed = detectAnswerTypeAndKey(tokens[i + 1], { mcqOnly: false });
+        if (!valParsed) {
+          pairs.length = 0;
+          break;
+        }
+        pairs.push({ idxNum, parsed: valParsed });
+      }
+
+      const indicesStrictlyAscending =
+        pairs.length >= 2 &&
+        pairs[0].idxNum <= 5 &&
+        pairs.every((p, k) => k === 0 || p.idxNum > pairs[k - 1].idxNum);
+      const hasMcqAnswers = pairs.some((p) => p.parsed && p.parsed.questionType !== 'NUMERICAL');
+      const sequentialOneBased =
+        pairs.length >= 2 &&
+        pairs[0].idxNum === 1 &&
+        pairs.every((p, k) => k === 0 || p.idxNum === pairs[k - 1].idxNum + 1);
+
+      if (indicesStrictlyAscending && (hasMcqAnswers || sequentialOneBased)) {
+        for (const pair of pairs) {
+          if (pair.idxNum - 1 < count && pair.parsed) {
+            if (options?.mcqOnly && pair.parsed.questionType === 'NUMERICAL') continue;
+            result.set(pair.idxNum - 1, pair.parsed);
+          }
+        }
+        if (result.size > 0) return result;
+      }
+    }
+  }
+
+  // 3. Multi-line, semicolon, or pipe separated (preserves commas inside "A,C")
   if (/[\n;|]/.test(trimmed)) {
     const chunks = trimmed
       .split(/[\n;|]+/)
       .map((s) => s.trim())
       .filter(Boolean);
     chunks.slice(0, count).forEach((chunk, idx) => {
-      const parsed = detectAnswerTypeAndKey(chunk);
+      const parsed = detectAnswerTypeAndKey(chunk, options);
       if (parsed) result.set(idx, parsed);
     });
     if (result.size > 0) return result;
   }
 
-  // 3. Comma-separated sequential tokens ("A, AC, 42, -3.5, B+D")
+  // 4. Comma-separated sequential tokens ("A, AC, 42, -3.5, B+D")
   if (trimmed.includes(',')) {
     const chunks = trimmed
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
     chunks.slice(0, count).forEach((chunk, idx) => {
-      const parsed = detectAnswerTypeAndKey(chunk);
+      const parsed = detectAnswerTypeAndKey(chunk, options);
       if (parsed) result.set(idx, parsed);
     });
     if (result.size > 0) return result;
   }
 
-  // 4. Whitespace-separated sequential tokens ("A AC 42 -3.5")
+  // 5. Whitespace-separated sequential tokens ("A AC 42 -3.5")
   if (/\s/.test(trimmed)) {
     const chunks = trimmed.split(/\s+/).filter(Boolean);
     chunks.slice(0, count).forEach((chunk, idx) => {
-      const parsed = detectAnswerTypeAndKey(chunk);
+      const parsed = detectAnswerTypeAndKey(chunk, options);
       if (parsed) result.set(idx, parsed);
     });
     if (result.size > 0) return result;
   }
 
-  // 5. Compact string ("ABCD" when multiple questions, or single token like "AC" / "42")
+  // 6. Compact string ("ABCD" when multiple questions, or single token like "AC" / "42")
   if (count > 1 && /^[A-Da-d]{2,}$/.test(trimmed)) {
     trimmed
       .split('')
@@ -206,7 +288,7 @@ export function parseQuickAnswerKeys(
     return result;
   }
 
-  const singleParsed = detectAnswerTypeAndKey(trimmed);
+  const singleParsed = detectAnswerTypeAndKey(trimmed, options);
   if (singleParsed) {
     result.set(0, singleParsed);
   }

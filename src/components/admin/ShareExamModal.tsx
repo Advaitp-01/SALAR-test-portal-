@@ -29,9 +29,22 @@ interface ShareExamModalProps {
 }
 
 function getMarkingFromExam(ex: Exam): { pos: number; neg: number } {
+  const customPos = typeof ex.defaultPositiveMarks === 'number' && Number.isFinite(ex.defaultPositiveMarks)
+    ? Math.max(0, ex.defaultPositiveMarks)
+    : null;
+  const customNeg = typeof ex.defaultNegativeMarks === 'number' && Number.isFinite(ex.defaultNegativeMarks)
+    ? Math.max(0, ex.defaultNegativeMarks)
+    : null;
   const tag = (ex.examTag || ex.target || '').toUpperCase();
-  if (tag.includes('MHT-CET')) return { pos: 2, neg: 0 };
-  return { pos: 4, neg: 1 };
+  const fallback = tag.includes('MHT-CET')
+    ? { pos: 2, neg: 0 }
+    : tag.includes('FOUNDATION')
+    ? { pos: 4, neg: 0 }
+    : { pos: 4, neg: 1 };
+  return {
+    pos: customPos !== null ? customPos : fallback.pos,
+    neg: customNeg !== null ? customNeg : fallback.neg,
+  };
 }
 
 export const ShareExamModal: React.FC<ShareExamModalProps> = ({

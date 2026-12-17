@@ -77,10 +77,18 @@ export const StudentExamsView: React.FC<StudentExamsViewProps> = ({ onLaunchExam
   const filteredExams = useMemo(() => {
     const q = search.trim().toLowerCase();
     const myClass = studentProfile?.classLevel || 'Class 12th';
+    const myBatchId = studentProfile?.batchId;
 
     return accessibleExams.filter((ex) => {
       if (filterMode === 'MY_CLASS') {
-        if (ex.classLevel !== myClass && ex.classLevel !== 'All Classes' && !assignedExamIds.has(ex.id)) {
+        const matchesBatch = Boolean(myBatchId && (ex.assignedBatchIds || []).includes(myBatchId));
+        if (
+          ex.classLevel !== myClass &&
+          ex.classLevel !== 'All Classes' &&
+          !assignedExamIds.has(ex.id) &&
+          !matchesBatch &&
+          !ex.isPublic
+        ) {
           return false;
         }
       } else if (filterMode === '11TH') {
@@ -97,7 +105,7 @@ export const StudentExamsView: React.FC<StudentExamsViewProps> = ({ onLaunchExam
         ex.target.toLowerCase().includes(q)
       );
     });
-  }, [accessibleExams, filterMode, activeFolder, search, studentProfile?.classLevel, assignedExamIds]);
+  }, [accessibleExams, filterMode, activeFolder, search, studentProfile?.classLevel, studentProfile?.batchId, assignedExamIds]);
 
   return (
     <div className="space-y-6">

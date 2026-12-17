@@ -219,22 +219,25 @@ service cloud.firestore {
       return data.keys().hasAll(['title', 'code', 'classLevel', 'target', 'durationMinutes', 'totalMarks', 'status'])
         && data.keys().hasOnly([
           'title', 'code', 'classLevel', 'target', 'subject', 'examTag', 'folderName', 'examType',
-          'durationMinutes', 'totalMarks', 'passingMarks', 'questionCount', 'openingDate', 'startAt', 'endAt',
+          'durationMinutes', 'totalMarks', 'passingMarks', 'defaultPositiveMarks', 'defaultNegativeMarks',
+          'questionCount', 'openingDate', 'startAt', 'endAt',
           'status', 'isPublic', 'webcamEnabled', 'randomizeQuestions', 'assignedCount', 'assignedBatchIds',
           'pdfUrl', 'answerKeyNotes', 'instructions', 'createdAt', 'updatedAt'
         ])
         && isNonEmptyStr(data.title, 200)
         && isNonEmptyStr(data.code, 40)
-        && data.classLevel in ['Class 7th', 'Class 8th', 'Class 9th', 'Class 10th', 'Class 11th', 'Class 12th', 'All Classes']
-        && data.target in ['JEE Main', 'JEE Advanced', 'MHT-CET', 'NEET', 'Foundation', 'G-PAT']
+        && isNonEmptyStr(data.classLevel, 60)
+        && isNonEmptyStr(data.target, 80)
         && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 600
         && data.totalMarks is number && data.totalMarks >= 0
         && data.status in ['LIVE', 'DRAFT']
         && (!('subject' in data) || isStr(data.subject, 80))
-        && (!('examTag' in data) || isStr(data.examTag, 80))
+        && (!('examTag' in data) || isStr(data.examTag, 100))
         && (!('folderName' in data) || isStr(data.folderName, 120))
-        && (!('examType' in data) || isStr(data.examType, 60))
+        && (!('examType' in data) || isStr(data.examType, 100))
         && (!('passingMarks' in data) || (data.passingMarks is number && data.passingMarks >= 0))
+        && (!('defaultPositiveMarks' in data) || (data.defaultPositiveMarks is number && data.defaultPositiveMarks >= 0))
+        && (!('defaultNegativeMarks' in data) || (data.defaultNegativeMarks is number && data.defaultNegativeMarks >= 0))
         && (!('questionCount' in data) || data.questionCount is number)
         && (!('openingDate' in data) || isStr(data.openingDate, 40))
         && (!('startAt' in data) || isStr(data.startAt, 64))

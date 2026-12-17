@@ -329,13 +329,29 @@ export interface DetectedBulkKeyResult {
   answerKey: string;
 }
 
-function normalizeDetectedBulkEntry(rawType?: string, rawKey?: string): {
+function normalizeDetectedBulkEntry(
+  rawType?: string,
+  rawKey?: string,
+  options?: { mcqOnly?: boolean }
+): {
   questionType: BulkQuestionMode;
   answerKey: string;
 } {
   const upperType = String(rawType || '').toUpperCase().trim();
   const keyStr = String(rawKey || '').trim();
-  const inferred = keyStr ? detectAnswerTypeAndKey(keyStr) : null;
+  const inferred = keyStr ? detectAnswerTypeAndKey(keyStr, options) : null;
+
+  if (options?.mcqOnly) {
+    if (inferred && (inferred.questionType === 'SINGLE_MCQ' || inferred.questionType === 'MULTI_MCQ')) {
+      return inferred;
+    }
+    const normLetters = normalizeMultiAnswerKey(keyStr);
+    const parts = normLetters.split(',').filter(Boolean);
+    if (upperType === 'MULTI_MCQ' || parts.length >= 2) {
+      return { questionType: 'MULTI_MCQ', answerKey: normLetters };
+    }
+    return { questionType: 'SINGLE_MCQ', answerKey: parts[0] || '' };
+  }
 
   if (upperType === 'NUMERICAL' || upperType === 'INTEGER') {
     if (inferred && inferred.questionType === 'NUMERICAL') {
@@ -375,6 +391,7 @@ export async function scanAnswerKeySheetWithAI(params: {
   file?: File;
   rawText?: string;
   expectedCount?: number;
+  mcqOnly?: boolean;
 }): Promise<DetectedBulkKeyResult[]> {
   let fileBase64 = '';
   let mimeType = 'image/png';
@@ -393,6 +410,7 @@ export async function scanAnswerKeySheetWithAI(params: {
       mimeType,
       rawText: params.rawText || '',
       expectedCount: params.expectedCount || 50,
+      mcqOnly: Boolean(params.mcqOnly),
     }),
   });
   const data = await resp.json();
@@ -403,7 +421,9 @@ export async function scanAnswerKeySheetWithAI(params: {
   const rawResults = Array.isArray(data.results) ? data.results : [];
   return rawResults
     .map((entry: { index?: number; questionType?: string; answerKey?: string }, i: number) => {
-      const normalized = normalizeDetectedBulkEntry(entry.questionType, entry.answerKey);
+      const normalized = normalizeDetectedBulkEntry(entry.questionType, entry.answerKey, {
+        mcqOnly: params.mcqOnly,
+      });
       return {
         index: Number(entry.index) > 0 ? Number(entry.index) : i + 1,
         questionType: normalized.questionType,
@@ -415,7 +435,8 @@ export async function scanAnswerKeySheetWithAI(params: {
 
 export async function detectBulkQuestionImagesWithAI(
   items: Array<{ index: number; file: File }>,
-  onProgress?: (completed: number, total: number) => void
+  onProgress?: (completed: number, total: number) => void,
+  options?: { mcqOnly?: boolean }
 ): Promise<Map<number, { questionType: BulkQuestionMode; answerKey: string }>> {
   const resultMap = new Map<number, { questionType: BulkQuestionMode; answerKey: string }>();
   if (items.length === 0) return resultMap;
@@ -442,6 +463,7 @@ export async function detectBulkQuestionImagesWithAI(
       body: JSON.stringify({
         mode: 'QUESTION_IMAGES',
         images: encodedImages,
+        mcqOnly: Boolean(options?.mcqOnly),
       }),
     });
     const data = await resp.json();
@@ -453,7 +475,10 @@ export async function detectBulkQuestionImagesWithAI(
     for (const r of rawResults as Array<{ index?: number; questionType?: string; answerKey?: string }>) {
       const idx = Number(r.index);
       if (Number.isFinite(idx) && idx > 0) {
-        resultMap.set(idx, normalizeDetectedBulkEntry(r.questionType, r.answerKey));
+        resultMap.set(
+          idx,
+          normalizeDetectedBulkEntry(r.questionType, r.answerKey, { mcqOnly: options?.mcqOnly })
+        );
       }
     }
 
@@ -487,8 +512,8 @@ export function gradeExamAttempt(
   let unattemptedCount = 0;
 
   const questionResults: QuestionResultItem[] = questions.map((q) => {
-    const pos = Number(q.positiveMarks || 4);
-    const neg = Math.abs(Number(q.negativeMarks || 0));
+    const pos = q.positiveMarks !== undefined && Number.isFinite(Number(q.positiveMarks)) ? Number(q.positiveMarks) : 4;
+    const neg = q.negativeMarks !== undefined && Number.isFinite(Number(q.negativeMarks)) ? Math.abs(Number(q.negativeMarks)) : 0;
     totalMarks += pos;
 
     const entry = answers[q.id];
@@ -612,6 +637,12 @@ export async function cloneExamIsolated(sourceExam: Exam, newTitle: string, newC
       durationMinutes: sourceExam.durationMinutes,
       totalMarks: sourceExam.totalMarks,
       passingMarks: sourceExam.passingMarks ?? 0,
+      ...(typeof sourceExam.defaultPositiveMarks === 'number'
+        ? { defaultPositiveMarks: sourceExam.defaultPositiveMarks }
+        : {}),
+      ...(typeof sourceExam.defaultNegativeMarks === 'number'
+        ? { defaultNegativeMarks: sourceExam.defaultNegativeMarks }
+        : {}),
       questionCount: srcQSnap.size,
       openingDate: now.slice(0, 10),
       startAt: sourceExam.startAt || '',
@@ -708,7 +739,7 @@ export async function importBankQuestionsIntoExam(exam: Exam, selectedQuestions:
     const batch = writeBatch(db);
 
     selectedQuestions.forEach((q, idx) => {
-      const pos = Number(q.positiveMarks || 4);
+      const pos = q.positiveMarks !== undefined && Number.isFinite(Number(q.positiveMarks)) ? Number(q.positiveMarks) : 4;
       addedMarks += pos;
       const newQRef = doc(collection(db, 'exams', exam.id, 'questions'));
       batch.set(newQRef, {

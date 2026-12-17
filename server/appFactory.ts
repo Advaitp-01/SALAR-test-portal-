@@ -791,6 +791,7 @@ CRITICAL RULES:
       }
 
       const mode = req.body?.mode === 'ANSWER_KEY_SHEET' ? 'ANSWER_KEY_SHEET' : 'QUESTION_IMAGES';
+      const mcqOnly = req.body?.mcqOnly === true;
       const ai = new GoogleGenAI({
         apiKey,
         httpOptions: {
@@ -818,8 +819,8 @@ CRITICAL RULES:
         }
         parts.push({
           text: rawText.trim()
-            ? `Extract the question number, question type, and answer key for up to ${expectedCount} questions from this answer key source:\n\n${rawText}`
-            : `Read every question number (1..${expectedCount}) and its answer key from this Answer Key Sheet image. Classify each entry cleanly into SINGLE_MCQ, MULTI_MCQ, or NUMERICAL.`,
+            ? `Extract the question number, question type, and answer key for up to ${expectedCount} questions from this answer key source${mcqOnly ? ' (ALL questions are MCQ — assign ONLY SINGLE_MCQ or MULTI_MCQ, NEVER NUMERICAL, and never confuse question numbers 1..50 with answers)' : ''}:\n\n${rawText}`
+            : `Read every question number (1..${expectedCount}) and its answer key from this Answer Key Sheet image. Classify each entry cleanly into ${mcqOnly ? 'SINGLE_MCQ or MULTI_MCQ ONLY (never NUMERICAL)' : 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL'}.`,
         });
 
         const response = await ai.models.generateContent({
@@ -828,12 +829,12 @@ CRITICAL RULES:
           config: {
             systemInstruction: `You are an Answer Key OCR Parser for IIT-JEE, MHT-CET, and NEET exams.
 For each entry in the answer key sheet:
-1. "index": 1-based question number (integer 1, 2, 3...).
+1. "index": 1-based question number (integer 1, 2, 3...). Do NOT treat the question number as the answer key.
 2. "questionType":
-   - "SINGLE_MCQ" if the answer is a single option letter (A, B, C, or D; treat 1/2/3/4 option numbers ONLY if clearly MCQ options, otherwise numbers are NUMERICAL).
+   - "SINGLE_MCQ" if the answer is a single option letter (A, B, C, or D; treat 1/2/3/4 option numbers ONLY if clearly MCQ options -> convert 1->A, 2->B, 3->C, 4->D).
    - "MULTI_MCQ" if the answer has multiple option letters (e.g. "A,C", "A, B, D", "AC", "B+D"). Normalize to uppercase comma-separated sorted letters like "A,C".
-   - "NUMERICAL" if the answer is a numerical/integer/decimal value (e.g. "42", "-3.5", "0.25", "120").
-3. "answerKey": Exact normalized key ("A", "A,C", or "42.5").`,
+   ${mcqOnly ? '- STRICT MCQ ONLY MODE: NEVER return "NUMERICAL". Every entry must be SINGLE_MCQ or MULTI_MCQ.' : '- "NUMERICAL" if the answer is a numerical/integer/decimal value (e.g. "42", "-3.5", "0.25", "120").'}
+3. "answerKey": Exact normalized key ("A", "A,C"${mcqOnly ? '' : ', or "42.5"'}).`,
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.ARRAY,
@@ -841,7 +842,10 @@ For each entry in the answer key sheet:
                 type: Type.OBJECT,
                 properties: {
                   index: { type: Type.INTEGER },
-                  questionType: { type: Type.STRING, description: 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL' },
+                  questionType: {
+                    type: Type.STRING,
+                    description: mcqOnly ? 'SINGLE_MCQ or MULTI_MCQ' : 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL',
+                  },
                   answerKey: { type: Type.STRING },
                 },
               },
@@ -851,7 +855,14 @@ For each entry in the answer key sheet:
 
         const rawJson = (response.text ?? '[]').trim();
         const parsed = JSON.parse(rawJson);
-        res.json({ results: Array.isArray(parsed) ? parsed : [] });
+        const rawList = Array.isArray(parsed) ? parsed : [];
+        const sanitized = mcqOnly
+          ? rawList.map((entry: { index?: number; questionType?: string; answerKey?: string }) => ({
+              ...entry,
+              questionType: entry.questionType === 'MULTI_MCQ' ? 'MULTI_MCQ' : 'SINGLE_MCQ',
+            }))
+          : rawList;
+        res.json({ results: sanitized });
         return;
       }
 
@@ -886,7 +897,7 @@ For each entry in the answer key sheet:
       }
 
       parts.push({
-        text: `Analyze each numbered question image (${indexHints.join(', ')}). Classify its questionType ("SINGLE_MCQ", "MULTI_MCQ", or "NUMERICAL") and detect its answerKey if printed/marked or solvable. Return one JSON object per question slot.`,
+        text: `Analyze each numbered question image (${indexHints.join(', ')}). Classify its questionType (${mcqOnly ? '"SINGLE_MCQ" or "MULTI_MCQ" ONLY' : '"SINGLE_MCQ", "MULTI_MCQ", or "NUMERICAL"'}) and detect its answerKey if printed/marked or solvable. Return one JSON object per question slot.`,
       });
 
       const response = await ai.models.generateContent({
@@ -897,12 +908,12 @@ For each entry in the answer key sheet:
 For each "Question slot #N":
 1. "index": exact integer N from the slot label.
 2. "questionType":
-   - "NUMERICAL" if it has NO A/B/C/D options, asks for a numerical/integer value, "fill in the blank", or says "Integer/Numerical Type".
+   ${mcqOnly ? '- STRICT MCQ ONLY MODE: NEVER return "NUMERICAL". Always classify as "SINGLE_MCQ" or "MULTI_MCQ".' : '- "NUMERICAL" if it has NO A/B/C/D options, asks for a numerical/integer value, "fill in the blank", or says "Integer/Numerical Type".'}
    - "MULTI_MCQ" if it says "one or more than one correct", "multiple correct", or has multiple marked answers.
    - "SINGLE_MCQ" if it is a standard single-choice A/B/C/D MCQ.
 3. "answerKey":
    - First check if an answer key, tick mark, bolded option, or "Ans:" is visible on the image.
-   - If not printed, carefully solve the PCMB question to provide the verified answer key ("A" for SINGLE_MCQ, "A,C" for MULTI_MCQ, or numeric value like "42" / "-3.5" for NUMERICAL). If genuinely unreadable or ambiguous, return "".`,
+   - If not printed, carefully solve the PCMB question to provide the verified answer key ("A" for SINGLE_MCQ, "A,C" for MULTI_MCQ${mcqOnly ? '' : ', or numeric value like "42" / "-3.5" for NUMERICAL'}). If genuinely unreadable or ambiguous, return "".`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.ARRAY,
@@ -910,7 +921,10 @@ For each "Question slot #N":
               type: Type.OBJECT,
               properties: {
                 index: { type: Type.INTEGER },
-                questionType: { type: Type.STRING, description: 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL' },
+                questionType: {
+                  type: Type.STRING,
+                  description: mcqOnly ? 'SINGLE_MCQ or MULTI_MCQ' : 'SINGLE_MCQ, MULTI_MCQ, or NUMERICAL',
+                },
                 answerKey: { type: Type.STRING },
               },
             },
@@ -920,7 +934,14 @@ For each "Question slot #N":
 
       const rawJson = (response.text ?? '[]').trim();
       const parsed = JSON.parse(rawJson);
-      res.json({ results: Array.isArray(parsed) ? parsed : [] });
+      const rawList = Array.isArray(parsed) ? parsed : [];
+      const sanitized = mcqOnly
+        ? rawList.map((entry: { index?: number; questionType?: string; answerKey?: string }) => ({
+            ...entry,
+            questionType: entry.questionType === 'MULTI_MCQ' ? 'MULTI_MCQ' : 'SINGLE_MCQ',
+          }))
+        : rawList;
+      res.json({ results: sanitized });
     } catch (err: unknown) {
       console.error('Bulk key/type detection error:', err);
       const message = err instanceof Error ? err.message : 'Bulk answer key & type detection failed.';

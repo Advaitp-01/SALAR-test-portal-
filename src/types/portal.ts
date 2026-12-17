@@ -273,8 +273,8 @@ export interface Exam {
   id: string;
   title: string;
   code: string;
-  classLevel: 'Class 11th' | 'Class 12th' | 'All Classes';
-  target: 'JEE Main' | 'JEE Advanced' | 'MHT-CET' | 'NEET' | 'PCMB Foundation';
+  classLevel: string;
+  target: string;
   subject?: string;
   examTag?: string;
   folderName?: string;
@@ -282,6 +282,8 @@ export interface Exam {
   durationMinutes: number;
   totalMarks: number;
   passingMarks?: number;
+  defaultPositiveMarks?: number;
+  defaultNegativeMarks?: number;
   questionCount?: number;
   openingDate?: string;
   startAt?: string;
