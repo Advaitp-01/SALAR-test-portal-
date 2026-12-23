@@ -364,7 +364,7 @@ export const BuyExamModal: React.FC<BuyExamModalProps> = ({
         <div className="bg-[#0032A0] text-white px-5 py-4 flex items-start justify-between gap-4 print:bg-[#0032A0]">
           <div className="min-w-0">
             <p className="text-[11px] font-mono uppercase tracking-wider text-blue-100">
-              {gateway.instituteName} · Exam Store
+              {gateway.instituteName} · No Login Required · Pay &amp; Start
             </p>
             <h2 className="font-display font-bold text-lg truncate">
               {result
