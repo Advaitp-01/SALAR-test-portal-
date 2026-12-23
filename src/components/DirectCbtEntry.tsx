@@ -12,10 +12,18 @@ import {
   Play,
   Printer,
   Shield,
+  ShoppingCart,
   UserPlus,
   X,
 } from 'lucide-react';
 import { CBTExamInterface, type DirectCandidateInfo } from './CBTExamInterface';
+import { BuyExamModal, type BuyExamUnlockedPayload } from './BuyExamModal';
+import { formatCurrencyINR } from '../lib/portalService';
+import {
+  fetchPublicPaidExams,
+  isExamPublicPaid,
+  type ExamPaymentGatewayMeta,
+} from '../lib/examStoreApi';
 import type { CbtSubmissionPolicy } from '../lib/cbtSubmissionGuard';
 import type { Exam, ExamQuestion } from '../types/portal';
 
@@ -77,6 +85,16 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
   const [hallTicketOpen, setHallTicketOpen] = useState(false);
   const [generatedRoll, setGeneratedRoll] = useState('');
   const [activeCandidate, setActiveCandidate] = useState<DirectCandidateInfo | null>(null);
+  const [buyModalOpen, setBuyModalOpen] = useState(false);
+  const [buyModalTab, setBuyModalTab] = useState<'buy' | 'unlock'>('buy');
+  const [gatewayMeta, setGatewayMeta] = useState<ExamPaymentGatewayMeta>({
+    instituteName: fallbackInstituteName,
+    upiId: '',
+    upiPayeeName: fallbackInstituteName,
+    bankDetails: '',
+    razorpayEnabled: false,
+    razorpayKeyId: '',
+  });
 
   useEffect(() => {
     let active = true;
@@ -130,10 +148,36 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
     };
   }, [codeOrId, isIdLookup, orgId, portalSlug]);
 
+  useEffect(() => {
+    if (!exam || !isExamPublicPaid(exam)) return;
+    let active = true;
+    fetchPublicPaidExams({ orgId: resolvedOrgId, slug: portalSlug }).then((res) => {
+      if (active && res.ok) setGatewayMeta(res.gateway);
+    });
+    return () => {
+      active = false;
+    };
+  }, [exam, resolvedOrgId, portalSlug]);
+
   const { pos, neg } = useMemo(() => getMarkingFromExam(exam), [exam]);
   const questionCount = questions.length > 0 ? questions.length : exam?.questionCount || 0;
   const maxMarks = exam?.totalMarks && exam.totalMarks > 0 ? exam.totalMarks : questionCount * pos;
   const instituteInitial = (instituteName.trim().charAt(0) || 'S').toUpperCase();
+  const isPaidExam = Boolean(exam && isExamPublicPaid(exam));
+
+  const handleUnlockedPaidExam = (payload: BuyExamUnlockedPayload) => {
+    setBuyModalOpen(false);
+    setExam(payload.exam);
+    if (payload.questions.length > 0) setQuestions(payload.questions);
+    setActiveCandidate({
+      uid: payload.student.uid || payload.student.id || `paid_${Date.now()}`,
+      name: payload.student.name || 'Candidate',
+      mobile: payload.student.mobile || '',
+      classLevel: payload.student.classLevel || payload.exam.classLevel || 'Class 12th',
+      collegeName: 'Direct Exam Buyer',
+      rollNumber: payload.student.rollNumber || '',
+    });
+  };
 
   const handleQuickJoinStart = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -393,7 +437,58 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
               </div>
             </div>
 
-            {/* Right Column: Quick Join Registration Card */}
+            {/* Right Column: Paid Exam Checkout OR Quick Join Registration Card */}
+            {isPaidExam ? (
+              <div className="lg:col-span-5 bg-white border border-emerald-200 rounded-xl overflow-hidden shadow-sm">
+                <div className="bg-emerald-700 text-white px-5 py-4">
+                  <h2 className="font-display font-bold text-base flex items-center gap-2">
+                    <ShoppingCart className="w-4 h-4" />
+                    Paid Examination Access
+                  </h2>
+                  <p className="text-xs text-emerald-100 mt-0.5">
+                    Pay the exam fee to unlock &amp; auto-assign this CBT immediately.
+                  </p>
+                </div>
+                <div className="p-5 space-y-4">
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex items-center justify-between">
+                    <div>
+                      <p className="text-[11px] font-mono uppercase text-emerald-800">Examination Fee</p>
+                      <p className="font-mono text-3xl font-bold text-[#0F172A] tabular-nums">
+                        {formatCurrencyINR(Number(exam.feeAmount || 0))}
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 bg-white border border-emerald-200 rounded-md text-[11px] font-mono font-bold text-emerald-700">
+                      {exam.autoAssignAfterPay !== false ? 'AUTO-ASSIGN' : 'ADMIN VERIFY'}
+                    </span>
+                  </div>
+                  {exam.storeDescription && (
+                    <p className="text-xs text-slate-600 leading-relaxed">{exam.storeDescription}</p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuyModalTab('buy');
+                      setBuyModalOpen(true);
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors"
+                  >
+                    <ShoppingCart className="w-4 h-4" />
+                    Buy Exam · {formatCurrencyINR(Number(exam.feeAmount || 0))}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuyModalTab('unlock');
+                      setBuyModalOpen(true);
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold bg-white hover:bg-slate-50 text-[#0032A0] border border-[#0032A0] rounded-lg transition-colors"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Already Paid? Unlock with Mobile &amp; UTR
+                  </button>
+                </div>
+              </div>
+            ) : (
             <div className="lg:col-span-5 bg-white border border-[#E2E8F0] rounded-xl overflow-hidden shadow-sm">
               <div className="bg-[#0032A0] text-white px-5 py-4">
                 <h2 className="font-display font-bold text-base flex items-center gap-2">
@@ -531,6 +626,7 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
                 </p>
               </form>
             </div>
+            )}
           </div>
         )}
       </main>
@@ -614,6 +710,17 @@ export const DirectCbtEntry: React.FC<DirectCbtEntryProps> = ({
           </div>
         </div>
       )}
+
+      <BuyExamModal
+        isOpen={buyModalOpen}
+        exam={exam}
+        gateway={gatewayMeta}
+        orgId={resolvedOrgId}
+        portalSlug={portalSlug}
+        initialTab={buyModalTab}
+        onClose={() => setBuyModalOpen(false)}
+        onUnlocked={handleUnlockedPaidExam}
+      />
     </div>
   );
 };

@@ -169,6 +169,9 @@ export const SettingsView: React.FC = () => {
             website: payload.website,
             logoUrl: payload.logoUrl,
             address: payload.address,
+            upiId: payload.portalConfig.upiId,
+            upiPayeeName: payload.portalConfig.upiPayeeName,
+            bankDetails: payload.portalConfig.bankDetails,
           },
           {
             adminToken: adminGateToken || undefined,

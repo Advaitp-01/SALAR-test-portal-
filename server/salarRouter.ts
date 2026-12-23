@@ -785,6 +785,14 @@ export function createSalarRouter(): express.Router {
       const tenantStore = ensureTenantStore(updated);
       if (!tenantStore.collections.settings) tenantStore.collections.settings = {};
       const existingInst = tenantStore.collections.settings.institute || {};
+      const existingPc =
+        existingInst.portalConfig && typeof existingInst.portalConfig === 'object'
+          ? (existingInst.portalConfig as Record<string, unknown>)
+          : {};
+      const nextPcPatch: Record<string, unknown> = {};
+      if (typeof b.upiId === 'string') nextPcPatch.upiId = b.upiId.trim().slice(0, 120);
+      if (typeof b.upiPayeeName === 'string') nextPcPatch.upiPayeeName = b.upiPayeeName.trim().slice(0, 120);
+      if (typeof b.bankDetails === 'string') nextPcPatch.bankDetails = b.bankDetails.trim().slice(0, 400);
       tenantStore.collections.settings.institute = applyTenantPayloadPatch(existingInst, {
         instituteName: updated.instituteName,
         email: updated.email,
@@ -792,6 +800,7 @@ export function createSalarRouter(): express.Router {
         website: updated.website,
         logoUrl: updated.logoUrl,
         address: updated.address,
+        ...(Object.keys(nextPcPatch).length > 0 ? { portalConfig: { ...existingPc, ...nextPcPatch } } : {}),
         updatedAt: updated.updatedAt,
       });
       writeTenantStore(updated.tenantId, tenantStore);
@@ -6769,11 +6778,39 @@ export function createSalarRouter(): express.Router {
       };
     });
 
-    if (typeof req.body?.instituteName === 'string' && req.body.instituteName.trim()) {
+    if (
+      (typeof req.body?.instituteName === 'string' && req.body.instituteName.trim()) ||
+      (req.body?.portalPaymentConfig && typeof req.body.portalPaymentConfig === 'object')
+    ) {
       if (!store.collections['settings']) store.collections['settings'] = {};
+      const existingInst = (store.collections['settings']['institute'] || {}) as Record<string, unknown>;
+      const existingPc =
+        existingInst.portalConfig && typeof existingInst.portalConfig === 'object'
+          ? (existingInst.portalConfig as Record<string, unknown>)
+          : {};
+      const ppc =
+        req.body?.portalPaymentConfig && typeof req.body.portalPaymentConfig === 'object'
+          ? (req.body.portalPaymentConfig as Record<string, unknown>)
+          : null;
       store.collections['settings']['institute'] = {
-        ...(store.collections['settings']['institute'] || {}),
-        instituteName: req.body.instituteName.trim(),
+        ...existingInst,
+        ...(typeof req.body?.instituteName === 'string' && req.body.instituteName.trim()
+          ? { instituteName: req.body.instituteName.trim() }
+          : {}),
+        ...(ppc
+          ? {
+              portalConfig: {
+                ...existingPc,
+                ...(typeof ppc.upiId === 'string' ? { upiId: ppc.upiId.trim().slice(0, 120) } : {}),
+                ...(typeof ppc.upiPayeeName === 'string'
+                  ? { upiPayeeName: ppc.upiPayeeName.trim().slice(0, 120) }
+                  : {}),
+                ...(typeof ppc.bankDetails === 'string'
+                  ? { bankDetails: ppc.bankDetails.trim().slice(0, 400) }
+                  : {}),
+              },
+            }
+          : {}),
       };
     }
 
@@ -6840,6 +6877,7 @@ export function createSalarRouter(): express.Router {
       .map(([id, data]) => ({ id, ...data }))
       .sort((a, b) => Number((a as { orderIndex?: number }).orderIndex ?? 0) - Number((b as { orderIndex?: number }).orderIndex ?? 0));
 
+    const isPaidExam = matchedExam.isPaid === true && getExamFeeAmount(matchedExam) > 0;
     const settingsDoc = store.collections['settings']?.['institute'] as
       | { instituteName?: string; portalConfig?: Record<string, unknown> }
       | undefined;
@@ -6861,7 +6899,8 @@ export function createSalarRouter(): express.Router {
         ...matchedExam,
         questionCount: questions.length > 0 ? questions.length : Number(matchedExam.questionCount || 0),
       },
-      questions,
+      questions: isPaidExam ? [] : questions,
+      paymentRequired: isPaidExam,
     });
   });
 
@@ -6904,6 +6943,17 @@ export function createSalarRouter(): express.Router {
     }
 
     const store = ensureTenantStore(resolved.org);
+    const requestedExamId = typeof req.body?.examId === 'string' ? req.body.examId.trim() : '';
+    if (requestedExamId && store.collections['exams']?.[requestedExamId]) {
+      const targetExamDoc = store.collections['exams'][requestedExamId];
+      if (targetExamDoc.isPaid === true && getExamFeeAmount(targetExamDoc) > 0) {
+        res.status(402).json({
+          error: 'This is a paid examination. Please complete payment to unlock and auto-assign access.',
+          paymentRequired: true,
+        });
+        return;
+      }
+    }
     if (!store.collections['students']) store.collections['students'] = {};
     const shortPrefix =
       (resolved.org.shortCode || resolved.org.instituteName || 'ORG')
@@ -7736,6 +7786,853 @@ export function createSalarRouter(): express.Router {
       examSubject: String(shared.examSubject || ''),
       attempt: mergedAttempt,
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // Public Paid Exam Storefront & Auto-Assign Checkout APIs
+  // -------------------------------------------------------------------------
+  const getExamFeeAmount = (exam: Record<string, unknown>): number => {
+    const raw = Number(exam.feeAmount ?? 0);
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw * 100) / 100 : 0;
+  };
+
+  const toPublicPaidExamCard = (id: string, exam: Record<string, unknown>, qCount: number) => ({
+    id,
+    title: String(exam.title || ''),
+    code: String(exam.code || ''),
+    classLevel: String(exam.classLevel || 'All Classes'),
+    target: String(exam.target || ''),
+    subject: String(exam.subject || 'Combined PCMB'),
+    examTag: String(exam.examTag || exam.target || ''),
+    folderName: String(exam.folderName || 'General'),
+    durationMinutes: Number(exam.durationMinutes || 60),
+    totalMarks: Number(exam.totalMarks || 0),
+    defaultPositiveMarks:
+      typeof exam.defaultPositiveMarks === 'number' && Number.isFinite(exam.defaultPositiveMarks)
+        ? exam.defaultPositiveMarks
+        : undefined,
+    defaultNegativeMarks:
+      typeof exam.defaultNegativeMarks === 'number' && Number.isFinite(exam.defaultNegativeMarks)
+        ? exam.defaultNegativeMarks
+        : undefined,
+    questionCount: qCount > 0 ? qCount : Number(exam.questionCount || 0),
+    openingDate: String(exam.openingDate || ''),
+    status: 'LIVE' as const,
+    isPaid: true,
+    feeAmount: getExamFeeAmount(exam),
+    autoAssignAfterPay: exam.autoAssignAfterPay !== false,
+    storeDescription: String(exam.storeDescription || exam.instructions || '').slice(0, 600),
+  });
+
+  const upsertPaidExamStudentAndAssign = (params: {
+    store: ReturnType<typeof ensureTenantStore>;
+    org: ReturnType<typeof readSalarDb>['organizations'][number];
+    examId: string;
+    exam: Record<string, unknown>;
+    name: string;
+    mobileDigits: string;
+    email: string;
+    classLevel: string;
+    collegeName: string;
+    studentUidHint?: string;
+    amount: number;
+    utr: string;
+    paymentMethod: 'UPI_UTR' | 'RAZORPAY';
+    autoAssign: boolean;
+    verifiedBy: string;
+    razorpayOrderId?: string;
+    razorpayPaymentId?: string;
+  }) => {
+    const { store, org, examId, exam, name, mobileDigits, email, classLevel, collegeName } = params;
+    const now = new Date().toISOString();
+    const year = new Date().getFullYear();
+    const shortPrefix =
+      (org.shortCode || org.instituteName || 'ORG')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 4) || 'ORG';
+
+    if (!store.collections['students']) store.collections['students'] = {};
+    if (!store.collections['payments']) store.collections['payments'] = {};
+    if (!store.collections['enrollments']) store.collections['enrollments'] = {};
+    if (!store.collections['examAssignments']) store.collections['examAssignments'] = {};
+
+    let studentUid = '';
+    let existingStudent: Record<string, unknown> | null = null;
+    if (params.studentUidHint && store.collections['students'][params.studentUidHint]) {
+      studentUid = params.studentUidHint;
+      existingStudent = store.collections['students'][params.studentUidHint];
+    } else {
+      for (const [sid, sdata] of Object.entries(store.collections['students'])) {
+        const m = String(sdata.mobile || '').replace(/\D/g, '');
+        const e = String(sdata.email || '').trim().toLowerCase();
+        if (
+          (mobileDigits.length >= 10 && m && m.slice(-10) === mobileDigits.slice(-10)) ||
+          (email && e && e === email.toLowerCase())
+        ) {
+          studentUid = sid;
+          existingStudent = sdata;
+          break;
+        }
+      }
+    }
+    if (!studentUid) {
+      studentUid =
+        params.studentUidHint && isValidDocId(params.studentUidHint)
+          ? params.studentUidHint
+          : `pay_${mobileDigits.slice(-10)}_${crypto.randomBytes(3).toString('hex')}`;
+    }
+
+    const assignedRoll =
+      (existingStudent?.rollNumber ? String(existingStudent.rollNumber) : '') ||
+      `${shortPrefix}-${year}-${mobileDigits.slice(-4)}`;
+
+    const studentRecord: Record<string, unknown> = {
+      ...(existingStudent || {}),
+      uid: studentUid,
+      name,
+      email: email || String(existingStudent?.email || `candidate.${mobileDigits.slice(-10)}@portal.local`),
+      mobile: mobileDigits.slice(-10),
+      whatsapp: mobileDigits.slice(-10),
+      classLevel: classLevel || String(existingStudent?.classLevel || 'Class 12th'),
+      targetExam: String(exam.target || existingStudent?.targetExam || 'GPAT'),
+      collegeName: collegeName || String(existingStudent?.collegeName || ''),
+      rollNumber: assignedRoll,
+      username: name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 16) || `stu${mobileDigits.slice(-4)}`,
+      enrollmentId: existingStudent?.enrollmentId || `ENR-${year}-${mobileDigits.slice(-4)}`,
+      batchId: existingStudent?.batchId || '',
+      batchName: collegeName || String(existingStudent?.batchName || 'Paid Exam Candidate'),
+      origin: existingStudent?.origin || 'PORTAL_SIGNUP',
+      status: existingStudent?.status || 'ACTIVE',
+      createdAt: existingStudent?.createdAt || now,
+      updatedAt: now,
+    };
+    store.collections['students'][studentUid] = studentRecord;
+
+    const paymentId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const paymentRecord: Record<string, unknown> = {
+      studentUid,
+      studentId: studentUid,
+      studentName: name,
+      studentEmail: String(studentRecord.email || ''),
+      studentMobile: mobileDigits.slice(-10),
+      itemType: 'EXAM',
+      itemId: examId,
+      itemTitle: String(exam.title || 'Paid Exam'),
+      examCode: String(exam.code || ''),
+      amount: params.amount,
+      utr: params.utr,
+      paymentMethod: params.paymentMethod,
+      autoAssigned: params.autoAssign,
+      status: params.autoAssign ? 'APPROVED' : 'PENDING',
+      submissionDate: now,
+      ...(params.autoAssign
+        ? {
+            verifiedBy: params.verifiedBy,
+            verifiedAt: now,
+          }
+        : {}),
+      ...(params.razorpayOrderId ? { razorpayOrderId: params.razorpayOrderId } : {}),
+      ...(params.razorpayPaymentId ? { razorpayPaymentId: params.razorpayPaymentId } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.collections['payments'][paymentId] = paymentRecord;
+
+    let assignmentId = '';
+    if (params.autoAssign) {
+      assignmentId = `${examId}_${studentUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+      store.collections['examAssignments'][assignmentId] = {
+        examId,
+        studentId: studentUid,
+        studentUid,
+        studentName: name,
+        assignedAt: now,
+      };
+      const enrollmentId = `enr_exam_${examId}_${studentUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+      store.collections['enrollments'][enrollmentId] = {
+        studentUid,
+        studentId: studentUid,
+        studentName: name,
+        itemType: 'EXAM',
+        itemId: examId,
+        itemTitle: String(exam.title || 'Paid Exam'),
+        paymentId,
+        status: 'ACTIVE',
+        enrolledAt: now,
+      };
+      exam.assignedCount = Number(exam.assignedCount || 0) + 1;
+      exam.updatedAt = now;
+      if (!store.collections['exams']) store.collections['exams'] = {};
+      store.collections['exams'][examId] = exam;
+    }
+
+    writeTenantStore(org.tenantId, store);
+
+    let token = '';
+    if (org.id !== 'SALAR-ORG-00001') {
+      token = signTenantSessionToken({
+        orgId: org.id,
+        tenantId: org.tenantId,
+        role: 'STUDENT',
+        uid: studentUid,
+        email: String(studentRecord.email || ''),
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      });
+    }
+
+    return {
+      student: { id: studentUid, ...studentRecord },
+      payment: { id: paymentId, ...paymentRecord },
+      assignmentId,
+      token,
+    };
+  };
+
+  const getExamPaymentGatewayMeta = (store: ReturnType<typeof ensureTenantStore>, org: ReturnType<typeof readSalarDb>['organizations'][number]) => {
+    const settingsDoc = (store.collections['settings']?.['institute'] || {}) as Record<string, unknown>;
+    const pc =
+      settingsDoc.portalConfig && typeof settingsDoc.portalConfig === 'object'
+        ? (settingsDoc.portalConfig as Record<string, unknown>)
+        : {};
+    const rzpKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const rzpSecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    return {
+      instituteName: String(settingsDoc.instituteName || org.instituteName || 'Examination Portal'),
+      upiId: String(pc.upiId || '').trim(),
+      upiPayeeName: String(pc.upiPayeeName || settingsDoc.instituteName || org.instituteName || 'Examination Portal').trim(),
+      bankDetails: String(pc.bankDetails || '').trim(),
+      razorpayEnabled: Boolean(rzpKeyId && rzpSecret),
+      razorpayKeyId: rzpKeyId && rzpSecret ? rzpKeyId : '',
+    };
+  };
+
+  const getPaidExamQuestionsForUnlock = (store: ReturnType<typeof ensureTenantStore>, examId: string) => {
+    const qCol = store.collections[`exams/${examId}/questions`] || {};
+    return Object.entries(qCol)
+      .map(([id, data]) => ({ id, ...data }))
+      .sort((a, b) => Number((a as { orderIndex?: number }).orderIndex ?? 0) - Number((b as { orderIndex?: number }).orderIndex ?? 0));
+  };
+
+  router.get('/public/exam-store/list', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const orgIdParam = typeof req.query.orgId === 'string' ? req.query.orgId : undefined;
+    const slugParam = typeof req.query.slug === 'string' ? req.query.slug : undefined;
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'Institute portal not found.', exams: [] });
+      return;
+    }
+    if (resolved.blocked) {
+      res.status(403).json({ ok: false, blocked: true, error: resolved.blockReason, exams: [] });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const examsCol = store.collections['exams'] || {};
+    const paidExams = Object.entries(examsCol)
+      .filter(([, data]) => data.status === 'LIVE' && data.isPaid === true && getExamFeeAmount(data) > 0)
+      .map(([id, data]) => {
+        const qCount = Object.keys(store.collections[`exams/${id}/questions`] || {}).length;
+        return toPublicPaidExamCard(id, data, qCount);
+      })
+      .sort((a, b) => a.title.localeCompare(b.title));
+
+    res.json({
+      ok: true,
+      orgId: resolved.org.id,
+      portalSlug: resolved.org.portalSlug,
+      gateway: getExamPaymentGatewayMeta(store, resolved.org),
+      exams: paidExams,
+    });
+  });
+
+  router.post('/public/exam-store/upi-checkout', (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Forbidden: Invalid request origin.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : undefined;
+    const slugParam = typeof req.body?.slug === 'string' ? req.body.slug : undefined;
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'Institute portal not found.' });
+      return;
+    }
+    if (resolved.blocked || resolved.readOnly) {
+      res.status(403).json({ ok: false, error: resolved.blockReason || 'Portal is in Read-Only mode.' });
+      return;
+    }
+
+    const examId = typeof req.body?.examId === 'string' ? req.body.examId.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+    const mobileDigits = (typeof req.body?.mobile === 'string' ? req.body.mobile : '').replace(/\D/g, '');
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 254) : '';
+    const classLevel = typeof req.body?.classLevel === 'string' ? req.body.classLevel.trim().slice(0, 60) : 'Class 12th';
+    const collegeName = typeof req.body?.collegeName === 'string' ? req.body.collegeName.trim().slice(0, 120) : '';
+    const studentUidHint = typeof req.body?.studentUid === 'string' ? req.body.studentUid.trim().slice(0, 128) : '';
+    const utr = typeof req.body?.utr === 'string' ? req.body.utr.trim().toUpperCase() : '';
+
+    if (!isValidDocId(examId)) {
+      res.status(400).json({ ok: false, error: 'Invalid exam identifier.' });
+      return;
+    }
+    if (name.length < 2) {
+      res.status(400).json({ ok: false, error: 'Please enter Candidate Full Name.' });
+      return;
+    }
+    if (mobileDigits.length < 10) {
+      res.status(400).json({ ok: false, error: 'Please enter a valid 10-digit Mobile Number.' });
+      return;
+    }
+    if (!/^[A-Z0-9_-]{6,40}$/.test(utr)) {
+      res.status(400).json({ ok: false, error: 'UTR / Transaction ID must be 6–40 letters or numbers.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const exam = store.collections['exams']?.[examId];
+    if (!exam || exam.status !== 'LIVE') {
+      res.status(404).json({ ok: false, error: 'This examination is not currently live.' });
+      return;
+    }
+    const feeAmount = getExamFeeAmount(exam);
+    if (exam.isPaid !== true || feeAmount <= 0) {
+      res.status(400).json({ ok: false, error: 'This examination is not configured as a paid exam.' });
+      return;
+    }
+
+    // Duplicate UTR guard (blocks reusing the same transaction ID across orders/students)
+    const existingPayments = store.collections['payments'] || {};
+    const dupUtr = Object.values(existingPayments).find(
+      (p) =>
+        String(p.utr || '').trim().toUpperCase() === utr &&
+        String(p.status || '') !== 'REJECTED'
+    );
+    if (dupUtr) {
+      res.status(409).json({
+        ok: false,
+        error: 'This UTR / Transaction ID has already been submitted. Use "Already Paid? Unlock Exam" to access your exam.',
+      });
+      return;
+    }
+
+    const autoAssign = exam.autoAssignAfterPay !== false;
+    const result = upsertPaidExamStudentAndAssign({
+      store,
+      org: resolved.org,
+      examId,
+      exam,
+      name,
+      mobileDigits,
+      email,
+      classLevel,
+      collegeName,
+      studentUidHint,
+      amount: feeAmount,
+      utr,
+      paymentMethod: 'UPI_UTR',
+      autoAssign,
+      verifiedBy: autoAssign ? 'AUTO_UTR_ASSIGN' : '',
+    });
+
+    if (result.token) {
+      setTenantCookie(req, res, resolved.org.id, 'student', result.token);
+    }
+
+    const questions = autoAssign ? getPaidExamQuestionsForUnlock(store, examId) : [];
+    res.status(201).json({
+      ok: true,
+      assigned: autoAssign,
+      status: autoAssign ? 'APPROVED' : 'PENDING',
+      token: result.token,
+      student: result.student,
+      payment: result.payment,
+      exam: {
+        id: examId,
+        ...exam,
+        questionCount: questions.length > 0 ? questions.length : Number(exam.questionCount || 0),
+      },
+      questions,
+      message: autoAssign
+        ? `Payment received (₹${feeAmount}). "${exam.title}" has been auto-assigned to you!`
+        : `Payment reference submitted (₹${feeAmount}). Admin will verify your UTR and unlock the exam shortly.`,
+    });
+  });
+
+  router.post('/public/exam-store/razorpay/order', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Forbidden: Invalid request origin.' });
+      return;
+    }
+    const rzpKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const rzpSecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!rzpKeyId || !rzpSecret) {
+      res.status(503).json({
+        ok: false,
+        error: 'Online card/UPI gateway is not configured on the server yet. Please pay using UPI QR & UTR.',
+      });
+      return;
+    }
+
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : undefined;
+    const slugParam = typeof req.body?.slug === 'string' ? req.body.slug : undefined;
+    const examId = typeof req.body?.examId === 'string' ? req.body.examId.trim() : '';
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved || resolved.blocked || resolved.readOnly) {
+      res.status(403).json({ ok: false, error: resolved?.blockReason || 'Portal unavailable.' });
+      return;
+    }
+    if (!isValidDocId(examId)) {
+      res.status(400).json({ ok: false, error: 'Invalid exam identifier.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const exam = store.collections['exams']?.[examId];
+    if (!exam || exam.status !== 'LIVE' || exam.isPaid !== true) {
+      res.status(404).json({ ok: false, error: 'Paid examination not found.' });
+      return;
+    }
+    const feeAmount = getExamFeeAmount(exam);
+    if (feeAmount <= 0) {
+      res.status(400).json({ ok: false, error: 'Exam fee is not configured.' });
+      return;
+    }
+
+    try {
+      const amountPaise = Math.round(feeAmount * 100);
+      const authHeader = Buffer.from(`${rzpKeyId}:${rzpSecret}`).toString('base64');
+      const receipt = `ex_${examId.slice(0, 12)}_${Date.now().toString(36)}`;
+      const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${authHeader}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          amount: amountPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            orgId: resolved.org.id,
+            examId,
+            examCode: String(exam.code || ''),
+          },
+        }),
+      });
+      const rzpData = (await rzpRes.json()) as { id?: string; amount?: number; currency?: string; error?: { description?: string } };
+      if (!rzpRes.ok || !rzpData.id) {
+        res.status(502).json({
+          ok: false,
+          error: rzpData.error?.description || 'Failed to initiate Razorpay order.',
+        });
+        return;
+      }
+
+      if (!store.collections['razorpayOrders']) store.collections['razorpayOrders'] = {};
+      store.collections['razorpayOrders'][rzpData.id] = {
+        orderId: rzpData.id,
+        examId,
+        amount: feeAmount,
+        amountPaise,
+        status: 'CREATED',
+        createdAt: new Date().toISOString(),
+      };
+      writeTenantStore(resolved.org.tenantId, store);
+
+      res.json({
+        ok: true,
+        keyId: rzpKeyId,
+        orderId: rzpData.id,
+        amountPaise,
+        amount: feeAmount,
+        currency: rzpData.currency || 'INR',
+        examTitle: String(exam.title || ''),
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to reach Razorpay gateway.',
+      });
+    }
+  });
+
+  router.post('/public/exam-store/razorpay/verify', (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Forbidden: Invalid request origin.' });
+      return;
+    }
+    const rzpSecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!rzpSecret) {
+      res.status(503).json({ ok: false, error: 'Razorpay secret is not configured.' });
+      return;
+    }
+
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : undefined;
+    const slugParam = typeof req.body?.slug === 'string' ? req.body.slug : undefined;
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved || resolved.blocked || resolved.readOnly) {
+      res.status(403).json({ ok: false, error: resolved?.blockReason || 'Portal unavailable.' });
+      return;
+    }
+
+    const orderId = typeof req.body?.razorpay_order_id === 'string' ? req.body.razorpay_order_id.trim() : '';
+    const paymentId = typeof req.body?.razorpay_payment_id === 'string' ? req.body.razorpay_payment_id.trim() : '';
+    const signature = typeof req.body?.razorpay_signature === 'string' ? req.body.razorpay_signature.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+    const mobileDigits = (typeof req.body?.mobile === 'string' ? req.body.mobile : '').replace(/\D/g, '');
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 254) : '';
+    const classLevel = typeof req.body?.classLevel === 'string' ? req.body.classLevel.trim().slice(0, 60) : 'Class 12th';
+    const collegeName = typeof req.body?.collegeName === 'string' ? req.body.collegeName.trim().slice(0, 120) : '';
+    const studentUidHint = typeof req.body?.studentUid === 'string' ? req.body.studentUid.trim().slice(0, 128) : '';
+
+    if (!orderId || !paymentId || !signature || name.length < 2 || mobileDigits.length < 10) {
+      res.status(400).json({ ok: false, error: 'Missing required payment verification fields.' });
+      return;
+    }
+
+    const expectedSig = crypto
+      .createHmac('sha256', rzpSecret)
+      .update(`${orderId}|${paymentId}`)
+      .digest('hex');
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      res.status(400).json({ ok: false, error: 'Payment signature verification failed.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const orderRecord = store.collections['razorpayOrders']?.[orderId];
+    if (!orderRecord) {
+      res.status(404).json({ ok: false, error: 'Order record not found.' });
+      return;
+    }
+    const examId = String(orderRecord.examId || '');
+    const exam = store.collections['exams']?.[examId];
+    if (!exam) {
+      res.status(404).json({ ok: false, error: 'Associated examination not found.' });
+      return;
+    }
+
+    orderRecord.status = 'PAID';
+    orderRecord.paymentId = paymentId;
+    orderRecord.paidAt = new Date().toISOString();
+    store.collections['razorpayOrders'][orderId] = orderRecord;
+
+    const result = upsertPaidExamStudentAndAssign({
+      store,
+      org: resolved.org,
+      examId,
+      exam,
+      name,
+      mobileDigits,
+      email,
+      classLevel,
+      collegeName,
+      studentUidHint,
+      amount: Number(orderRecord.amount || getExamFeeAmount(exam)),
+      utr: paymentId,
+      paymentMethod: 'RAZORPAY',
+      autoAssign: true,
+      verifiedBy: 'RAZORPAY_HMAC_VERIFIED',
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+    });
+
+    if (result.token) {
+      setTenantCookie(req, res, resolved.org.id, 'student', result.token);
+    }
+
+    const questions = getPaidExamQuestionsForUnlock(store, examId);
+    res.json({
+      ok: true,
+      assigned: true,
+      status: 'APPROVED',
+      token: result.token,
+      student: result.student,
+      payment: result.payment,
+      exam: {
+        id: examId,
+        ...exam,
+        questionCount: questions.length > 0 ? questions.length : Number(exam.questionCount || 0),
+      },
+      questions,
+      message: `Payment verified via Razorpay! "${exam.title}" is unlocked and assigned.`,
+    });
+  });
+
+  router.post('/public/exam-store/lookup-access', (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : undefined;
+    const slugParam = typeof req.body?.slug === 'string' ? req.body.slug : undefined;
+    const examIdParam = typeof req.body?.examId === 'string' ? req.body.examId.trim() : '';
+    const mobileDigits = (typeof req.body?.mobile === 'string' ? req.body.mobile : '').replace(/\D/g, '');
+    const utr = typeof req.body?.utr === 'string' ? req.body.utr.trim().toUpperCase() : '';
+
+    if (mobileDigits.length < 10 || utr.length < 6) {
+      res.status(400).json({ ok: false, error: 'Enter your registered 10-digit Mobile Number and UTR / Payment ID.' });
+      return;
+    }
+
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved || resolved.blocked) {
+      res.status(403).json({ ok: false, error: resolved?.blockReason || 'Portal unavailable.' });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const payments = store.collections['payments'] || {};
+    const matched = Object.entries(payments).find(([, p]) => {
+      if (p.itemType !== 'EXAM') return false;
+      if (examIdParam && String(p.itemId) !== examIdParam) return false;
+      const pMob = String(p.studentMobile || '').replace(/\D/g, '');
+      const pUtr = String(p.utr || '').trim().toUpperCase();
+      return pMob.slice(-10) === mobileDigits.slice(-10) && pUtr === utr;
+    });
+
+    if (!matched) {
+      res.status(404).json({ ok: false, error: 'No matching paid exam record found for that Mobile Number and UTR.' });
+      return;
+    }
+
+    const [paymentId, payment] = matched;
+    const targetExamId = String(payment.itemId || '');
+    const exam = store.collections['exams']?.[targetExamId];
+    const studentUid = String(payment.studentUid || '');
+    const student = store.collections['students']?.[studentUid] || {
+      uid: studentUid,
+      name: String(payment.studentName || 'Student'),
+      mobile: mobileDigits.slice(-10),
+    };
+    const isAssigned =
+      payment.status === 'APPROVED' &&
+      Object.values(store.collections['examAssignments'] || {}).some(
+        (a) => String(a.examId) === targetExamId && String(a.studentUid) === studentUid
+      );
+
+    if (!isAssigned) {
+      res.json({
+        ok: true,
+        assigned: false,
+        status: String(payment.status || 'PENDING'),
+        payment: { id: paymentId, ...payment },
+        message:
+          payment.status === 'REJECTED'
+            ? `Payment was rejected: ${payment.rejectionReason || 'Please contact institute support.'}`
+            : 'Your payment is still pending admin verification.',
+      });
+      return;
+    }
+
+    const questions = getPaidExamQuestionsForUnlock(store, targetExamId);
+    res.json({
+      ok: true,
+      assigned: true,
+      status: 'APPROVED',
+      payment: { id: paymentId, ...payment },
+      student: { id: studentUid, ...student },
+      exam: exam
+        ? {
+            id: targetExamId,
+            ...exam,
+            questionCount: questions.length > 0 ? questions.length : Number(exam.questionCount || 0),
+          }
+        : null,
+      questions,
+    });
+  });
+
+  router.get('/public/exam-store/my-purchases', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const orgIdParam = typeof req.query.orgId === 'string' ? req.query.orgId : undefined;
+    const slugParam = typeof req.query.slug === 'string' ? req.query.slug : undefined;
+    const resolved = resolveOrgForPublicCbt(orgIdParam, slugParam);
+    if (!resolved || resolved.blocked) {
+      res.json({ ok: false, assignedExamIds: [], payments: [] });
+      return;
+    }
+
+    let authedUid = '';
+    let authedEmail = '';
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    if (bearer) {
+      const tenantPayload = verifyTenantSessionToken(bearer);
+      if (tenantPayload && tenantPayload.orgId === resolved.org.id) {
+        authedUid = tenantPayload.uid;
+        authedEmail = (tenantPayload.email || '').toLowerCase();
+      } else {
+        const fbUser = await verifyFirebaseAdminIdToken(bearer);
+        if (fbUser?.uid) {
+          authedUid = fbUser.uid;
+          authedEmail = (fbUser.email || '').toLowerCase();
+        }
+      }
+    }
+
+    if (!authedUid) {
+      const cookies = parseCookies(req.headers.cookie);
+      const stuCookie = cookies[tenantCookieName(resolved.org.id, 'student')] || '';
+      const cookiePayload = stuCookie ? verifyTenantSessionToken(stuCookie) : null;
+      if (cookiePayload && cookiePayload.orgId === resolved.org.id) {
+        authedUid = cookiePayload.uid;
+        authedEmail = (cookiePayload.email || '').toLowerCase();
+      }
+    }
+
+    if (!authedUid && !authedEmail) {
+      res.json({ ok: true, assignedExamIds: [], payments: [] });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const paymentsCol = store.collections['payments'] || {};
+    const assignmentsCol = store.collections['examAssignments'] || {};
+    const studentsCol = store.collections['students'] || {};
+
+    const matchingUids = new Set<string>();
+    if (authedUid) matchingUids.add(authedUid);
+    if (authedEmail) {
+      for (const [sid, s] of Object.entries(studentsCol)) {
+        if (String(s.email || '').trim().toLowerCase() === authedEmail) {
+          matchingUids.add(sid);
+          if (s.uid) matchingUids.add(String(s.uid));
+        }
+      }
+    }
+
+    const matchedPayments = Object.entries(paymentsCol)
+      .filter(([, p]) => {
+        if (p.itemType !== 'EXAM') return false;
+        const pUid = String(p.studentUid || '');
+        const pEmail = String(p.studentEmail || '').trim().toLowerCase();
+        return matchingUids.has(pUid) || (authedEmail && pEmail === authedEmail);
+      })
+      .map(([id, p]) => ({ id, ...p }))
+      .sort((a, b) => String((b as { submissionDate?: string }).submissionDate || '').localeCompare(String((a as { submissionDate?: string }).submissionDate || '')));
+
+    const assignedExamIds = Array.from(
+      new Set(
+        Object.values(assignmentsCol)
+          .filter((a) => matchingUids.has(String(a.studentUid || '')))
+          .map((a) => String(a.examId || ''))
+          .filter(Boolean)
+      )
+    );
+
+    res.json({ ok: true, assignedExamIds, payments: matchedPayments });
+  });
+
+  router.get('/public/exam-store/admin/orders', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const orgIdParam = typeof req.query.orgId === 'string' ? req.query.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'Organization not found.', orders: [] });
+      return;
+    }
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
+      res.status(401).json({ ok: false, error: 'Admin authorization required.', orders: [] });
+      return;
+    }
+
+    const store = ensureTenantStore(resolved.org);
+    const paymentsCol = store.collections['payments'] || {};
+    const orders = Object.entries(paymentsCol)
+      .filter(([, p]) => p.itemType === 'EXAM')
+      .map(([id, p]) => ({ id, ...p }))
+      .sort((a, b) => String((b as { submissionDate?: string }).submissionDate || '').localeCompare(String((a as { submissionDate?: string }).submissionDate || '')));
+
+    res.json({ ok: true, orders });
+  });
+
+  router.post('/public/exam-store/admin/orders/action', async (req: Request, res: Response) => {
+    if (!verifyCsrfRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Forbidden.' });
+      return;
+    }
+    const orgIdParam = typeof req.body?.orgId === 'string' ? req.body.orgId : 'SALAR-ORG-00001';
+    const resolved = resolveOrgForPublicCbt(orgIdParam);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'Organization not found.' });
+      return;
+    }
+    if (!(await isCbtAdminAuthorized(req, resolved.org))) {
+      res.status(401).json({ ok: false, error: 'Admin authorization required.' });
+      return;
+    }
+
+    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+    const action = typeof req.body?.action === 'string' ? req.body.action.trim().toUpperCase() : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 400) : '';
+    const verifierEmail = typeof req.body?.verifierEmail === 'string' ? req.body.verifierEmail.trim().slice(0, 254) : 'admin@institute.local';
+
+    const store = ensureTenantStore(resolved.org);
+    const payment = store.collections['payments']?.[paymentId];
+    if (!payment || payment.itemType !== 'EXAM') {
+      res.status(404).json({ ok: false, error: 'Exam payment order not found.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const examId = String(payment.itemId || '');
+    const studentUid = String(payment.studentUid || '');
+    const assignId = `${examId}_${studentUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    const enrollId = `enr_exam_${examId}_${studentUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+
+    if (action === 'APPROVE') {
+      payment.status = 'APPROVED';
+      payment.verifiedBy = verifierEmail;
+      payment.verifiedAt = now;
+      payment.updatedAt = now;
+      delete payment.rejectionReason;
+      if (!store.collections['examAssignments']) store.collections['examAssignments'] = {};
+      store.collections['examAssignments'][assignId] = {
+        examId,
+        studentId: studentUid,
+        studentUid,
+        studentName: String(payment.studentName || 'Student'),
+        assignedAt: now,
+      };
+      if (!store.collections['enrollments']) store.collections['enrollments'] = {};
+      store.collections['enrollments'][enrollId] = {
+        studentUid,
+        studentId: studentUid,
+        studentName: String(payment.studentName || 'Student'),
+        itemType: 'EXAM',
+        itemId: examId,
+        itemTitle: String(payment.itemTitle || 'Paid Exam'),
+        paymentId,
+        status: 'ACTIVE',
+        enrolledAt: now,
+      };
+    } else if (action === 'REJECT' || action === 'REVOKE') {
+      payment.status = 'REJECTED';
+      payment.rejectionReason = reason || (action === 'REVOKE' ? 'Access revoked by administrator.' : 'UTR could not be verified.');
+      payment.verifiedBy = verifierEmail;
+      payment.verifiedAt = now;
+      payment.updatedAt = now;
+      if (store.collections['examAssignments']) delete store.collections['examAssignments'][assignId];
+      if (store.collections['enrollments']?.[enrollId]) {
+        store.collections['enrollments'][enrollId].status = 'REVOKED';
+      }
+    } else if (action === 'DELETE') {
+      delete store.collections['payments'][paymentId];
+      if (store.collections['examAssignments']) delete store.collections['examAssignments'][assignId];
+      if (store.collections['enrollments']) delete store.collections['enrollments'][enrollId];
+    } else {
+      res.status(400).json({ ok: false, error: 'Unsupported action.' });
+      return;
+    }
+
+    writeTenantStore(resolved.org.tenantId, store);
+    res.json({ ok: true, action, paymentId });
   });
 
   return router;

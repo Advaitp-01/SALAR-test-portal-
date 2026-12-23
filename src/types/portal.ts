@@ -290,6 +290,10 @@ export interface Exam {
   endAt?: string;
   status: 'LIVE' | 'DRAFT';
   isPublic?: boolean;
+  isPaid?: boolean;
+  feeAmount?: number;
+  autoAssignAfterPay?: boolean;
+  storeDescription?: string;
   webcamEnabled?: boolean;
   randomizeQuestions?: boolean;
   assignedCount?: number;
@@ -510,11 +514,14 @@ export interface PaymentRecord {
   studentId?: string;
   studentName: string;
   studentEmail?: string;
-  itemType: 'COURSE' | 'TEST_SERIES';
+  studentMobile?: string;
+  itemType: 'COURSE' | 'TEST_SERIES' | 'EXAM';
   itemId: string;
   itemTitle: string;
   amount: number;
   utr: string;
+  paymentMethod?: 'UPI_UTR' | 'RAZORPAY';
+  autoAssigned?: boolean;
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   submissionDate: string;
   verifiedBy?: string;
@@ -529,7 +536,7 @@ export interface Enrollment {
   studentUid: string;
   studentId?: string;
   studentName?: string;
-  itemType: 'COURSE' | 'TEST_SERIES';
+  itemType: 'COURSE' | 'TEST_SERIES' | 'EXAM';
   itemId: string;
   itemTitle: string;
   paymentId?: string;

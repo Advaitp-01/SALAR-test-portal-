@@ -246,6 +246,11 @@ export async function publishPublicCbtSnapshot(params: {
   instituteName: string;
   exam: Exam;
   questions?: Array<Record<string, unknown> & { id: string; questionImageUrl?: string }>;
+  portalPaymentConfig?: {
+    upiId?: string;
+    upiPayeeName?: string;
+    bankDetails?: string;
+  };
 }): Promise<void> {
   const orgId = params.orgId || 'SALAR-ORG-00001';
   const bearer = (() => {
@@ -283,6 +288,7 @@ export async function publishPublicCbtSnapshot(params: {
       instituteName: params.instituteName,
       exam: params.exam,
       questions: questionsList,
+      ...(params.portalPaymentConfig ? { portalPaymentConfig: params.portalPaymentConfig } : {}),
     }),
   });
 }
@@ -649,6 +655,12 @@ export async function cloneExamIsolated(sourceExam: Exam, newTitle: string, newC
       endAt: sourceExam.endAt || '',
       status: 'DRAFT',
       isPublic: Boolean(sourceExam.isPublic),
+      isPaid: Boolean(sourceExam.isPaid),
+      feeAmount: typeof sourceExam.feeAmount === 'number' && Number.isFinite(sourceExam.feeAmount)
+        ? Math.max(0, sourceExam.feeAmount)
+        : 0,
+      autoAssignAfterPay: sourceExam.autoAssignAfterPay !== false,
+      storeDescription: sourceExam.storeDescription || '',
       webcamEnabled: Boolean(sourceExam.webcamEnabled),
       randomizeQuestions: Boolean(sourceExam.randomizeQuestions),
       assignedCount: 0,
@@ -804,6 +816,19 @@ export async function approvePaymentTransaction(payment: PaymentRecord, verifier
     if (payment.itemType === 'COURSE') {
       batch.update(doc(db, 'courses', payment.itemId), {
         enrolledCount: increment(1),
+        updatedAt: now,
+      });
+    } else if (payment.itemType === 'EXAM') {
+      const assignId = `${payment.itemId}_${payment.studentUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+      batch.set(doc(db, 'examAssignments', assignId), {
+        examId: payment.itemId,
+        studentId: payment.studentId || payment.studentUid,
+        studentUid: payment.studentUid,
+        studentName: payment.studentName,
+        assignedAt: now,
+      });
+      batch.update(doc(db, 'exams', payment.itemId), {
+        assignedCount: increment(1),
         updatedAt: now,
       });
     }

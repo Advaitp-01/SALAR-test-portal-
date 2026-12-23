@@ -282,6 +282,10 @@ export const ExamsView: React.FC = () => {
   const [webcamEnabled, setWebcamEnabled] = useState(true);
   const [randomizeQuestions, setRandomizeQuestions] = useState(false);
   const [isPublic, setIsPublic] = useState(true);
+  const [isPaid, setIsPaid] = useState(false);
+  const [feeAmount, setFeeAmount] = useState<number>(100);
+  const [autoAssignAfterPay, setAutoAssignAfterPay] = useState(true);
+  const [storeDescription, setStoreDescription] = useState('');
   const [instructions, setInstructions] = useState('Read each question carefully. Marks: +4 correct, -1 wrong.');
   const [startAt, setStartAt] = useState('');
   const [endAt, setEndAt] = useState('');
@@ -398,12 +402,24 @@ export const ExamsView: React.FC = () => {
           orgId: tenantContext?.organizationId || 'SALAR-ORG-00001',
           instituteName: tenantContext?.instituteName || settings.instituteName,
           exam: examObj,
+          portalPaymentConfig: {
+            upiId: settings.portalConfig?.upiId || '',
+            upiPayeeName: settings.portalConfig?.upiPayeeName || settings.instituteName || '',
+            bankDetails: settings.portalConfig?.bankDetails || '',
+          },
         });
       } catch {
         // non-blocking background sync
       }
     },
-    [settings.instituteName, tenantContext?.instituteName, tenantContext?.organizationId]
+    [
+      settings.instituteName,
+      settings.portalConfig?.bankDetails,
+      settings.portalConfig?.upiId,
+      settings.portalConfig?.upiPayeeName,
+      tenantContext?.instituteName,
+      tenantContext?.organizationId,
+    ]
   );
 
   useEffect(() => {
@@ -623,6 +639,10 @@ export const ExamsView: React.FC = () => {
     setWebcamEnabled(true);
     setRandomizeQuestions(false);
     setIsPublic(true);
+    setIsPaid(false);
+    setFeeAmount(100);
+    setAutoAssignAfterPay(true);
+    setStoreDescription('');
     setInstructions('Read each question carefully. Marks: +4 correct, -1 wrong.');
     setStartAt('');
     setEndAt('');
@@ -671,6 +691,10 @@ export const ExamsView: React.FC = () => {
     setWebcamEnabled(Boolean(ex.webcamEnabled));
     setRandomizeQuestions(Boolean(ex.randomizeQuestions));
     setIsPublic(ex.isPublic !== false);
+    setIsPaid(Boolean(ex.isPaid));
+    setFeeAmount(typeof ex.feeAmount === 'number' && ex.feeAmount > 0 ? ex.feeAmount : 100);
+    setAutoAssignAfterPay(ex.autoAssignAfterPay !== false);
+    setStoreDescription(ex.storeDescription || '');
     setInstructions(ex.instructions || buildDefaultMarkingInstructions(marks.pos, marks.neg));
     setStartAt(ex.startAt || '');
     setEndAt(ex.endAt || '');
@@ -945,6 +969,10 @@ export const ExamsView: React.FC = () => {
           endAt: endAt || '',
           status: nextStatus,
           isPublic,
+          isPaid,
+          feeAmount: isPaid ? Math.max(0, Number(feeAmount) || 0) : 0,
+          autoAssignAfterPay: isPaid ? autoAssignAfterPay : false,
+          storeDescription: isPaid ? storeDescription.trim().slice(0, 600) : '',
           webcamEnabled,
           randomizeQuestions,
           assignedBatchIds: folderAssignedBatches,
@@ -1006,6 +1034,10 @@ export const ExamsView: React.FC = () => {
         endAt: endAt || '',
         status: initialStatus,
         isPublic,
+        isPaid,
+        feeAmount: isPaid ? Math.max(0, Number(feeAmount) || 0) : 0,
+        autoAssignAfterPay: isPaid ? autoAssignAfterPay : false,
+        storeDescription: isPaid ? storeDescription.trim().slice(0, 600) : '',
         webcamEnabled,
         randomizeQuestions,
         assignedCount,
@@ -2023,6 +2055,18 @@ export const ExamsView: React.FC = () => {
                               Randomized
                             </span>
                           )}
+                          {ex.isPaid && Number(ex.feeAmount || 0) > 0 && (
+                            <span
+                              className="px-1.5 py-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded text-[10px] font-bold"
+                              title={
+                                ex.autoAssignAfterPay !== false
+                                  ? 'Sold on Home Screen · Auto-assigned after payment'
+                                  : 'Sold on Home Screen · Manual verification'
+                              }
+                            >
+                              ₹{Number(ex.feeAmount)} Paid{ex.autoAssignAfterPay !== false ? ' · Auto-Assign' : ''}
+                            </span>
+                          )}
                         </div>
                         <h3 className="font-display font-bold text-sm sm:text-base text-[#0F172A] truncate">
                           {ex.title}
@@ -2585,6 +2629,95 @@ export const ExamsView: React.FC = () => {
                         className="w-24 px-2 py-1 text-xs font-mono border border-[#E2E8F0] rounded bg-slate-50 text-[#0032A0] font-semibold"
                       />
                     </div>
+                  </div>
+
+                  {/* Row 4b: Paid Exam & Home Screen Store */}
+                  <div className={`border rounded-xl p-4 space-y-3 transition-colors ${isPaid ? 'bg-emerald-50/50 border-emerald-200' : 'bg-slate-50/60 border-[#E2E8F0]'}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isPaid}
+                          onClick={() => setIsPaid((v) => !v)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors ${
+                            isPaid ? 'bg-emerald-600' : 'bg-slate-300'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                              isPaid ? 'translate-x-4.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                        <div>
+                          <span className="text-xs font-bold text-[#0F172A] block">
+                            Sell on Home Screen (Paid Exam)
+                          </span>
+                          <span className="text-[11px] text-slate-500 block">
+                            Show a Buy Exam button on the home screen and student portal
+                          </span>
+                        </div>
+                      </label>
+                      {isPaid && (
+                        <span className="px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-mono font-bold">
+                          ₹{Math.max(0, Number(feeAmount) || 0)}
+                        </span>
+                      )}
+                    </div>
+
+                    {isPaid && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Exam Fee (₹ INR) *
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100000}
+                            value={feeAmount}
+                            onChange={(e) => setFeeAmount(Number(e.target.value))}
+                            placeholder="e.g. 100"
+                            className="w-full px-3 py-2 text-sm border border-emerald-200 bg-white rounded-lg font-mono font-bold text-[#0F172A] focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        <div className="sm:col-span-2 flex items-end">
+                          <label className="inline-flex items-start gap-2.5 cursor-pointer select-none p-2.5 rounded-lg bg-white border border-emerald-200 w-full">
+                            <input
+                              type="checkbox"
+                              checked={autoAssignAfterPay}
+                              onChange={(e) => setAutoAssignAfterPay(e.target.checked)}
+                              className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                            />
+                            <span className="text-xs leading-snug">
+                              <strong className="text-[#0F172A] block">Auto-Assign Immediately After Payment</strong>
+                              <span className="text-[11px] text-slate-500">
+                                Students get instant CBT access as soon as they submit payment (uncheck for manual admin UTR verification).
+                              </span>
+                            </span>
+                          </label>
+                        </div>
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Short Store Description (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={600}
+                            value={storeDescription}
+                            onChange={(e) => setStoreDescription(e.target.value)}
+                            placeholder="e.g. Full-length GPAT mock test with instant rank & CBT scorecard"
+                            className="w-full px-3 py-2 text-xs border border-emerald-200 bg-white rounded-lg focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        {!settings.portalConfig?.upiId?.trim() && (
+                          <p className="sm:col-span-3 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                            Tip: Add your institute UPI ID in Settings &rarr; Branding &amp; Payment Info so students can scan &amp; pay directly with Google Pay / PhonePe / Paytm.
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Row 5: Bank selection if Import mode */}

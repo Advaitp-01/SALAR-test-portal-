@@ -15,9 +15,12 @@ import {
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { db } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
+import { formatCurrencyINR } from '../../lib/portalService';
+import { fetchMyExamPurchases, isExamPublicPaid } from '../../lib/examStoreApi';
 import type {
   Enrollment,
   Exam,
+  ExamAssignment,
   ExamAttempt,
   PortalNotification,
   StudentModule,
@@ -30,10 +33,12 @@ interface StudentDashboardViewProps {
 }
 
 export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({ onNavigate, onLaunchExam }) => {
-  const { firebaseUser, studentProfile } = useAuth();
+  const { firebaseUser, studentProfile, tenantContext } = useAuth();
   const [liveExams, setLiveExams] = useState<Exam[]>([]);
   const [attempts, setAttempts] = useState<ExamAttempt[]>([]);
   const [enrollments, setEnrollments] = useState<Enrollment[]>([]);
+  const [assignments, setAssignments] = useState<ExamAssignment[]>([]);
+  const [serverAssignedIds, setServerAssignedIds] = useState<Set<string>>(new Set());
   const [notifications, setNotifications] = useState<PortalNotification[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
 
@@ -92,14 +97,43 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({ onNa
       () => {}
     );
 
+    const u6 = onSnapshot(
+      query(collection(db, 'examAssignments'), where('studentUid', '==', firebaseUser.uid)),
+      (snap) => setAssignments(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAssignment, 'id'>) }))),
+      () => {}
+    );
+
+    firebaseUser
+      .getIdToken()
+      .catch(() => undefined)
+      .then((idToken) =>
+        fetchMyExamPurchases({
+          orgId: tenantContext?.organizationId || 'SALAR-ORG-00001',
+          slug: tenantContext?.portalSlug,
+          bearerToken: idToken,
+        })
+      )
+      .then((res) => {
+        if (res.ok) setServerAssignedIds(new Set(res.assignedExamIds));
+      })
+      .catch(() => {});
+
     return () => {
       u1();
       u2();
       u3();
       u4();
       u5();
+      u6();
     };
-  }, [firebaseUser, studentProfile?.batchId, studentProfile?.classLevel]);
+  }, [firebaseUser, studentProfile?.batchId, studentProfile?.classLevel, tenantContext?.organizationId, tenantContext?.portalSlug]);
+
+  const unlockedExamIds = useMemo(() => {
+    const ids = new Set(assignments.map((a) => a.examId));
+    serverAssignedIds.forEach((id) => ids.add(id));
+    enrollments.filter((e) => e.itemType === 'EXAM' && e.status === 'ACTIVE').forEach((e) => ids.add(e.itemId));
+    return ids;
+  }, [assignments, serverAssignedIds, enrollments]);
 
   const completedAttempts = useMemo(
     () =>
@@ -240,6 +274,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({ onNa
             <div className="space-y-3">
               {liveExams.slice(0, 4).map((ex) => {
                 const att = attempts.find((a) => a.examId === ex.id);
+                const needsPurchase = isExamPublicPaid(ex) && !unlockedExamIds.has(ex.id);
                 return (
                   <div
                     key={ex.id}
@@ -248,6 +283,11 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({ onNa
                     <div className="min-w-0">
                       <p className="text-[11px] font-mono text-[#0032A0] font-semibold">
                         {ex.code} · {ex.classLevel}
+                        {isExamPublicPaid(ex) && (
+                          <span className="ml-2 text-emerald-700 font-bold">
+                            {needsPurchase ? formatCurrencyINR(Number(ex.feeAmount || 0)) : 'PURCHASED'}
+                          </span>
+                        )}
                       </p>
                       <p className="text-sm font-bold text-[#0F172A] truncate">{ex.title}</p>
                       <p className="text-[11px] font-mono text-slate-500 flex items-center gap-2 mt-0.5">
@@ -257,10 +297,16 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({ onNa
                     </div>
                     <button
                       type="button"
-                      onClick={() => onLaunchExam(ex)}
-                      className="px-3.5 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg shrink-0"
+                      onClick={() => (needsPurchase ? onNavigate('exams') : onLaunchExam(ex))}
+                      className={`px-3.5 py-2 text-xs font-semibold text-white rounded-lg shrink-0 ${
+                        needsPurchase
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-[#0032A0] hover:bg-[#00257a]'
+                      }`}
                     >
-                      {att?.status === 'SUBMITTED' || att?.status === 'EVALUATED'
+                      {needsPurchase
+                        ? `Buy · ${formatCurrencyINR(Number(ex.feeAmount || 0))}`
+                        : att?.status === 'SUBMITTED' || att?.status === 'EVALUATED'
                         ? 'Scorecard'
                         : att?.status === 'IN_PROGRESS'
                         ? 'Resume'

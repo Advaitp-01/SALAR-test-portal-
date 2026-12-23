@@ -27,7 +27,15 @@ import {
   GURUKUL_TEST_SERIES_CATALOG,
 } from '../lib/gurukulData';
 import { formatCurrencyINR, GENERATED_ASSETS } from '../lib/portalService';
-import type { Course, FrontendCustomizationConfig, TestSeries } from '../types/portal';
+import {
+  fetchPublicPaidExams,
+  type ExamPaymentGatewayMeta,
+  type PublicPaidExamCard,
+} from '../lib/examStoreApi';
+import { BuyExamModal, type BuyExamUnlockedPayload } from './BuyExamModal';
+import { CBTExamInterface, type DirectCandidateInfo } from './CBTExamInterface';
+import type { Course, Exam, ExamQuestion, FrontendCustomizationConfig, TestSeries } from '../types/portal';
+import { KeyRound, ShoppingCart, Sparkles } from 'lucide-react';
 
 interface PublicPortalProps {
   onOpenAdminGate: () => void;
@@ -142,6 +150,113 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
       ? []
       : GURUKUL_TEST_SERIES_CATALOG.map((ts, idx) => ({ id: `gurukul-series-${idx}`, ...ts }));
 
+  // Public Paid Exams Storefront
+  const [storePaidExams, setStorePaidExams] = useState<PublicPaidExamCard[]>([]);
+  const [fsPaidExams, setFsPaidExams] = useState<Exam[]>([]);
+  const [gatewayMeta, setGatewayMeta] = useState<ExamPaymentGatewayMeta>({
+    instituteName: displayInstituteName,
+    upiId: settings.portalConfig?.upiId || '',
+    upiPayeeName: settings.portalConfig?.upiPayeeName || displayInstituteName,
+    bankDetails: settings.portalConfig?.bankDetails || '',
+    razorpayEnabled: false,
+    razorpayKeyId: '',
+  });
+  const [buyModalExam, setBuyModalExam] = useState<PublicPaidExamCard | Exam | null>(null);
+  const [buyModalTab, setBuyModalTab] = useState<'buy' | 'unlock'>('buy');
+  const [buyModalOpen, setBuyModalOpen] = useState(false);
+  const [unlockedCbt, setUnlockedCbt] = useState<{
+    exam: Exam;
+    questions: ExamQuestion[];
+    candidate: DirectCandidateInfo;
+  } | null>(null);
+
+  const effectiveOrgId = tenantOrgId || tenantContext?.organizationId || 'SALAR-ORG-00001';
+
+  useEffect(() => {
+    let active = true;
+    fetchPublicPaidExams({ orgId: effectiveOrgId, slug: tenantContext?.portalSlug }).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setStorePaidExams(res.exams);
+        setGatewayMeta({
+          ...res.gateway,
+          upiId: res.gateway.upiId || settings.portalConfig?.upiId || '',
+          upiPayeeName: res.gateway.upiPayeeName || settings.portalConfig?.upiPayeeName || displayInstituteName,
+          bankDetails: res.gateway.bankDetails || settings.portalConfig?.bankDetails || '',
+          instituteName: res.gateway.instituteName || displayInstituteName,
+        });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [effectiveOrgId, tenantContext?.portalSlug, settings.portalConfig?.upiId, settings.portalConfig?.upiPayeeName, settings.portalConfig?.bankDetails, displayInstituteName]);
+
+  useEffect(() => {
+    const unsubPaid = onSnapshot(
+      query(collection(db, 'exams'), where('status', '==', 'LIVE'), where('isPaid', '==', true)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) }))
+          .filter((ex) => Number(ex.feeAmount || 0) > 0);
+        setFsPaidExams(list);
+      },
+      () => setFsPaidExams([])
+    );
+    return () => unsubPaid();
+  }, []);
+
+  const displayedPaidExams = useMemo(() => {
+    const map = new Map<string, PublicPaidExamCard>();
+    fsPaidExams.forEach((ex) => {
+      map.set(ex.id, {
+        id: ex.id,
+        title: ex.title,
+        code: ex.code,
+        classLevel: ex.classLevel,
+        target: ex.target,
+        subject: ex.subject || 'Combined PCMB',
+        examTag: ex.examTag,
+        folderName: ex.folderName,
+        durationMinutes: ex.durationMinutes,
+        totalMarks: ex.totalMarks,
+        questionCount: ex.questionCount || 0,
+        feeAmount: Number(ex.feeAmount || 0),
+        autoAssignAfterPay: ex.autoAssignAfterPay !== false,
+        storeDescription: ex.storeDescription,
+        status: 'LIVE',
+        isPaid: true,
+        webcamEnabled: ex.webcamEnabled,
+        randomizeQuestions: ex.randomizeQuestions,
+        instructions: ex.instructions,
+      });
+    });
+    storePaidExams.forEach((ex) => map.set(ex.id, ex));
+    return Array.from(map.values()).sort((a, b) => a.title.localeCompare(b.title));
+  }, [storePaidExams, fsPaidExams]);
+
+  const handleOpenBuyExam = (examItem: PublicPaidExamCard | Exam | null, tab: 'buy' | 'unlock' = 'buy') => {
+    setBuyModalExam(examItem);
+    setBuyModalTab(tab);
+    setBuyModalOpen(true);
+  };
+
+  const handleExamUnlocked = (payload: BuyExamUnlockedPayload) => {
+    setBuyModalOpen(false);
+    setUnlockedCbt({
+      exam: payload.exam,
+      questions: payload.questions,
+      candidate: {
+        uid: payload.student.uid || payload.student.id || `paid_${Date.now()}`,
+        name: payload.student.name || 'Candidate',
+        mobile: payload.student.mobile || '',
+        classLevel: payload.student.classLevel || payload.exam.classLevel || 'Class 12th',
+        collegeName: 'Direct Exam Buyer',
+        rollNumber: payload.student.rollNumber || '',
+      },
+    });
+  };
+
   const trialDaysLeft = useMemo(() => {
     if (!tenantContext?.isTrial) return 0;
     if (typeof tenantContext.trialDaysRemaining === 'number') return tenantContext.trialDaysRemaining;
@@ -204,6 +319,19 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
 
   const whatsappDigits = (settings.whatsapp || settings.phone || '').replace(/\D/g, '');
   const vis = fe.sectionVisibility;
+
+  if (unlockedCbt) {
+    return (
+      <CBTExamInterface
+        exam={unlockedCbt.exam}
+        initialQuestions={unlockedCbt.questions}
+        directCandidate={unlockedCbt.candidate}
+        orgId={effectiveOrgId}
+        instituteName={displayInstituteName}
+        onExit={() => setUnlockedCbt(null)}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-white text-[#0F172A] flex flex-col">
@@ -280,6 +408,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             <a href="#portal-auth" className="hover:text-[#0032A0] transition-colors whitespace-nowrap shrink-0">
               Student Portal
             </a>
+            {displayedPaidExams.length > 0 && (
+              <a href="#paid-exams" className="hover:text-emerald-700 text-emerald-700 font-semibold transition-colors whitespace-nowrap shrink-0">
+                Buy Exams
+              </a>
+            )}
             {vis.showSubjects && fe.subjects.length > 0 && (
               <a href="#subjects" className="hover:text-[#0032A0] transition-colors whitespace-nowrap shrink-0">
                 Subjects
@@ -637,6 +770,85 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             </div>
           </div>
         </section>
+
+        {/* Paid Exams Storefront — Buy & Start Instantly */}
+        {displayedPaidExams.length > 0 && (
+          <section id="paid-exams" className="max-w-7xl mx-auto px-4 sm:px-6 py-12 border-b border-[#E2E8F0]">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+              <div>
+                <p className="text-xs font-mono text-emerald-700 font-bold uppercase tracking-wider mb-1 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Instant Access Online Exams
+                </p>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#0F172A]">
+                  Buy Exam &amp; Start Instantly
+                </h2>
+                <p className="text-sm text-slate-600 mt-1 max-w-2xl">
+                  Pay the exam fee securely via UPI QR or online payment. Eligible exams are auto-assigned to you right after payment.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleOpenBuyExam(displayedPaidExams[0], 'unlock')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-[#0032A0] text-[#0032A0] bg-white hover:bg-blue-50 rounded-lg shrink-0"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Already Paid? Unlock Exam
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {displayedPaidExams.map((ex) => (
+                <div
+                  key={ex.id}
+                  className="bg-white border border-emerald-200 rounded-xl overflow-hidden flex flex-col justify-between shadow-xs hover:shadow-md transition-shadow"
+                >
+                  <div className="p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="font-bold text-[#0032A0]">{ex.code}</span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
+                        {ex.autoAssignAfterPay ? 'AUTO-ASSIGN' : 'PAID EXAM'}
+                      </span>
+                    </div>
+                    <div>
+                      <h3 className="font-display font-bold text-lg text-[#0F172A] leading-snug">{ex.title}</h3>
+                      <p className="text-xs font-mono text-slate-500 mt-1">
+                        {ex.classLevel} · {ex.examTag || ex.target} · {ex.subject}
+                      </p>
+                    </div>
+                    {ex.storeDescription && (
+                      <p className="text-xs text-slate-600 leading-relaxed line-clamp-2">{ex.storeDescription}</p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600 pt-1">
+                      <span className="inline-flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5 text-slate-400" />
+                        {ex.durationMinutes} min
+                      </span>
+                      <span>{ex.questionCount} Qs</span>
+                      {ex.totalMarks > 0 && <span>{ex.totalMarks} Marks</span>}
+                    </div>
+                  </div>
+                  <div className="px-5 py-3.5 bg-emerald-50/60 border-t border-emerald-100 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-[10px] font-mono uppercase text-slate-500">Exam Fee</p>
+                      <p className="font-mono font-bold text-xl text-[#0F172A] tabular-nums leading-none">
+                        {formatCurrencyINR(ex.feeAmount)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenBuyExam(ex, 'buy')}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <ShoppingCart className="w-3.5 h-3.5" />
+                      Buy Exam · {formatCurrencyINR(ex.feeAmount)}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* Subjects Taught (PCMB: Physics, Chemistry, Mathematics, Biology) */}
         {vis.showSubjects && fe.subjects.length > 0 && (
@@ -1082,6 +1294,17 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
           </div>
         </footer>
       )}
+
+      <BuyExamModal
+        isOpen={buyModalOpen}
+        exam={buyModalExam}
+        gateway={gatewayMeta}
+        orgId={effectiveOrgId}
+        portalSlug={tenantContext?.portalSlug}
+        initialTab={buyModalTab}
+        onClose={() => setBuyModalOpen(false)}
+        onUnlocked={handleExamUnlocked}
+      />
     </div>
   );
 };

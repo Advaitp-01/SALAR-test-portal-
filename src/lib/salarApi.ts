@@ -283,6 +283,9 @@ export const salarApi = {
       website?: string;
       logoUrl?: string;
       address?: string;
+      upiId?: string;
+      upiPayeeName?: string;
+      bankDetails?: string;
     },
     authOpts?: { adminToken?: string; firebaseIdToken?: string }
   ) => {

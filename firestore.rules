@@ -221,7 +221,8 @@ service cloud.firestore {
           'title', 'code', 'classLevel', 'target', 'subject', 'examTag', 'folderName', 'examType',
           'durationMinutes', 'totalMarks', 'passingMarks', 'defaultPositiveMarks', 'defaultNegativeMarks',
           'questionCount', 'openingDate', 'startAt', 'endAt',
-          'status', 'isPublic', 'webcamEnabled', 'randomizeQuestions', 'assignedCount', 'assignedBatchIds',
+          'status', 'isPublic', 'isPaid', 'feeAmount', 'autoAssignAfterPay', 'storeDescription',
+          'webcamEnabled', 'randomizeQuestions', 'assignedCount', 'assignedBatchIds',
           'pdfUrl', 'answerKeyNotes', 'instructions', 'createdAt', 'updatedAt'
         ])
         && isNonEmptyStr(data.title, 200)
@@ -243,6 +244,10 @@ service cloud.firestore {
         && (!('startAt' in data) || isStr(data.startAt, 64))
         && (!('endAt' in data) || isStr(data.endAt, 64))
         && (!('isPublic' in data) || data.isPublic is bool)
+        && (!('isPaid' in data) || data.isPaid is bool)
+        && (!('feeAmount' in data) || (data.feeAmount is number && data.feeAmount >= 0 && data.feeAmount <= 100000))
+        && (!('autoAssignAfterPay' in data) || data.autoAssignAfterPay is bool)
+        && (!('storeDescription' in data) || isStr(data.storeDescription, 600))
         && (!('webcamEnabled' in data) || data.webcamEnabled is bool)
         && (!('randomizeQuestions' in data) || data.randomizeQuestions is bool)
         && (!('assignedCount' in data) || data.assignedCount is number)
@@ -453,13 +458,13 @@ service cloud.firestore {
     function isValidPayment(data) {
       return data.keys().hasAll(['studentUid', 'studentName', 'itemType', 'itemId', 'itemTitle', 'amount', 'utr', 'status', 'submissionDate'])
         && data.keys().hasOnly([
-          'studentUid', 'studentId', 'studentName', 'studentEmail', 'itemType',
-          'itemId', 'itemTitle', 'amount', 'utr', 'status', 'submissionDate',
+          'studentUid', 'studentId', 'studentName', 'studentEmail', 'studentMobile', 'itemType',
+          'itemId', 'itemTitle', 'amount', 'utr', 'paymentMethod', 'autoAssigned', 'status', 'submissionDate',
           'verifiedBy', 'verifiedAt', 'rejectionReason', 'createdAt', 'updatedAt'
         ])
         && isNonEmptyStr(data.studentUid, 128)
         && isNonEmptyStr(data.studentName, 120)
-        && data.itemType in ['COURSE', 'TEST_SERIES']
+        && data.itemType in ['COURSE', 'TEST_SERIES', 'EXAM']
         && isValidId(data.itemId)
         && isNonEmptyStr(data.itemTitle, 200)
         && data.amount is number && data.amount >= 0
@@ -468,6 +473,9 @@ service cloud.firestore {
         && isNonEmptyStr(data.submissionDate, 64)
         && (!('studentId' in data) || isStr(data.studentId, 128))
         && (!('studentEmail' in data) || isStr(data.studentEmail, 254))
+        && (!('studentMobile' in data) || isStr(data.studentMobile, 30))
+        && (!('paymentMethod' in data) || data.paymentMethod in ['UPI_UTR', 'RAZORPAY'])
+        && (!('autoAssigned' in data) || data.autoAssigned is bool)
         && (!('verifiedBy' in data) || isStr(data.verifiedBy, 254))
         && (!('verifiedAt' in data) || isStr(data.verifiedAt, 64))
         && (!('rejectionReason' in data) || isStr(data.rejectionReason, 400))
@@ -482,7 +490,7 @@ service cloud.firestore {
           'itemTitle', 'paymentId', 'status', 'enrolledAt'
         ])
         && isNonEmptyStr(data.studentUid, 128)
-        && data.itemType in ['COURSE', 'TEST_SERIES']
+        && data.itemType in ['COURSE', 'TEST_SERIES', 'EXAM']
         && isValidId(data.itemId)
         && isNonEmptyStr(data.itemTitle, 200)
         && data.status in ['ACTIVE', 'REVOKED']
@@ -573,10 +581,10 @@ service cloud.firestore {
       allow delete: if isValidId(questionId) && isAdmin();
     }
 
-    // Exams (Isolated examination headers)
+    // Exams (Isolated examination headers; LIVE paid exam headers are browsable on the home screen storefront)
     match /exams/{examId} {
-      allow get: if isValidId(examId) && (isAdmin() || (isSignedIn() && existing().status == 'LIVE'));
-      allow list: if isPrimaryAdmin() || (isSignedIn() && resource.data.status == 'LIVE');
+      allow get: if isValidId(examId) && (isAdmin() || (isSignedIn() && existing().status == 'LIVE') || (existing().status == 'LIVE' && existing().isPaid == true));
+      allow list: if isPrimaryAdmin() || (isSignedIn() && resource.data.status == 'LIVE') || (resource.data.status == 'LIVE' && resource.data.isPaid == true);
       allow create, update: if isValidId(examId) && isAdmin() && isValidExam(incoming());
       allow delete: if isValidId(examId) && isAdmin();
 
@@ -748,8 +756,8 @@ service cloud.firestore {
       }
 
       match /exams/{examId} {
-        allow get: if isValidId(tenantId) && isValidId(examId) && (isAdmin() || (isSignedIn() && existing().status == 'LIVE'));
-        allow list: if isValidId(tenantId) && (isPrimaryAdmin() || (isSignedIn() && resource.data.status == 'LIVE'));
+        allow get: if isValidId(tenantId) && isValidId(examId) && (isAdmin() || (isSignedIn() && existing().status == 'LIVE') || (existing().status == 'LIVE' && existing().isPaid == true));
+        allow list: if isValidId(tenantId) && (isPrimaryAdmin() || (isSignedIn() && resource.data.status == 'LIVE') || (resource.data.status == 'LIVE' && resource.data.isPaid == true));
         allow create, update: if isValidId(tenantId) && isValidId(examId) && isAdmin() && isValidExam(incoming());
         allow delete: if isValidId(tenantId) && isValidId(examId) && isAdmin();
 
