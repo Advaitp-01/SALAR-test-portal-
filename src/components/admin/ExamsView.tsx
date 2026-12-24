@@ -2101,6 +2101,18 @@ export const ExamsView: React.FC = () => {
                         </button>
                         <button
                           type="button"
+                          onClick={() => openEditExamModal(ex, 'info')}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg border ${
+                            ex.isPaid && Number(ex.feeAmount || 0) > 0
+                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                              : 'bg-white border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                          }`}
+                          title="Sell this exam on the home screen (no login required for students)"
+                        >
+                          {ex.isPaid && Number(ex.feeAmount || 0) > 0 ? `₹${Number(ex.feeAmount)} Paid` : '₹ Sell'}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setCbtTestExam(ex)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg"
                         >

@@ -408,11 +408,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             <a href="#portal-auth" className="hover:text-[#0032A0] transition-colors whitespace-nowrap shrink-0">
               Student Portal
             </a>
-            {displayedPaidExams.length > 0 && (
-              <a href="#paid-exams" className="hover:text-emerald-700 text-emerald-700 font-semibold transition-colors whitespace-nowrap shrink-0">
-                Buy Exams
-              </a>
-            )}
+            <a href="#paid-exams" className="hover:text-emerald-700 text-emerald-700 font-semibold transition-colors whitespace-nowrap shrink-0">
+              Buy Exams
+            </a>
             {vis.showSubjects && fe.subjects.length > 0 && (
               <a href="#subjects" className="hover:text-[#0032A0] transition-colors whitespace-nowrap shrink-0">
                 Subjects
@@ -813,32 +811,52 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
           </div>
         </section>
 
-        {/* Paid Exams Storefront — Buy & Start Instantly */}
-        {displayedPaidExams.length > 0 && (
-          <section id="paid-exams" className="max-w-7xl mx-auto px-4 sm:px-6 py-12 border-b border-[#E2E8F0]">
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
-              <div>
-                <p className="text-xs font-mono text-emerald-700 font-bold uppercase tracking-wider mb-1 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  No Login Required · Pay &amp; Take Exam
+        {/* Paid Exams Storefront — Buy & Start Instantly (No Login Required) */}
+        <section id="paid-exams" className="max-w-7xl mx-auto px-4 sm:px-6 py-12 border-b border-[#E2E8F0]">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+            <div>
+              <p className="text-xs font-mono text-emerald-700 font-bold uppercase tracking-wider mb-1 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5" />
+                No Login Required · Pay &amp; Take Exam
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#0F172A]">
+                Buy Exam &amp; Start Instantly
+              </h2>
+              <p className="text-sm text-slate-600 mt-1 max-w-2xl">
+                Anyone can join directly — no account or password needed. Pay the exam fee via UPI QR or online payment and start your CBT immediately.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenBuyExam(displayedPaidExams[0] || null, 'unlock')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-[#0032A0] text-[#0032A0] bg-white hover:bg-blue-50 rounded-lg shrink-0"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Already Paid? Unlock Exam
+            </button>
+          </div>
+
+          {displayedPaidExams.length === 0 ? (
+            <div className="bg-emerald-50/50 border border-dashed border-emerald-300 rounded-xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1 max-w-2xl">
+                <p className="font-display font-bold text-base text-[#0F172A]">
+                  No paid exams are published on the home screen yet.
                 </p>
-                <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#0F172A]">
-                  Buy Exam &amp; Start Instantly
-                </h2>
-                <p className="text-sm text-slate-600 mt-1 max-w-2xl">
-                  Anyone can join directly — no account or password needed. Pay the exam fee via UPI QR or online payment and start your CBT immediately.
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  To sell an exam like <strong>G-PAT</strong> directly here (no student login needed), open{' '}
+                  <strong>Admin Console &rarr; Exams</strong>, click <strong>₹ Sell</strong> (or Edit) on your exam, set the fee (e.g. ₹100), and keep <strong>Auto-Assign</strong> turned on.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => handleOpenBuyExam(displayedPaidExams[0], 'unlock')}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border border-[#0032A0] text-[#0032A0] bg-white hover:bg-blue-50 rounded-lg shrink-0"
+                onClick={onOpenAdminGate}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg whitespace-nowrap shrink-0"
               >
-                <KeyRound className="w-3.5 h-3.5" />
-                Already Paid? Unlock Exam
+                <Lock className="w-3.5 h-3.5" />
+                Open Admin Console
               </button>
             </div>
-
+          ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {displayedPaidExams.map((ex) => (
                 <div
@@ -889,8 +907,8 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 </div>
               ))}
             </div>
-          </section>
-        )}
+          )}
+        </section>
 
         {/* Subjects Taught (PCMB: Physics, Chemistry, Mathematics, Biology) */}
         {vis.showSubjects && fe.subjects.length > 0 && (

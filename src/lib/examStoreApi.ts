@@ -130,7 +130,7 @@ export async function submitUpiExamCheckout(payload: {
   const res = await fetch('/api/public/exam-store/upi-checkout', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
     body: JSON.stringify(payload),
   });
   const data = await parseJsonSafe<ExamCheckoutResult>(res);
@@ -162,7 +162,7 @@ export async function createRazorpayExamOrder(payload: {
   const res = await fetch('/api/public/exam-store/razorpay/order', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
     body: JSON.stringify(payload),
   });
   const data = await parseJsonSafe<{
@@ -197,7 +197,7 @@ export async function verifyRazorpayExamPayment(payload: {
   const res = await fetch('/api/public/exam-store/razorpay/verify', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
     body: JSON.stringify(payload),
   });
   const data = await parseJsonSafe<ExamCheckoutResult>(res);
@@ -222,7 +222,7 @@ export async function lookupPaidExamAccess(payload: {
   const res = await fetch('/api/public/exam-store/lookup-access', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
     body: JSON.stringify(payload),
   });
   const data = await parseJsonSafe<ExamCheckoutResult>(res);
@@ -321,6 +321,7 @@ export async function performAdminExamOrderAction(params: {
 }): Promise<{ ok: boolean; error?: string }> {
   const headers = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     ...buildAdminAuthHeaders(params.orgId, params.adminGateToken, params.firebaseIdToken),
   };
   const res = await fetch('/api/public/exam-store/admin/orders/action', {
