@@ -4,6 +4,7 @@ import {
   clearPendingRedirectRole,
   executeGoogleAuthWithFallback,
   isPopupAuthSupported,
+  mapAdminPasswordCloudSyncError,
   mapGoogleAuthErrorMessage,
   readPendingRedirectRole,
   savePendingRedirectRole,
@@ -243,4 +244,29 @@ test('mapGoogleAuthErrorMessage produces clear messages for common Firebase auth
   );
   assert.match(msg, /Redirect Sign-In/i);
   assert.match(msg, /gen-lang-client-0223706214/);
+});
+
+test('mapAdminPasswordCloudSyncError guides admin clearly for provider disabled, wrong password, and rate limit', () => {
+  const disabled = mapAdminPasswordCloudSyncError(
+    { code: 'auth/operation-not-allowed', message: 'disabled' },
+    { email: 'gurukulclassestech@gmail.com', projectId: 'gen-lang-client-0223706214' }
+  );
+  assert.equal(disabled.needsEmailProviderSetup, true);
+  assert.equal(disabled.passwordMismatch, false);
+  assert.match(disabled.message, /Email\/Password/i);
+  assert.match(disabled.message, /gen-lang-client-0223706214/);
+
+  const mismatch = mapAdminPasswordCloudSyncError(
+    { code: 'auth/invalid-credential', message: 'bad cred' },
+    { email: 'gurukulclassestech@gmail.com', projectId: 'gen-lang-client-0223706214' }
+  );
+  assert.equal(mismatch.needsEmailProviderSetup, false);
+  assert.equal(mismatch.passwordMismatch, true);
+  assert.match(mismatch.message, /gurukulclassestech@gmail\.com/);
+
+  const rateLimited = mapAdminPasswordCloudSyncError(
+    { code: 'auth/too-many-requests', message: 'too many' },
+    { email: 'gurukulclassestech@gmail.com' }
+  );
+  assert.match(rateLimited.message, /too many/i);
 });

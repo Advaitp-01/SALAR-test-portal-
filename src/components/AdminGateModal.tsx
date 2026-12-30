@@ -13,6 +13,7 @@ interface AdminGateModalProps {
 export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose, onSuccess }) => {
   const {
     unlockAdminWithToken,
+    signInAdminWithPasswordForCloud,
     isIsolatedTenant,
     tenantContext,
     settings,
@@ -99,6 +100,8 @@ export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose,
       }
       if (data.token) {
         unlockAdminWithToken(data.token);
+        // Automatically authorize & sync Cloud Firestore using the same email + password (no popup/redirect)
+        await signInAdminWithPasswordForCloud(cleanEmail, passcode).catch(() => {});
         onSuccess();
       }
     } catch (err) {
@@ -198,7 +201,7 @@ export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose,
               disabled={loading}
               className="flex-1 px-4 py-2.5 min-h-[42px] bg-[#0032A0] hover:bg-[#00257a] text-white text-sm font-semibold rounded-lg transition-colors disabled:opacity-60"
             >
-              {loading ? 'Signing in...' : 'Sign In'}
+              {loading ? 'Signing in & syncing...' : 'Sign In & Auto-Sync'}
             </button>
             <button
               type="button"

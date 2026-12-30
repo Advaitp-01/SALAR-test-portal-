@@ -142,6 +142,64 @@ export function mapGoogleAuthErrorMessage(
   return message || `Google Sign-In failed${projectSuffix}. Please try again.`;
 }
 
+export interface AdminPasswordSyncErrorResult {
+  code: string;
+  message: string;
+  needsEmailProviderSetup: boolean;
+  passwordMismatch: boolean;
+}
+
+export function mapAdminPasswordCloudSyncError(
+  err: unknown,
+  options?: { email?: string; projectId?: string; host?: string }
+): AdminPasswordSyncErrorResult {
+  const { code, message } = extractErrorCodeAndMessage(err);
+  const lowerMsg = message.toLowerCase();
+  const targetEmail = options?.email || 'gurukulclassestech@gmail.com';
+  const projectSuffix = options?.projectId ? ` (${options.projectId})` : '';
+
+  if (code === 'auth/operation-not-allowed' || lowerMsg.includes('auth/operation-not-allowed')) {
+    return {
+      code: 'auth/operation-not-allowed',
+      needsEmailProviderSetup: true,
+      passwordMismatch: false,
+      message: `Admin Console unlocked, but Email/Password sign-in is turned OFF in Firebase Console${projectSuffix}. Enable Authentication > Sign-in method > Email/Password once so password login auto-syncs Cloud Firestore without any popup.`,
+    };
+  }
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found' ||
+    lowerMsg.includes('auth/invalid-credential') ||
+    lowerMsg.includes('auth/wrong-password') ||
+    lowerMsg.includes('auth/user-not-found')
+  ) {
+    return {
+      code: code || 'auth/invalid-credential',
+      needsEmailProviderSetup: false,
+      passwordMismatch: true,
+      message: `Admin Console unlocked. To auto-sync Cloud Firestore, enter the Firebase Auth password for ${targetEmail} below (if it does not exist in Firebase Console > Authentication > Users yet, add it with the same password).`,
+    };
+  }
+  if (code === 'auth/too-many-requests' || lowerMsg.includes('auth/too-many-requests')) {
+    return {
+      code: 'auth/too-many-requests',
+      needsEmailProviderSetup: false,
+      passwordMismatch: false,
+      message: 'Too many password attempts for Cloud Firestore sync. Please wait a minute and try again.',
+    };
+  }
+  return {
+    code: code || 'unknown',
+    needsEmailProviderSetup: false,
+    passwordMismatch: false,
+    message: mapGoogleAuthErrorMessage(err, {
+      host: options?.host,
+      projectId: options?.projectId,
+    }),
+  };
+}
+
 function getDefaultStorages(): { session: StorageLike | null; local: StorageLike | null } {
   if (typeof window === 'undefined') return { session: null, local: null };
   let session: StorageLike | null = null;

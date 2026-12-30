@@ -360,9 +360,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold">Cloud Firestore Sync Waiting for Admin Google Authorization</p>
+              <p className="font-semibold">Cloud Firestore Sync Waiting for Admin Authorization</p>
               <p className="mt-0.5 text-amber-900">
-                Students, Exams, Attempts, and Revenue show <span className="font-mono font-semibold">0</span> until authorized. Click <span className="font-semibold">Link This Device (One-Time)</span> and sign in with <span className="font-mono">gurukulclassestech@gmail.com</span> to unlock live Cloud Firestore data.
+                Students, Exams, Attempts, and Revenue show <span className="font-mono font-semibold">0</span> until authorized. Enter your admin password for <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> in the top bar above (<span className="font-semibold">Sync with Password</span>) to auto-sync live data with no popup needed.
               </p>
             </div>
           </div>
@@ -370,15 +370,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
             type="button"
             disabled={linkingInline || cloudSyncState === 'CONNECTING' || cloudSyncState === 'REDIRECTING'}
             onClick={() => void handleInlineLinkCloud()}
-            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
+            className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-amber-300 hover:bg-amber-100 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
           >
             {cloudSyncState === 'REDIRECTING'
-              ? 'Redirecting to Google...'
+              ? 'Redirecting...'
               : linkingInline || cloudSyncState === 'CONNECTING'
               ? 'Connecting...'
               : popupAuthSupported
-              ? 'Link This Device (One-Time)'
-              : 'Link via Google Redirect'}
+              ? 'Or Link via Google'
+              : 'Or Google Redirect'}
           </button>
         </div>
       )}

@@ -4,6 +4,7 @@ import {
   createUserWithEmailAndPassword,
   getRedirectResult,
   onAuthStateChanged,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -28,6 +29,7 @@ import {
   clearPendingRedirectRole,
   executeGoogleAuthWithFallback,
   isPopupAuthSupported,
+  mapAdminPasswordCloudSyncError,
   mapGoogleAuthErrorMessage,
   readPendingRedirectRole,
   savePendingRedirectRole,
@@ -66,6 +68,8 @@ interface AuthContextValue {
   cloudSyncState: CloudSyncState;
   cloudSyncMessage: string;
   popupAuthSupported: boolean;
+  needsEmailVerification: boolean;
+  needsEmailProviderSetup: boolean;
   clearCloudLinkError: () => void;
   triggerCloudResync: () => Promise<{ ok: boolean; error?: string }>;
   studentProfile: StudentProfile | null;
@@ -82,6 +86,18 @@ interface AuthContextValue {
   lastSyncedAt: Date;
   signInWithGoogle: (intendedRole: UserRole) => Promise<{ role: UserRole; redirecting?: boolean; error?: string }>;
   signInWithGoogleRedirectFallback: (intendedRole: UserRole) => Promise<{ redirecting?: boolean; error?: string }>;
+  signInAdminWithPasswordForCloud: (
+    email: string,
+    password: string
+  ) => Promise<{
+    ok: boolean;
+    needsVerification?: boolean;
+    needsEmailProviderSetup?: boolean;
+    passwordMismatch?: boolean;
+    error?: string;
+  }>;
+  sendAdminVerificationEmail: () => Promise<{ ok: boolean; error?: string }>;
+  recheckAdminEmailVerification: () => Promise<{ ok: boolean; verified?: boolean; error?: string }>;
   unlockWithLinkedCloudDevice: () => Promise<{ ok: boolean; error?: string }>;
   signInStudentEmail: (email: string, password: string) => Promise<{ error?: string }>;
   registerStudentEmail: (params: {
@@ -268,6 +284,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('IDLE');
   const [cloudSyncMessage, setCloudSyncMessage] = useState('');
   const [popupAuthSupported] = useState<boolean>(() => isPopupAuthSupported());
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
+  const [needsEmailProviderSetup, setNeedsEmailProviderSetup] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'SYNCED' | 'SYNCING' | 'OFFLINE'>('SYNCING');
   const [lastSyncedAt, setLastSyncedAt] = useState<Date>(new Date());
 
@@ -876,6 +894,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
 
           if (isPrimary || isAdminDoc) {
+            setNeedsEmailVerification(false);
+            setNeedsEmailProviderSetup(false);
             setIsVerifiedCloudAdmin(true);
             setCloudAuthNeeded(false);
             setCloudLinkError('');
@@ -893,7 +913,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 reason: 'Syncing Students, Exams, Attempts, and Payments from Cloud Firestore...',
               });
             }
+          } else if (isAuthorizedAdminEmail(user.email) && !user.emailVerified) {
+            setIsVerifiedCloudAdmin(false);
+            setNeedsEmailVerification(true);
+            setCloudAuthNeeded(true);
+            const msg = `Admin email ${user.email} is signed in, but Firebase requires email verification once before Cloud Firestore unlocks. Click "Send Verification Email" below, verify in your inbox, then click "I Verified — Sync Now".`;
+            setCloudLinkError(msg);
+            setCloudSyncState('ERROR');
+            setCloudSyncMessage(msg);
           } else {
+            setNeedsEmailVerification(false);
             setIsVerifiedCloudAdmin(false);
             if (!adminGateTokenRef.current) {
               setRole('STUDENT');
@@ -1131,6 +1160,157 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         reason: 'Reconnected linked device. Syncing Cloud Firestore records...',
       });
       return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err) };
+    }
+  };
+
+  const signInAdminWithPasswordForCloud = async (
+    email: string,
+    password: string
+  ): Promise<{
+    ok: boolean;
+    needsVerification?: boolean;
+    needsEmailProviderSetup?: boolean;
+    passwordMismatch?: boolean;
+    error?: string;
+  }> => {
+    if (isIsolatedTenant) return { ok: true };
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPassword = password;
+    if (!cleanEmail || !cleanPassword) {
+      return { ok: false, error: 'Enter both admin email and password to sync Cloud Firestore.' };
+    }
+
+    setCloudLinkError('');
+    setNeedsEmailVerification(false);
+    setNeedsEmailProviderSetup(false);
+    setCloudSyncState('CONNECTING');
+    setCloudSyncMessage('Signing in with admin password & syncing Cloud Firestore...');
+
+    try {
+      await ensureLocalPersistence();
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+      const user = cred.user;
+      setFirebaseUser(user);
+
+      const isAdminEmail = isAuthorizedAdminEmail(user.email);
+      let isAdminDoc = false;
+      if (!isAdminEmail && user.emailVerified) {
+        try {
+          const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+          isAdminDoc = adminSnap.exists();
+        } catch {
+          isAdminDoc = false;
+        }
+      }
+
+      if (!isAdminEmail && !isAdminDoc) {
+        await signOut(auth);
+        const errMsg = `Account ${user.email || cleanEmail} is not authorized as Super Admin for Cloud Firestore. Use ${PRIMARY_ADMIN_EMAIL}.`;
+        setCloudLinkError(errMsg);
+        setCloudSyncState('ERROR');
+        setCloudSyncMessage(errMsg);
+        return { ok: false, error: errMsg };
+      }
+
+      if (isAdminEmail && !user.emailVerified) {
+        setNeedsEmailVerification(true);
+        setCloudAuthNeeded(true);
+        setIsVerifiedCloudAdmin(false);
+        const msg = `Admin account ${user.email} signed in, but Firebase requires email verification once before Cloud Firestore syncs. Click "Send Verification Email" below, open the link in your inbox, then click "I Verified — Sync Now".`;
+        setCloudLinkError(msg);
+        setCloudSyncState('ERROR');
+        setCloudSyncMessage(msg);
+        return { ok: false, needsVerification: true, error: msg };
+      }
+
+      setAdminGateLocked(false);
+      setIsVerifiedCloudAdmin(true);
+      setRole('SUPER_ADMIN');
+      setCloudAuthNeeded(false);
+      setCloudLinkError('');
+      setNeedsEmailVerification(false);
+      setNeedsEmailProviderSetup(false);
+      const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
+      setLinkedCloudDevice(meta);
+      await linkServerBridgeForUser(user, false);
+      await verifyAndSyncCloudFirestore({
+        reason: 'Admin password verified. Syncing Students, Exams, Attempts, and Payments...',
+      });
+      return { ok: true };
+    } catch (err: unknown) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      const mapped = mapAdminPasswordCloudSyncError(err, {
+        email: cleanEmail,
+        projectId: firebaseProjectId,
+        host,
+      });
+      setNeedsEmailProviderSetup(mapped.needsEmailProviderSetup);
+      setCloudAuthNeeded(true);
+      setCloudLinkError(mapped.message);
+      setCloudSyncState('ERROR');
+      setCloudSyncMessage(mapped.message);
+      return {
+        ok: false,
+        needsEmailProviderSetup: mapped.needsEmailProviderSetup,
+        passwordMismatch: mapped.passwordMismatch,
+        error: mapped.message,
+      };
+    }
+  };
+
+  const sendAdminVerificationEmail = async (): Promise<{ ok: boolean; error?: string }> => {
+    const cur = auth.currentUser;
+    if (!cur) {
+      return { ok: false, error: 'Sign in with your admin email & password first.' };
+    }
+    try {
+      await sendEmailVerification(cur);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err) };
+    }
+  };
+
+  const recheckAdminEmailVerification = async (): Promise<{
+    ok: boolean;
+    verified?: boolean;
+    error?: string;
+  }> => {
+    const cur = auth.currentUser;
+    if (!cur) {
+      return { ok: false, error: 'No signed-in admin account found. Enter your admin password first.' };
+    }
+    try {
+      await cur.reload();
+      await cur.getIdToken(true);
+      if (!cur.emailVerified) {
+        return {
+          ok: false,
+          verified: false,
+          error: `Email (${cur.email}) is not verified yet. Open the verification email in your inbox and click the link first.`,
+        };
+      }
+      if (!isAuthorizedAdminEmail(cur.email)) {
+        return {
+          ok: false,
+          verified: true,
+          error: `Account ${cur.email} is not authorized as Super Admin.`,
+        };
+      }
+      setNeedsEmailVerification(false);
+      setNeedsEmailProviderSetup(false);
+      setAdminGateLocked(false);
+      setIsVerifiedCloudAdmin(true);
+      setCloudAuthNeeded(false);
+      setCloudLinkError('');
+      setRole('SUPER_ADMIN');
+      await linkServerBridgeForUser(cur, false);
+      await verifyAndSyncCloudFirestore({
+        reason: 'Email verified! Syncing Students, Exams, Attempts, and Payments...',
+      });
+      return { ok: true, verified: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err) };
     }
@@ -1396,6 +1576,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         cloudSyncState,
         cloudSyncMessage,
         popupAuthSupported,
+        needsEmailVerification,
+        needsEmailProviderSetup,
         clearCloudLinkError: () => {
           setCloudLinkError('');
           if (cloudSyncState === 'ERROR') {
@@ -1418,6 +1600,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         lastSyncedAt,
         signInWithGoogle,
         signInWithGoogleRedirectFallback,
+        signInAdminWithPasswordForCloud,
+        sendAdminVerificationEmail,
+        recheckAdminEmailVerification,
         unlockWithLinkedCloudDevice,
         signInStudentEmail,
         registerStudentEmail,

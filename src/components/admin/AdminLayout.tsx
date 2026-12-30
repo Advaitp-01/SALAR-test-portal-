@@ -69,20 +69,34 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
     cloudSyncState,
     cloudSyncMessage,
     popupAuthSupported,
+    needsEmailVerification,
+    needsEmailProviderSetup,
     clearCloudLinkError,
     signInWithGoogle,
     signInWithGoogleRedirectFallback,
+    signInAdminWithPasswordForCloud,
+    sendAdminVerificationEmail,
+    recheckAdminEmailVerification,
     logout,
   } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [linkingCloud, setLinkingCloud] = useState(false);
   const [redirectingCloud, setRedirectingCloud] = useState(false);
+  const [cloudPassword, setCloudPassword] = useState('');
+  const [passwordSyncing, setPasswordSyncing] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyInfo, setVerifyInfo] = useState('');
   const [localCloudError, setLocalCloudError] = useState('');
   const [copiedDomain, setCopiedDomain] = useState(false);
   const instituteInitial = (settings.instituteName.trim().charAt(0) || 'S').toUpperCase();
   const activeCloudError = localCloudError || cloudLinkError;
   const isAuthBusy =
-    linkingCloud || redirectingCloud || cloudSyncState === 'CONNECTING' || cloudSyncState === 'REDIRECTING';
+    linkingCloud ||
+    redirectingCloud ||
+    passwordSyncing ||
+    verifyBusy ||
+    cloudSyncState === 'CONNECTING' ||
+    cloudSyncState === 'REDIRECTING';
   const isStudentAccountBlocking = Boolean(
     firebaseUser && !isCloudDeviceConnected && !isAuthorizedAdminEmail(firebaseUser.email)
   );
@@ -117,6 +131,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
 
   const handleRedirectLinkCloud = async () => {
     setLocalCloudError('');
+    setVerifyInfo('');
     clearCloudLinkError();
     setRedirectingCloud(true);
     try {
@@ -127,6 +142,58 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
       }
     } catch {
       setRedirectingCloud(false);
+    }
+  };
+
+  const handlePasswordCloudSync = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cloudPassword.trim()) {
+      setLocalCloudError('Enter your admin password for gurukulclassestech@gmail.com to sync Cloud Firestore.');
+      return;
+    }
+    setLocalCloudError('');
+    setVerifyInfo('');
+    clearCloudLinkError();
+    setPasswordSyncing(true);
+    try {
+      const res = await signInAdminWithPasswordForCloud('gurukulclassestech@gmail.com', cloudPassword);
+      if (res.ok) {
+        setCloudPassword('');
+      } else if (res.error) {
+        setLocalCloudError(res.error);
+      }
+    } finally {
+      setPasswordSyncing(false);
+    }
+  };
+
+  const handleSendVerifyEmail = async () => {
+    setVerifyBusy(true);
+    setLocalCloudError('');
+    setVerifyInfo('');
+    try {
+      const res = await sendAdminVerificationEmail();
+      if (res.ok) {
+        setVerifyInfo('Verification email sent to gurukulclassestech@gmail.com. Click the link in your inbox, then click "I Verified — Sync Now".');
+      } else {
+        setLocalCloudError(res.error || 'Could not send verification email.');
+      }
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleRecheckVerify = async () => {
+    setVerifyBusy(true);
+    setLocalCloudError('');
+    setVerifyInfo('');
+    try {
+      const res = await recheckAdminEmailVerification();
+      if (!res.ok) {
+        setLocalCloudError(res.error || 'Email is not verified yet.');
+      }
+    } finally {
+      setVerifyBusy(false);
     }
   };
 
@@ -368,63 +435,92 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
           </div>
         )}
 
-        {/* One-time Cloud Device Link banner shown only when this device is not yet linked to authorized admin Google account */}
+        {/* One-time Cloud Device Link banner shown only when this device is not yet linked to authorized admin account */}
         {!isIsolatedTenant && !isCloudDeviceConnected && (
-          <div className="bg-amber-50/80 border-b border-amber-200 px-4 sm:px-6 py-2.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="bg-amber-50/80 border-b border-amber-200 px-4 sm:px-6 py-3 space-y-2.5">
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
               <div className="flex items-start gap-2 text-xs text-slate-700">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <p>
                   {isStudentAccountBlocking
                     ? `This browser currently has student account (${firebaseUser?.email}) active. `
                     : cloudAuthNeeded
-                    ? 'Cloud Firestore requires Google authorization to sync Students, Exams, Attempts, and Payments. '
+                    ? 'Cloud Firestore requires authorization to sync Students, Exams, Attempts, and Payments. '
                     : 'Passcode session active. '}
-                  Link <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> once to permanently
-                  connect this device to Cloud Firestore
+                  Sync <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> using your admin
+                  password below (no popup needed)
                   {firebaseProjectId ? (
                     <>
                       {' '}
-                      (<span className="font-mono text-[11px]">{firebaseProjectId}</span>)
+                      · <span className="font-mono text-[11px]">{firebaseProjectId}</span>
                     </>
                   ) : null}
                   .
-                  {!popupAuthSupported && (
-                    <span className="ml-1 font-medium text-amber-900">
-                      Popup windows are disabled here; Redirect Sign-In will be used automatically.
-                    </span>
-                  )}
                 </p>
               </div>
+
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {needsEmailVerification ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isAuthBusy}
+                      onClick={() => void handleSendVerifyEmail()}
+                      className="px-3 py-1.5 text-xs font-semibold text-[#0032A0] bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-60 rounded-lg whitespace-nowrap"
+                    >
+                      {verifyBusy ? 'Working...' : 'Send Verification Email'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isAuthBusy}
+                      onClick={() => void handleRecheckVerify()}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap"
+                    >
+                      {verifyBusy ? 'Checking...' : 'I Verified — Sync Now'}
+                    </button>
+                  </>
+                ) : (
+                  <form onSubmit={handlePasswordCloudSync} className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      value={cloudPassword}
+                      onChange={(e) => setCloudPassword(e.target.value)}
+                      placeholder="Firebase admin password"
+                      aria-label="Firebase admin password for Cloud Firestore auto-sync"
+                      className="w-48 px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isAuthBusy}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap"
+                    >
+                      {passwordSyncing ? 'Syncing...' : 'Sync with Password'}
+                    </button>
+                  </form>
+                )}
+
                 <button
                   type="button"
                   disabled={isAuthBusy}
                   onClick={handleLinkCloudAccount}
-                  className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap"
+                  className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-[#E2E8F0] hover:bg-slate-50 disabled:opacity-60 rounded-lg whitespace-nowrap"
                 >
                   {redirectingCloud || cloudSyncState === 'REDIRECTING'
-                    ? 'Redirecting to Google...'
-                    : linkingCloud || cloudSyncState === 'CONNECTING'
-                    ? 'Connecting to Google...'
-                    : linkedCloudDevice || isStudentAccountBlocking
-                    ? 'Reconnect This Device to Cloud'
+                    ? 'Redirecting...'
+                    : linkingCloud
+                    ? 'Connecting...'
                     : popupAuthSupported
-                    ? 'Link This Device (One-Time)'
-                    : 'Link via Google Redirect'}
+                    ? 'Or Link via Google'
+                    : 'Or Google Redirect'}
                 </button>
-                {popupAuthSupported && (
-                  <button
-                    type="button"
-                    disabled={isAuthBusy}
-                    onClick={handleRedirectLinkCloud}
-                    className="px-2.5 py-1.5 text-xs font-semibold text-[#0032A0] bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-60 rounded-lg whitespace-nowrap"
-                  >
-                    Use Redirect Sign-In
-                  </button>
-                )}
               </div>
             </div>
+
+            {verifyInfo && (
+              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg px-3 py-2 text-xs font-medium">
+                {verifyInfo}
+              </div>
+            )}
 
             {isAuthBusy && cloudSyncMessage && !activeCloudError && (
               <div className="bg-blue-50 border border-blue-200 text-[#0032A0] rounded-lg px-3 py-2 text-xs font-medium">
@@ -436,6 +532,17 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
               <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg p-3 text-xs space-y-2">
                 <p className="font-medium leading-relaxed">{activeCloudError}</p>
                 <div className="flex flex-wrap items-center gap-2">
+                  {needsEmailProviderSetup && firebaseProjectId && (
+                    <a
+                      href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/providers`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#0032A0] text-white rounded text-[11px] font-semibold hover:bg-[#00257a]"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Enable Email/Password in Firebase Console
+                    </a>
+                  )}
                   {isUnauthorizedDomain && currentHost && (
                     <>
                       <button
@@ -459,7 +566,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                       )}
                     </>
                   )}
-                  {isPopupBlocked && (
+                  {isPopupBlocked && !needsEmailProviderSetup && (
                     <button
                       type="button"
                       disabled={isAuthBusy}
