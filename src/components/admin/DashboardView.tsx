@@ -44,6 +44,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
     isIsolatedTenant,
     isCloudDeviceConnected,
     cloudAuthNeeded,
+    cloudLinkError,
     cloudSyncVersion,
     cloudSyncState,
     cloudSyncMessage,
@@ -70,7 +71,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const [seeding, setSeeding] = useState(false);
   const [seedMessage, setSeedMessage] = useState('');
 
-  const { serverStudents, serverAttempts, refreshServerRecords } = useAdminServerCbtSync(
+  const { serverStudents, serverAttempts, serverError, refreshServerRecords } = useAdminServerCbtSync(
     true,
     tenantContext?.organizationId,
     paused
@@ -277,8 +278,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
               {paused ? 'PAUSED' : 'LIVE'}
             </span>
             <span className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-600">
-              <Database className={`w-3.5 h-3.5 ${needsCloudAuth ? 'text-amber-600' : 'text-[#0032A0]'}`} />
-              {needsCloudAuth ? 'Cloud Auth Required' : syncStatus === 'SYNCED' ? 'Database synced' : 'Offline'}
+              <Database
+                className={`w-3.5 h-3.5 ${
+                  needsCloudAuth || cloudSyncState === 'ERROR' || firestoreSyncError
+                    ? 'text-amber-600'
+                    : 'text-[#0032A0]'
+                }`}
+              />
+              {needsCloudAuth
+                ? 'Cloud Auth Required'
+                : cloudSyncState === 'ERROR' || firestoreSyncError
+                ? 'Sync Error'
+                : syncStatus === 'SYNCED'
+                ? 'Database synced'
+                : 'Offline'}
             </span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs font-mono text-slate-500">
@@ -364,6 +377,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
               <p className="mt-0.5 text-amber-900">
                 Students, Exams, Attempts, and Revenue show <span className="font-mono font-semibold">0</span> until authorized. Enter your admin password for <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> in the top bar above (<span className="font-semibold">Sync with Password</span>) to auto-sync live data with no popup needed.
               </p>
+              {cloudLinkError && (
+                <p className="mt-1.5 font-medium text-red-800 bg-red-50 border border-red-200 rounded px-2.5 py-1.5">
+                  {cloudLinkError}
+                </p>
+              )}
             </div>
           </div>
           <button
@@ -389,9 +407,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
         </div>
       )}
 
-      {firestoreSyncError && (
+      {(firestoreSyncError || serverError) && (
         <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg px-4 py-2.5 text-xs font-medium flex flex-wrap items-center justify-between gap-2">
-          <span>{firestoreSyncError}</span>
+          <span>{firestoreSyncError || `Server CBT sync warning: ${serverError}`}</span>
           <button
             type="button"
             onClick={() => void handleManualRefresh()}

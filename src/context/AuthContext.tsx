@@ -23,7 +23,7 @@ import {
   googleAuthProvider,
   isAuthorizedAdminEmail,
   PRIMARY_ADMIN_EMAIL,
-  testFirestoreConnection,
+  verifyAdminFirestoreReadAccess,
 } from '../lib/firebase';
 import {
   clearPendingRedirectRole,
@@ -88,9 +88,11 @@ interface AuthContextValue {
   signInWithGoogleRedirectFallback: (intendedRole: UserRole) => Promise<{ redirecting?: boolean; error?: string }>;
   signInAdminWithPasswordForCloud: (
     email: string,
-    password: string
+    password: string,
+    options?: { forceBridgeUnlock?: boolean }
   ) => Promise<{
     ok: boolean;
+    serverBridged?: boolean;
     needsVerification?: boolean;
     needsEmailProviderSetup?: boolean;
     passwordMismatch?: boolean;
@@ -301,26 +303,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
   const isCloudDeviceConnected = isIsolatedTenant || isVerifiedCloudAdmin;
 
+  const verifySyncInFlightRef = useRef<Promise<{ ok: boolean; error?: string }> | null>(null);
+
   const verifyAndSyncCloudFirestore = async (options?: { reason?: string }): Promise<{ ok: boolean; error?: string }> => {
-    setSyncStatus('SYNCING');
-    setCloudSyncState('CONNECTING');
-    setCloudSyncMessage(options?.reason || 'Verifying Cloud Firestore connection & syncing records...');
-    const res = await testFirestoreConnection();
-    const now = new Date();
-    setLastSyncedAt(now);
-    if (!res.ok) {
-      const errMsg = res.error || 'Could not reach Cloud Firestore. Check your connection and try again.';
-      setSyncStatus('OFFLINE');
-      setCloudSyncState('ERROR');
-      setCloudSyncMessage(errMsg);
-      return { ok: false, error: errMsg };
+    if (verifySyncInFlightRef.current) {
+      return verifySyncInFlightRef.current;
     }
-    setSyncStatus('SYNCED');
-    setCloudSyncState('SYNCED');
-    setCloudSyncMessage('Cloud Firestore connected and syncing Students, Exams, Attempts, and Payments.');
-    setCloudSyncVersion((v) => v + 1);
-    triggerAdminCbtRefresh();
-    return { ok: true };
+    const run = (async (): Promise<{ ok: boolean; error?: string }> => {
+      setSyncStatus('SYNCING');
+      setCloudSyncState('CONNECTING');
+      setCloudSyncMessage(options?.reason || 'Verifying Cloud Firestore connection & syncing records...');
+      const res = await verifyAdminFirestoreReadAccess();
+      const now = new Date();
+      setLastSyncedAt(now);
+      if (!res.ok) {
+        const errMsg = res.error || 'Could not reach Cloud Firestore. Check your connection and try again.';
+        setSyncStatus('OFFLINE');
+        setCloudSyncState('ERROR');
+        setCloudSyncMessage(errMsg);
+        setCloudLinkError(errMsg);
+        if (errMsg.toLowerCase().includes('permission denied')) {
+          setCloudAuthNeeded(true);
+        }
+        return { ok: false, error: errMsg };
+      }
+      setCloudAuthNeeded(false);
+      setCloudLinkError('');
+      setSyncStatus('SYNCED');
+      setCloudSyncState('SYNCED');
+      setCloudSyncMessage('Cloud Firestore connected and syncing Students, Exams, Attempts, and Payments.');
+      setCloudSyncVersion((v) => v + 1);
+      triggerAdminCbtRefresh();
+      return { ok: true };
+    })();
+
+    verifySyncInFlightRef.current = run;
+    try {
+      return await run;
+    } finally {
+      verifySyncInFlightRef.current = null;
+    }
   };
 
   const triggerCloudResync = async (): Promise<{ ok: boolean; error?: string }> => {
@@ -949,7 +971,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return mapGoogleAuthErrorMessage(err, { host, projectId: firebaseProjectId });
   };
 
-  const linkServerBridgeForUser = async (user: User, forceUnlock = true) => {
+  const linkServerBridgeForUser = async (user: User, forceUnlock = true): Promise<boolean> => {
     const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
     setLinkedCloudDevice(meta);
     try {
@@ -977,10 +999,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setAdminGateToken(data.token);
           }
           triggerAdminCbtRefresh();
+          return true;
         }
       }
+      return false;
     } catch {
-      // non-blocking
+      return false;
     }
   };
 
@@ -1167,15 +1191,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const signInAdminWithPasswordForCloud = async (
     email: string,
-    password: string
+    password: string,
+    options?: { forceBridgeUnlock?: boolean }
   ): Promise<{
     ok: boolean;
+    serverBridged?: boolean;
     needsVerification?: boolean;
     needsEmailProviderSetup?: boolean;
     passwordMismatch?: boolean;
     error?: string;
   }> => {
-    if (isIsolatedTenant) return { ok: true };
+    if (isIsolatedTenant) return { ok: true, serverBridged: true };
     const cleanEmail = email.trim().toLowerCase();
     const cleanPassword = password;
     if (!cleanEmail || !cleanPassword) {
@@ -1186,7 +1212,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setNeedsEmailVerification(false);
     setNeedsEmailProviderSetup(false);
     setCloudSyncState('CONNECTING');
-    setCloudSyncMessage('Signing in with admin password & syncing Cloud Firestore...');
+    setCloudSyncMessage('Authorizing & syncing all Cloud Firestore records...');
+
+    // If this browser already holds a verified session for the same authorized admin email,
+    // reuse it directly so password unlock never fails with auth/operation-not-allowed.
+    const existingUser = auth.currentUser;
+    if (
+      existingUser &&
+      existingUser.emailVerified &&
+      isAuthorizedAdminEmail(existingUser.email) &&
+      existingUser.email?.trim().toLowerCase() === cleanEmail &&
+      !options?.forceBridgeUnlock
+    ) {
+      setAdminGateLocked(false);
+      setIsVerifiedCloudAdmin(true);
+      setRole('SUPER_ADMIN');
+      setCloudAuthNeeded(false);
+      setCloudLinkError('');
+      setNeedsEmailVerification(false);
+      setNeedsEmailProviderSetup(false);
+      const bridged = await linkServerBridgeForUser(existingUser, false);
+      const syncRes = await verifyAndSyncCloudFirestore({
+        reason: 'Admin unlocked. Syncing Students, Exams, Attempts, and Payments...',
+      });
+      return { ok: syncRes.ok, serverBridged: bridged, error: syncRes.error };
+    }
 
     try {
       await ensureLocalPersistence();
@@ -1225,6 +1275,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { ok: false, needsVerification: true, error: msg };
       }
 
+      const bridged = await linkServerBridgeForUser(user, Boolean(options?.forceBridgeUnlock));
+      if (options?.forceBridgeUnlock && !bridged) {
+        const msg = 'Firebase account verified, but the server admin session could not be bridged. Check your server passcode or try again.';
+        setCloudLinkError(msg);
+        setCloudSyncState('ERROR');
+        setCloudSyncMessage(msg);
+        return { ok: false, serverBridged: false, error: msg };
+      }
+
       setAdminGateLocked(false);
       setIsVerifiedCloudAdmin(true);
       setRole('SUPER_ADMIN');
@@ -1234,11 +1293,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setNeedsEmailProviderSetup(false);
       const meta = saveLinkedCloudDeviceMeta(user.email || PRIMARY_ADMIN_EMAIL);
       setLinkedCloudDevice(meta);
-      await linkServerBridgeForUser(user, false);
-      await verifyAndSyncCloudFirestore({
+      const syncRes = await verifyAndSyncCloudFirestore({
         reason: 'Admin password verified. Syncing Students, Exams, Attempts, and Payments...',
       });
-      return { ok: true };
+      return { ok: syncRes.ok, serverBridged: bridged, error: syncRes.error };
     } catch (err: unknown) {
       const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
       const mapped = mapAdminPasswordCloudSyncError(err, {

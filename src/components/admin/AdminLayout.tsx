@@ -26,7 +26,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { firebaseProjectId, isAuthorizedAdminEmail } from '../../lib/firebase';
+import { firebaseProjectId, firestoreDatabaseId, isAuthorizedAdminEmail } from '../../lib/firebase';
 import { formatCurrencyINR } from '../../lib/portalService';
 import { useAuth } from '../../context/AuthContext';
 import type { AdminModule } from '../../types/portal';
@@ -448,16 +448,15 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                     ? 'Cloud Firestore requires authorization to sync Students, Exams, Attempts, and Payments. '
                     : 'Passcode session active. '}
                   Sync <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> using your admin
-                  password below (no popup needed)
-                  {firebaseProjectId ? (
-                    <>
-                      {' '}
-                      · <span className="font-mono text-[11px]">{firebaseProjectId}</span>
-                    </>
-                  ) : null}
-                  .
+                  password below (no popup needed).
                 </p>
               </div>
+              <p className="text-[11px] font-mono text-slate-500 xl:hidden">
+                Project: {firebaseProjectId || '—'} · DB: {firestoreDatabaseId} · Auth:{' '}
+                {firebaseUser
+                  ? `${firebaseUser.email || 'unknown'} (${firebaseUser.emailVerified ? 'verified' : 'unverified'})`
+                  : 'signed out'}
+              </p>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {needsEmailVerification ? (
@@ -579,6 +578,25 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                 </div>
               </div>
             )}
+            <p className="hidden xl:block text-[11px] font-mono text-slate-500">
+              Project: {firebaseProjectId || '—'} · DB: {firestoreDatabaseId} · Browser Auth:{' '}
+              {firebaseUser
+                ? `${firebaseUser.email || 'unknown'} (${firebaseUser.emailVerified ? 'verified' : 'unverified'})`
+                : 'signed out'}
+              {currentHost ? ` · Host: ${currentHost}` : ''}
+            </p>
+          </div>
+        )}
+
+        {!isIsolatedTenant && isCloudDeviceConnected && cloudSyncState === 'ERROR' && activeCloudError && (
+          <div className="bg-red-50 border-b border-red-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-800">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <p className="font-medium leading-relaxed">{activeCloudError}</p>
+            </div>
+            <p className="text-[11px] font-mono text-red-700/80">
+              {firebaseProjectId} · {firestoreDatabaseId}
+            </p>
           </div>
         )}
 

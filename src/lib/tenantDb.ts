@@ -28,7 +28,7 @@ import {
   type WhereFilterOp,
   type WriteBatch,
 } from 'firebase/firestore';
-import { auth } from './firebase';
+import { auth, isAuthorizedAdminEmail } from './firebase';
 
 export const DEFAULT_ROOT_ORG_ID = 'SALAR-ORG-00001';
 
@@ -373,12 +373,13 @@ export function onSnapshot(
     const wrappedError = (err: Error & { code?: string }) => {
       const code = String(err?.code || '');
       const msg = String(err?.message || '');
+      const cur = auth.currentUser;
+      const isVerifiedPrimary = Boolean(cur?.emailVerified && isAuthorizedAdminEmail(cur.email));
       if (
         (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) &&
-        !auth.currentUser
+        !isVerifiedPrimary
       ) {
         notifyCloudAuthNeeded(msg || 'Cloud Firestore authorization required.');
-        return;
       }
       if (onError) {
         onError(err);

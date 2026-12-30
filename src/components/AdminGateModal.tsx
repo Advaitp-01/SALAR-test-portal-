@@ -93,14 +93,29 @@ export const AdminGateModal: React.FC<AdminGateModalProps> = ({ isOpen, onClose,
         },
         body: JSON.stringify({ email: cleanEmail, passcode }),
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({} as { error?: string; token?: string }));
       if (!resp.ok) {
+        // If the server passcode didn't match (or isn't set yet), allow signing in directly
+        // with verified Firebase Auth email + password and bridge the server session securely.
+        if (!requiresClaim && resp.status === 401) {
+          const fbRes = await signInAdminWithPasswordForCloud(cleanEmail, passcode, {
+            forceBridgeUnlock: true,
+          });
+          if (fbRes.serverBridged) {
+            onSuccess();
+            return;
+          }
+          if (fbRes.needsVerification || fbRes.needsEmailProviderSetup) {
+            setError(fbRes.error || data.error || 'Authentication failed.');
+            return;
+          }
+        }
         setError(data.error || 'Authentication failed.');
         return;
       }
       if (data.token) {
         unlockAdminWithToken(data.token);
-        // Automatically authorize & sync Cloud Firestore using the same email + password (no popup/redirect)
+        // Automatically authorize & sync all Cloud Firestore data using the same email + password
         await signInAdminWithPasswordForCloud(cleanEmail, passcode).catch(() => {});
         onSuccess();
       }
