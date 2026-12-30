@@ -198,9 +198,11 @@ export const ExamsView: React.FC = () => {
     tenantContext,
     settings,
     syncStatus,
+    firebaseUser,
     isCloudDeviceConnected,
     isIsolatedTenant,
     cloudAuthNeeded,
+    cloudSyncVersion,
     signInWithGoogle,
   } = useAuth();
   const needsCloudAuth = !isIsolatedTenant && (!isCloudDeviceConnected || cloudAuthNeeded);
@@ -383,6 +385,10 @@ export const ExamsView: React.FC = () => {
     setLinkingCloud(true);
     try {
       const res = await signInWithGoogle('SUPER_ADMIN');
+      if (res.redirecting) {
+        pushToast('Redirecting to Google Sign-In...');
+        return;
+      }
       if (res.error) {
         pushToast(res.error, 'error');
       } else {
@@ -462,7 +468,7 @@ export const ExamsView: React.FC = () => {
       u4();
       u5();
     };
-  }, [formatActionError]);
+  }, [formatActionError, firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   // Load isolated questions for the active editing exam inside Folder Modal
   useEffect(() => {

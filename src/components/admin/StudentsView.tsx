@@ -25,7 +25,7 @@ import {
 import type { Batch, ExamAttempt, StudentProfile } from '../../types/portal';
 
 export const StudentsView: React.FC = () => {
-  const { tenantContext, isIsolatedTenant, firebaseUser } = useAuth();
+  const { tenantContext, isIsolatedTenant, firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
@@ -90,7 +90,7 @@ export const StudentsView: React.FC = () => {
       u2();
       u3();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const attemptStatsByStudent = useMemo(() => {
     const map = new Map<string, { count: number; avg: number; history: ExamAttempt[] }>();

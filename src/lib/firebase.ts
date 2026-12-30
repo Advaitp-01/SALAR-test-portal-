@@ -5,6 +5,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const firebaseProjectId = firebaseConfig.projectId || '';
+export const firestoreDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const persistencePromise = setPersistence(auth, browserLocalPersistence).catch(() => {});

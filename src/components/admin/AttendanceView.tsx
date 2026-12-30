@@ -8,7 +8,7 @@ import { useAuth } from '../../context/AuthContext';
 import type { AttendanceRecord, Batch, StudentProfile } from '../../types/portal';
 
 export const AttendanceView: React.FC = () => {
-  const { tenantContext } = useAuth();
+  const { tenantContext, firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [batches, setBatches] = useState<Batch[]>([]);
   const [students, setStudents] = useState<StudentProfile[]>([]);
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
@@ -38,7 +38,7 @@ export const AttendanceView: React.FC = () => {
       u2();
       u3();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const visibleStudents = useMemo(() => {
     return students.filter((s) => {

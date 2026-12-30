@@ -4,9 +4,11 @@ import { BookOpen, Download, Edit2, FileText, Plus, Search, Trash2, Upload, X } 
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { uploadFileToServer } from '../../lib/portalService';
+import { useAuth } from '../../context/AuthContext';
 import type { StudyMaterial } from '../../types/portal';
 
 export const StudyMaterialView: React.FC = () => {
+  const { firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('ALL');
@@ -31,7 +33,7 @@ export const StudyMaterialView: React.FC = () => {
       (err) => handleFirestoreError(err, OperationType.LIST, 'studyMaterials')
     );
     return () => unsub();
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const filtered = useMemo(() => {
     return materials.filter((m) => {

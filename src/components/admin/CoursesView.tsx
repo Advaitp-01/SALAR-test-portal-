@@ -34,9 +34,11 @@ import {
   syncGurukulCoursesToFirestore,
   uploadFileToServer,
 } from '../../lib/portalService';
+import { useAuth } from '../../context/AuthContext';
 import type { Course, CourseChapter, CourseModule, Enrollment, Exam, StudentProfile } from '../../types/portal';
 
 export const CoursesView: React.FC = () => {
+  const { firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [courses, setCourses] = useState<Course[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [students, setStudents] = useState<StudentProfile[]>([]);
@@ -117,7 +119,7 @@ export const CoursesView: React.FC = () => {
       u3();
       u4();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const openCreateModal = () => {
     setEditingCourse(null);

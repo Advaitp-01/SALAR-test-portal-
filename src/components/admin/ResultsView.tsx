@@ -49,7 +49,7 @@ function normalizeWhatsappDigits(raw: string): string {
 }
 
 export const ResultsView: React.FC = () => {
-  const { tenantContext, isIsolatedTenant, firebaseUser, settings } = useAuth();
+  const { tenantContext, isIsolatedTenant, firebaseUser, isCloudDeviceConnected, cloudSyncVersion, settings } = useAuth();
   const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
   const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -146,7 +146,7 @@ export const ResultsView: React.FC = () => {
       u2();
       u3();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const examMap = useMemo(() => {
     const m = new Map<string, Exam>();

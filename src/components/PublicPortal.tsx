@@ -270,6 +270,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
     setAuthLoading(true);
     try {
       const res = await signInWithGoogle('STUDENT');
+      if (res.redirecting) {
+        setAuthSuccess('Redirecting to Google Sign-In...');
+        return;
+      }
       if (res.error) setAuthError(res.error);
     } finally {
       setAuthLoading(false);

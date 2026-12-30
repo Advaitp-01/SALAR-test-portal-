@@ -17,6 +17,7 @@ import {
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { formatCurrencyINR, syncGurukulTestSeriesToFirestore } from '../../lib/portalService';
+import { useAuth } from '../../context/AuthContext';
 import type { Exam, TestSeries } from '../../types/portal';
 
 const CATEGORY_OPTIONS: Array<TestSeries['examCategory']> = [
@@ -35,6 +36,7 @@ const CATEGORY_OPTIONS: Array<TestSeries['examCategory']> = [
 ];
 
 export const TestSeriesView: React.FC = () => {
+  const { firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [series, setSeries] = useState<TestSeries[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
   const [loading, setLoading] = useState(true);
@@ -81,7 +83,7 @@ export const TestSeriesView: React.FC = () => {
       u1();
       u2();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const openNew = () => {
     setEditing(null);

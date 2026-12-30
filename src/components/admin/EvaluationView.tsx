@@ -16,7 +16,7 @@ import { MathText } from '../MathText';
 import type { EvaluationLog, ExamAttempt, QuestionResultItem } from '../../types/portal';
 
 export const EvaluationView: React.FC = () => {
-  const { firebaseUser, tenantContext, settings, isIsolatedTenant } = useAuth();
+  const { firebaseUser, tenantContext, settings, isIsolatedTenant, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [firestoreAttempts, setFirestoreAttempts] = useState<ExamAttempt[]>([]);
   const [firestoreLogs, setFirestoreLogs] = useState<EvaluationLog[]>([]);
   const [search, setSearch] = useState('');
@@ -85,7 +85,7 @@ export const EvaluationView: React.FC = () => {
       u1();
       u2();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   useEffect(() => {
     if (!selectedId && attempts.length > 0) {

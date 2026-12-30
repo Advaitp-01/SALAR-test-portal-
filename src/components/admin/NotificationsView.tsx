@@ -3,9 +3,11 @@ import { addDoc, collection, deleteDoc, doc, onSnapshot, orderBy, query } from '
 import { Bell, Plus, Send, Trash2, X } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
+import { useAuth } from '../../context/AuthContext';
 import type { Batch, PortalNotification, StudentProfile } from '../../types/portal';
 
 export const NotificationsView: React.FC = () => {
+  const { firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [notifications, setNotifications] = useState<PortalNotification[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [students, setStudents] = useState<StudentProfile[]>([]);
@@ -39,7 +41,7 @@ export const NotificationsView: React.FC = () => {
       u2();
       u3();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();

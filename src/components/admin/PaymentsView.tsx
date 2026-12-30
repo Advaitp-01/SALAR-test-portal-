@@ -9,7 +9,7 @@ import { useAuth } from '../../context/AuthContext';
 import type { PaymentRecord } from '../../types/portal';
 
 export const PaymentsView: React.FC = () => {
-  const { firebaseUser, tenantContext, settings, adminGateToken } = useAuth();
+  const { firebaseUser, tenantContext, settings, adminGateToken, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [firestorePayments, setFirestorePayments] = useState<PaymentRecord[]>([]);
   const [serverExamOrders, setServerExamOrders] = useState<PaymentRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -48,7 +48,7 @@ export const PaymentsView: React.FC = () => {
       () => setLoading(false)
     );
     return () => unsub();
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   useEffect(() => {
     void loadServerOrders();

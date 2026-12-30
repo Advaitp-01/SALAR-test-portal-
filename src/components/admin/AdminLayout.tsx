@@ -66,6 +66,9 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
     linkedCloudDevice,
     cloudAuthNeeded,
     cloudLinkError,
+    cloudSyncState,
+    cloudSyncMessage,
+    popupAuthSupported,
     clearCloudLinkError,
     signInWithGoogle,
     signInWithGoogleRedirectFallback,
@@ -73,10 +76,13 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
   } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [linkingCloud, setLinkingCloud] = useState(false);
+  const [redirectingCloud, setRedirectingCloud] = useState(false);
   const [localCloudError, setLocalCloudError] = useState('');
   const [copiedDomain, setCopiedDomain] = useState(false);
   const instituteInitial = (settings.instituteName.trim().charAt(0) || 'S').toUpperCase();
   const activeCloudError = localCloudError || cloudLinkError;
+  const isAuthBusy =
+    linkingCloud || redirectingCloud || cloudSyncState === 'CONNECTING' || cloudSyncState === 'REDIRECTING';
   const isStudentAccountBlocking = Boolean(
     firebaseUser && !isCloudDeviceConnected && !isAuthorizedAdminEmail(firebaseUser.email)
   );
@@ -84,7 +90,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
   const isUnauthorizedDomain =
     activeCloudError.includes('unauthorized-domain') || activeCloudError.includes('Authorized domains');
   const isPopupBlocked =
+    !popupAuthSupported ||
     activeCloudError.includes('popup-blocked') ||
+    activeCloudError.includes('window.open') ||
+    activeCloudError.includes('operation-not-supported') ||
     activeCloudError.includes('Brave Shields') ||
     activeCloudError.includes('Redirect Sign-In');
 
@@ -94,11 +103,30 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
     setLinkingCloud(true);
     try {
       const res = await signInWithGoogle('SUPER_ADMIN');
+      if (res.redirecting) {
+        setRedirectingCloud(true);
+        return;
+      }
       if (res.error) {
         setLocalCloudError(res.error);
       }
     } finally {
       setLinkingCloud(false);
+    }
+  };
+
+  const handleRedirectLinkCloud = async () => {
+    setLocalCloudError('');
+    clearCloudLinkError();
+    setRedirectingCloud(true);
+    try {
+      const res = await signInWithGoogleRedirectFallback('SUPER_ADMIN');
+      if (res.error) {
+        setLocalCloudError(res.error);
+        setRedirectingCloud(false);
+      }
+    } catch {
+      setRedirectingCloud(false);
     }
   };
 
@@ -185,6 +213,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
           {!isIsolatedTenant && isCloudDeviceConnected && linkedCloudDevice && (
             <p className="text-[10px] font-mono text-slate-400 truncate">
               Permanent device · {linkedCloudDevice.label}
+              {firebaseProjectId ? ` · ${firebaseProjectId}` : ''}
             </p>
           )}
         </div>
@@ -352,22 +381,56 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                     ? 'Cloud Firestore requires Google authorization to sync Students, Exams, Attempts, and Payments. '
                     : 'Passcode session active. '}
                   Link <span className="font-mono font-semibold">gurukulclassestech@gmail.com</span> once to permanently
-                  connect this device to Cloud Firestore.
+                  connect this device to Cloud Firestore
+                  {firebaseProjectId ? (
+                    <>
+                      {' '}
+                      (<span className="font-mono text-[11px]">{firebaseProjectId}</span>)
+                    </>
+                  ) : null}
+                  .
+                  {!popupAuthSupported && (
+                    <span className="ml-1 font-medium text-amber-900">
+                      Popup windows are disabled here; Redirect Sign-In will be used automatically.
+                    </span>
+                  )}
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={linkingCloud}
-                onClick={handleLinkCloudAccount}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap"
-              >
-                {linkingCloud
-                  ? 'Linking Cloud Device...'
-                  : linkedCloudDevice || isStudentAccountBlocking
-                  ? 'Reconnect This Device to Cloud'
-                  : 'Link This Device (One-Time)'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isAuthBusy}
+                  onClick={handleLinkCloudAccount}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap"
+                >
+                  {redirectingCloud || cloudSyncState === 'REDIRECTING'
+                    ? 'Redirecting to Google...'
+                    : linkingCloud || cloudSyncState === 'CONNECTING'
+                    ? 'Connecting to Google...'
+                    : linkedCloudDevice || isStudentAccountBlocking
+                    ? 'Reconnect This Device to Cloud'
+                    : popupAuthSupported
+                    ? 'Link This Device (One-Time)'
+                    : 'Link via Google Redirect'}
+                </button>
+                {popupAuthSupported && (
+                  <button
+                    type="button"
+                    disabled={isAuthBusy}
+                    onClick={handleRedirectLinkCloud}
+                    className="px-2.5 py-1.5 text-xs font-semibold text-[#0032A0] bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-60 rounded-lg whitespace-nowrap"
+                  >
+                    Use Redirect Sign-In
+                  </button>
+                )}
+              </div>
             </div>
+
+            {isAuthBusy && cloudSyncMessage && !activeCloudError && (
+              <div className="bg-blue-50 border border-blue-200 text-[#0032A0] rounded-lg px-3 py-2 text-xs font-medium">
+                {cloudSyncMessage}
+              </div>
+            )}
 
             {activeCloudError && (
               <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg p-3 text-xs space-y-2">
@@ -399,10 +462,11 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ activeModule, onSelect
                   {isPopupBlocked && (
                     <button
                       type="button"
-                      onClick={() => signInWithGoogleRedirectFallback('SUPER_ADMIN')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#0032A0] text-white rounded text-[11px] font-semibold hover:bg-[#00257a]"
+                      disabled={isAuthBusy}
+                      onClick={handleRedirectLinkCloud}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#0032A0] text-white rounded text-[11px] font-semibold hover:bg-[#00257a] disabled:opacity-60"
                     >
-                      Use Redirect Sign-In (No Popup Needed)
+                      {redirectingCloud ? 'Redirecting to Google...' : 'Use Redirect Sign-In (No Popup Needed)'}
                     </button>
                   )}
                 </div>

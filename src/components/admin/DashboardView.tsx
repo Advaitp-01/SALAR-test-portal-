@@ -36,7 +36,21 @@ interface DashboardViewProps {
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
-  const { syncStatus, settings, tenantContext, isIsolatedTenant, isCloudDeviceConnected, cloudAuthNeeded } = useAuth();
+  const {
+    firebaseUser,
+    syncStatus,
+    settings,
+    tenantContext,
+    isIsolatedTenant,
+    isCloudDeviceConnected,
+    cloudAuthNeeded,
+    cloudSyncVersion,
+    cloudSyncState,
+    cloudSyncMessage,
+    popupAuthSupported,
+    signInWithGoogle,
+    triggerCloudResync,
+  } = useAuth();
   const needsCloudAuth = !isIsolatedTenant && (!isCloudDeviceConnected || cloudAuthNeeded);
   const [firestoreStudents, setFirestoreStudents] = useState<StudentProfile[]>([]);
   const [exams, setExams] = useState<Exam[]>([]);
@@ -45,6 +59,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
 
   const [paused, setPaused] = useState(false);
+  const [syncTick, setSyncTick] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [linkingInline, setLinkingInline] = useState(false);
+  const [firestoreSyncError, setFirestoreSyncError] = useState('');
   const [lastSync, setLastSync] = useState<Date>(new Date());
   const [revRange, setRevRange] = useState<'7D' | '14D' | '30D'>('14D');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -70,6 +88,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
 
   useEffect(() => {
     if (paused) return;
+    setFirestoreSyncError('');
+
+    const reportListenerError = (label: string, err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err || 'Sync error');
+      const lower = msg.toLowerCase();
+      if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+        if (isCloudDeviceConnected) {
+          setFirestoreSyncError(`Permission denied syncing ${label}. Verify you are signed in with gurukulclassestech@gmail.com.`);
+        }
+        return;
+      }
+      setFirestoreSyncError(`Could not sync ${label} from Cloud Firestore: ${msg}`);
+    };
 
     const u1 = onSnapshot(
       collection(db, 'students'),
@@ -77,7 +108,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
         setFirestoreStudents(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentProfile, 'id'>) })));
         setLastSync(new Date());
       },
-      () => {}
+      (err) => reportListenerError('Students', err)
     );
     const u2 = onSnapshot(
       collection(db, 'exams'),
@@ -85,28 +116,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
         setExams(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Exam, 'id'>) })));
         setLastSync(new Date());
       },
-      () => {}
+      (err) => reportListenerError('Exams', err)
     );
     const u3 = onSnapshot(
       collection(db, 'courses'),
       (snap) => {
         setCourses(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Course, 'id'>) })));
+        setLastSync(new Date());
       },
-      () => {}
+      (err) => reportListenerError('Courses', err)
     );
     const u4 = onSnapshot(
       collection(db, 'examAttempts'),
       (snap) => {
         setFirestoreAttempts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExamAttempt, 'id'>) })));
+        setLastSync(new Date());
       },
-      () => {}
+      (err) => reportListenerError('Attempts', err)
     );
     const u5 = onSnapshot(
       collection(db, 'payments'),
       (snap) => {
         setPayments(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PaymentRecord, 'id'>) })));
+        setLastSync(new Date());
       },
-      () => {}
+      (err) => reportListenerError('Payments', err)
     );
 
     return () => {
@@ -116,14 +150,41 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       u4();
       u5();
     };
-  }, [paused]);
+  }, [paused, firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion, syncTick]);
 
-  const handleManualRefresh = () => {
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    setFirestoreSyncError('');
     setLastSync(new Date());
     if (paused) {
       setPaused(false);
     }
-    void refreshServerRecords();
+    try {
+      const res = await triggerCloudResync();
+      if (!res.ok && res.error) {
+        setFirestoreSyncError(res.error);
+      }
+      setSyncTick((t) => t + 1);
+      await refreshServerRecords();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleInlineLinkCloud = async () => {
+    setLinkingInline(true);
+    setFirestoreSyncError('');
+    try {
+      const res = await signInWithGoogle('SUPER_ADMIN');
+      if (res.redirecting) return;
+      if (res.error) {
+        setFirestoreSyncError(res.error);
+      } else {
+        setSyncTick((t) => t + 1);
+      }
+    } finally {
+      setLinkingInline(false);
+    }
   };
 
   const liveExams = useMemo(() => exams.filter((e) => e.status === 'LIVE'), [exams]);
@@ -252,11 +313,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
           </button>
           <button
             type="button"
-            onClick={handleManualRefresh}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] rounded-lg transition-colors"
+            disabled={refreshing}
+            onClick={() => void handleManualRefresh()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg transition-colors"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            {refreshing ? 'Syncing...' : 'Refresh'}
           </button>
         </div>
       </div>
@@ -294,14 +356,49 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
       })()}
 
       {needsCloudAuth && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-950 rounded-xl p-4 flex items-start gap-3 text-xs leading-relaxed">
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          <div>
-            <p className="font-semibold">Cloud Firestore Sync Waiting for Admin Google Authorization</p>
-            <p className="mt-0.5 text-amber-900">
-              Students, Exams, Attempts, and Revenue show <span className="font-mono font-semibold">0</span> because only public courses are readable under a passcode-only session. Click <span className="font-semibold">Link Cloud Account (One-Time)</span> in the top banner above and sign in with <span className="font-mono">gurukulclassestech@gmail.com</span> to unlock live data.
-            </p>
+        <div className="bg-amber-50 border border-amber-200 text-amber-950 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs leading-relaxed">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Cloud Firestore Sync Waiting for Admin Google Authorization</p>
+              <p className="mt-0.5 text-amber-900">
+                Students, Exams, Attempts, and Revenue show <span className="font-mono font-semibold">0</span> until authorized. Click <span className="font-semibold">Link This Device (One-Time)</span> and sign in with <span className="font-mono">gurukulclassestech@gmail.com</span> to unlock live Cloud Firestore data.
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            disabled={linkingInline || cloudSyncState === 'CONNECTING' || cloudSyncState === 'REDIRECTING'}
+            onClick={() => void handleInlineLinkCloud()}
+            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0032A0] hover:bg-[#00257a] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0"
+          >
+            {cloudSyncState === 'REDIRECTING'
+              ? 'Redirecting to Google...'
+              : linkingInline || cloudSyncState === 'CONNECTING'
+              ? 'Connecting...'
+              : popupAuthSupported
+              ? 'Link This Device (One-Time)'
+              : 'Link via Google Redirect'}
+          </button>
+        </div>
+      )}
+
+      {!needsCloudAuth && cloudSyncState === 'CONNECTING' && cloudSyncMessage && (
+        <div className="bg-blue-50 border border-blue-200 text-[#0032A0] rounded-lg px-4 py-2.5 text-xs font-medium">
+          {cloudSyncMessage}
+        </div>
+      )}
+
+      {firestoreSyncError && (
+        <div className="bg-red-50 border border-red-200 text-red-800 rounded-lg px-4 py-2.5 text-xs font-medium flex flex-wrap items-center justify-between gap-2">
+          <span>{firestoreSyncError}</span>
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            className="px-2.5 py-1 bg-white border border-red-300 rounded font-semibold hover:bg-red-100"
+          >
+            Retry Sync
+          </button>
         </div>
       )}
 

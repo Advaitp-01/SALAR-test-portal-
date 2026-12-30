@@ -18,10 +18,20 @@ import {
   auth,
   db,
   ensureLocalPersistence,
+  firebaseProjectId,
   googleAuthProvider,
   isAuthorizedAdminEmail,
   PRIMARY_ADMIN_EMAIL,
+  testFirestoreConnection,
 } from '../lib/firebase';
+import {
+  clearPendingRedirectRole,
+  executeGoogleAuthWithFallback,
+  isPopupAuthSupported,
+  mapGoogleAuthErrorMessage,
+  readPendingRedirectRole,
+  savePendingRedirectRole,
+} from '../lib/googleAuthFlow';
 import {
   clearLinkedCloudDeviceMeta,
   getDeviceLabel,
@@ -40,7 +50,8 @@ import type { FrontendCustomizationConfig, InstituteSettings, StudentProfile, Us
 import type { TenantContextResponse } from '../types/salar';
 
 const ROOT_ADMIN_BEARER_KEY = 'salar_root_admin_bearer';
-const REDIRECT_ROLE_KEY = 'salar_google_redirect_role';
+
+export type CloudSyncState = 'IDLE' | 'CONNECTING' | 'REDIRECTING' | 'SYNCED' | 'ERROR';
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -51,7 +62,12 @@ interface AuthContextValue {
   linkedCloudDevice: LinkedCloudDeviceMeta | null;
   cloudAuthNeeded: boolean;
   cloudLinkError: string;
+  cloudSyncVersion: number;
+  cloudSyncState: CloudSyncState;
+  cloudSyncMessage: string;
+  popupAuthSupported: boolean;
   clearCloudLinkError: () => void;
+  triggerCloudResync: () => Promise<{ ok: boolean; error?: string }>;
   studentProfile: StudentProfile | null;
   settings: InstituteSettings;
   tenantContext: TenantContextResponse | null;
@@ -64,8 +80,8 @@ interface AuthContextValue {
   authReady: boolean;
   syncStatus: 'SYNCED' | 'SYNCING' | 'OFFLINE';
   lastSyncedAt: Date;
-  signInWithGoogle: (intendedRole: UserRole) => Promise<{ role: UserRole; error?: string }>;
-  signInWithGoogleRedirectFallback: (intendedRole: UserRole) => Promise<void>;
+  signInWithGoogle: (intendedRole: UserRole) => Promise<{ role: UserRole; redirecting?: boolean; error?: string }>;
+  signInWithGoogleRedirectFallback: (intendedRole: UserRole) => Promise<{ redirecting?: boolean; error?: string }>;
   unlockWithLinkedCloudDevice: () => Promise<{ ok: boolean; error?: string }>;
   signInStudentEmail: (email: string, password: string) => Promise<{ error?: string }>;
   registerStudentEmail: (params: {
@@ -248,6 +264,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
   const [cloudAuthNeeded, setCloudAuthNeeded] = useState(false);
   const [cloudLinkError, setCloudLinkError] = useState('');
+  const [cloudSyncVersion, setCloudSyncVersion] = useState(0);
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('IDLE');
+  const [cloudSyncMessage, setCloudSyncMessage] = useState('');
+  const [popupAuthSupported] = useState<boolean>(() => isPopupAuthSupported());
   const [syncStatus, setSyncStatus] = useState<'SYNCED' | 'SYNCING' | 'OFFLINE'>('SYNCING');
   const [lastSyncedAt, setLastSyncedAt] = useState<Date>(new Date());
 
@@ -262,6 +282,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     tenantContext?.found && tenantContext.organizationId && tenantContext.organizationId !== DEFAULT_ROOT_ORG_ID
   );
   const isCloudDeviceConnected = isIsolatedTenant || isVerifiedCloudAdmin;
+
+  const verifyAndSyncCloudFirestore = async (options?: { reason?: string }): Promise<{ ok: boolean; error?: string }> => {
+    setSyncStatus('SYNCING');
+    setCloudSyncState('CONNECTING');
+    setCloudSyncMessage(options?.reason || 'Verifying Cloud Firestore connection & syncing records...');
+    const res = await testFirestoreConnection();
+    const now = new Date();
+    setLastSyncedAt(now);
+    if (!res.ok) {
+      const errMsg = res.error || 'Could not reach Cloud Firestore. Check your connection and try again.';
+      setSyncStatus('OFFLINE');
+      setCloudSyncState('ERROR');
+      setCloudSyncMessage(errMsg);
+      return { ok: false, error: errMsg };
+    }
+    setSyncStatus('SYNCED');
+    setCloudSyncState('SYNCED');
+    setCloudSyncMessage('Cloud Firestore connected and syncing Students, Exams, Attempts, and Payments.');
+    setCloudSyncVersion((v) => v + 1);
+    triggerAdminCbtRefresh();
+    return { ok: true };
+  };
+
+  const triggerCloudResync = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (isIsolatedTenant) {
+      setSyncStatus('SYNCED');
+      setCloudSyncState('SYNCED');
+      setLastSyncedAt(new Date());
+      setCloudSyncVersion((v) => v + 1);
+      triggerAdminCbtRefresh();
+      return { ok: true };
+    }
+    return verifyAndSyncCloudFirestore({ reason: 'Refreshing live Cloud Firestore sync...' });
+  };
 
   const authReady = tenantResolved && firebaseAuthChecked && adminSessionChecked;
 
@@ -719,24 +773,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let unsub: (() => void) | null = null;
 
     const initFirebaseAuth = async () => {
-      let pendingRedirectRole: UserRole | null = null;
-      try {
-        pendingRedirectRole = window.sessionStorage.getItem(REDIRECT_ROLE_KEY) as UserRole | null;
-      } catch {
-        // ignore
-      }
+      const pendingRedirectRole = readPendingRedirectRole();
 
       if (pendingRedirectRole) {
+        setCloudSyncState('CONNECTING');
+        setCloudSyncMessage('Completing Google Sign-In redirect...');
         await ensureLocalPersistence();
         try {
           const cred = await getRedirectResult(auth);
-          try {
-            window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
-          } catch {
-            // ignore
-          }
+          clearPendingRedirectRole();
           if (active && cred?.user) {
             const user = cred.user;
+            setFirebaseUser(user);
             const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
             let isAdminDoc = false;
             if (!isPrimary) {
@@ -749,9 +797,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
             if (pendingRedirectRole === 'SUPER_ADMIN' && !isPrimary && !isAdminDoc) {
               await signOut(auth);
-              setCloudLinkError(
-                `Account ${user.email} does not hold Super Admin authorization. Sign in with gurukulclassestech@gmail.com.`
-              );
+              const errMsg = `Account ${user.email} does not hold Super Admin authorization. Sign in with ${PRIMARY_ADMIN_EMAIL}.`;
+              setCloudLinkError(errMsg);
+              setCloudSyncState('ERROR');
+              setCloudSyncMessage(errMsg);
             } else if (isPrimary || isAdminDoc) {
               setAdminGateLocked(false);
               setIsVerifiedCloudAdmin(true);
@@ -763,15 +812,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               if (isPrimary) {
                 void syncFirebaseAdminToServer(user, true);
               }
+              void verifyAndSyncCloudFirestore({
+                reason: 'Google authorized via redirect. Syncing Students, Exams, Attempts, and Payments...',
+              });
+            } else {
+              // Student returning from Google Redirect Sign-In
+              setIsVerifiedCloudAdmin(false);
+              setRole('STUDENT');
+              setCloudSyncState('IDLE');
+              setCloudSyncMessage('');
+              await syncStudentDoc(user);
             }
+          } else if (active) {
+            setCloudSyncState('IDLE');
+            setCloudSyncMessage('');
           }
         } catch (err) {
-          try {
-            window.sessionStorage.removeItem(REDIRECT_ROLE_KEY);
-          } catch {
-            // ignore
+          clearPendingRedirectRole();
+          if (active) {
+            const mapped = mapFirebaseAuthError(err);
+            setCloudLinkError(mapped);
+            setCloudSyncState('ERROR');
+            setCloudSyncMessage(mapped);
           }
-          if (active) setCloudLinkError(mapFirebaseAuthError(err));
         }
       }
 
@@ -826,6 +889,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               if (isPrimary) {
                 void syncFirebaseAdminToServer(user, !adminGateTokenRef.current);
               }
+              void verifyAndSyncCloudFirestore({
+                reason: 'Syncing Students, Exams, Attempts, and Payments from Cloud Firestore...',
+              });
             }
           } else {
             setIsVerifiedCloudAdmin(false);
@@ -850,38 +916,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [tenantResolved, isIsolatedTenant, activeOrgId, isSystemRoute]);
 
   const mapFirebaseAuthError = (err: unknown): string => {
-    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code || '') : '';
-    const msg = err instanceof Error ? err.message : String(err);
     const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-
-    if (code === 'auth/unauthorized-domain' || msg.includes('auth/unauthorized-domain')) {
-      return `Firebase Unauthorized Domain (auth/unauthorized-domain): "${host}" must be added in Firebase Console > Authentication > Settings > Authorized domains.`;
-    }
-    if (code === 'auth/popup-blocked' || msg.includes('auth/popup-blocked')) {
-      return 'Browser popup was blocked (Brave Shields or popup blocker). Allow popups for this site or click "Use Redirect Sign-In" below.';
-    }
-    if (code === 'auth/popup-closed-by-user' || msg.includes('auth/popup-closed-by-user')) {
-      return 'Google Sign-In popup was closed before completing login. Please try again.';
-    }
-    if (code === 'auth/cancelled-popup-request' || msg.includes('auth/cancelled-popup-request')) {
-      return 'Another Google Sign-In popup was already pending. Please try again.';
-    }
-    if (code === 'auth/network-request-failed' || msg.includes('auth/network-request-failed')) {
-      return 'Network request to Google/Firebase failed. Disable strict Brave Shields on this site or check your internet connection.';
-    }
-    if (msg.includes('auth/operation-not-allowed')) {
-      return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication > Sign-in method > Email/Password). Please use Google Sign-In or enable Email/Password in Firebase Console.';
-    }
-    if (msg.includes('auth/invalid-credential') || msg.includes('auth/wrong-password')) {
-      return 'Invalid email or password. Please verify your credentials.';
-    }
-    if (msg.includes('auth/email-already-in-use')) {
-      return 'An account with this email already exists. Please log in instead.';
-    }
-    if (msg.includes('auth/weak-password')) {
-      return 'Password must be at least 6 characters long.';
-    }
-    return msg;
+    return mapGoogleAuthErrorMessage(err, { host, projectId: firebaseProjectId });
   };
 
   const linkServerBridgeForUser = async (user: User, forceUnlock = true) => {
@@ -919,7 +955,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const signInWithGoogle = async (intendedRole: UserRole): Promise<{ role: UserRole; error?: string }> => {
+  const signInWithGoogle = async (
+    intendedRole: UserRole
+  ): Promise<{ role: UserRole; redirecting?: boolean; error?: string }> => {
     if (isIsolatedTenant) {
       return {
         role: 'STUDENT',
@@ -927,10 +965,58 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
     setCloudLinkError('');
+    setCloudSyncState('CONNECTING');
+    setCloudSyncMessage('Opening Google authorization...');
+
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
     try {
       await ensureLocalPersistence();
-      const cred = await signInWithPopup(auth, googleAuthProvider);
-      const user = cred.user;
+    } catch {
+      // continue; executeGoogleAuthWithFallback handles storage errors if raised by SDK
+    }
+
+    const flowResult = await executeGoogleAuthWithFallback<User>({
+      intendedRole,
+      isPopupSupported: () => isPopupAuthSupported(),
+      savePendingRole: (r) => savePendingRedirectRole(r),
+      clearPendingRole: () => clearPendingRedirectRole(),
+      signInPopup: async () => {
+        const cred = await signInWithPopup(auth, googleAuthProvider);
+        return cred.user;
+      },
+      signInRedirect: async () => {
+        setCloudSyncState('REDIRECTING');
+        setCloudSyncMessage(
+          `Popup sign-in is unavailable in this browser. Redirecting to Google Sign-In for ${firebaseProjectId}...`
+        );
+        await signInWithRedirect(auth, googleAuthProvider);
+      },
+      host,
+      projectId: firebaseProjectId,
+    });
+
+    if (flowResult.status === 'redirecting') {
+      setCloudSyncState('REDIRECTING');
+      setCloudSyncMessage(
+        flowResult.reason === 'popup-unsupported'
+          ? 'Popup windows are unavailable in this browser environment. Redirecting to Google Sign-In...'
+          : 'Popup was blocked or unsupported. Redirecting to Google Sign-In...'
+      );
+      return { role: intendedRole, redirecting: true };
+    }
+
+    if (flowResult.status === 'error') {
+      setCloudSyncState('ERROR');
+      setCloudSyncMessage(flowResult.error);
+      if (intendedRole === 'SUPER_ADMIN') {
+        setCloudLinkError(flowResult.error);
+      }
+      return { role: 'STUDENT', error: flowResult.error };
+    }
+
+    try {
+      const user = flowResult.user;
+      setFirebaseUser(user);
       const isPrimary = user.emailVerified && isAuthorizedAdminEmail(user.email);
       let isAdminDoc = false;
       if (!isPrimary) {
@@ -945,8 +1031,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (intendedRole === 'SUPER_ADMIN') {
         if (!isPrimary && !isAdminDoc) {
           await signOut(auth);
-          const errMsg = `Account ${user.email} does not hold Super Admin authorization. Please sign in with gurukulclassestech@gmail.com.`;
+          const errMsg = `Account ${user.email} does not hold Super Admin authorization. Please sign in with ${PRIMARY_ADMIN_EMAIL}.`;
           setCloudLinkError(errMsg);
+          setCloudSyncState('ERROR');
+          setCloudSyncMessage(errMsg);
           return {
             role: 'STUDENT',
             error: errMsg,
@@ -960,6 +1048,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (isPrimary) {
           await linkServerBridgeForUser(user, true);
         }
+        await verifyAndSyncCloudFirestore({
+          reason: 'Google authorized. Initializing Cloud Firestore & syncing records...',
+        });
         return { role: 'SUPER_ADMIN' };
       }
 
@@ -972,15 +1063,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (isPrimary) {
           await linkServerBridgeForUser(user, true);
         }
+        await verifyAndSyncCloudFirestore({
+          reason: 'Google authorized. Initializing Cloud Firestore & syncing records...',
+        });
         return { role: 'SUPER_ADMIN' };
       }
 
       setIsVerifiedCloudAdmin(false);
       setRole('STUDENT');
+      setCloudSyncState('IDLE');
+      setCloudSyncMessage('');
       await syncStudentDoc(user);
       return { role: 'STUDENT' };
     } catch (err: unknown) {
       const mapped = mapFirebaseAuthError(err);
+      setCloudSyncState('ERROR');
+      setCloudSyncMessage(mapped);
       if (intendedRole === 'SUPER_ADMIN') {
         setCloudLinkError(mapped);
       }
@@ -988,19 +1086,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const signInWithGoogleRedirectFallback = async (intendedRole: UserRole): Promise<void> => {
-    if (isIsolatedTenant) return;
-    setCloudLinkError('');
-    try {
-      window.sessionStorage.setItem(REDIRECT_ROLE_KEY, intendedRole);
-    } catch {
-      // ignore
+  const signInWithGoogleRedirectFallback = async (
+    intendedRole: UserRole
+  ): Promise<{ redirecting?: boolean; error?: string }> => {
+    if (isIsolatedTenant) {
+      return { error: 'Google Sign-In is disabled on isolated client portals.' };
     }
+    setCloudLinkError('');
+    setCloudSyncState('REDIRECTING');
+    setCloudSyncMessage(`Redirecting to Google Sign-In for ${firebaseProjectId}...`);
+    savePendingRedirectRole(intendedRole);
     try {
       await ensureLocalPersistence();
       await signInWithRedirect(auth, googleAuthProvider);
+      return { redirecting: true };
     } catch (err: unknown) {
-      setCloudLinkError(mapFirebaseAuthError(err));
+      clearPendingRedirectRole();
+      const mapped = mapGoogleAuthErrorMessage(err, {
+        host: typeof window !== 'undefined' ? window.location.hostname : 'this domain',
+        projectId: firebaseProjectId,
+        context: 'redirect-fallback',
+      });
+      setCloudLinkError(mapped);
+      setCloudSyncState('ERROR');
+      setCloudSyncMessage(mapped);
+      return { error: mapped };
     }
   };
 
@@ -1017,6 +1127,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCloudLinkError('');
       setRole('SUPER_ADMIN');
       await linkServerBridgeForUser(u, true);
+      await verifyAndSyncCloudFirestore({
+        reason: 'Reconnected linked device. Syncing Cloud Firestore records...',
+      });
       return { ok: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err) };
@@ -1279,7 +1392,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         linkedCloudDevice,
         cloudAuthNeeded,
         cloudLinkError,
-        clearCloudLinkError: () => setCloudLinkError(''),
+        cloudSyncVersion,
+        cloudSyncState,
+        cloudSyncMessage,
+        popupAuthSupported,
+        clearCloudLinkError: () => {
+          setCloudLinkError('');
+          if (cloudSyncState === 'ERROR') {
+            setCloudSyncState('IDLE');
+            setCloudSyncMessage('');
+          }
+        },
+        triggerCloudResync,
         studentProfile,
         settings,
         tenantContext,

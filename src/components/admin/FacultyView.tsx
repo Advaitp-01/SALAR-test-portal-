@@ -4,9 +4,11 @@ import { Edit2, GraduationCap, Mail, Phone, Plus, Trash2, Upload, X } from 'luci
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreError';
 import { GENERATED_ASSETS, uploadFileToServer } from '../../lib/portalService';
+import { useAuth } from '../../context/AuthContext';
 import type { Batch, FacultyProfile } from '../../types/portal';
 
 export const FacultyView: React.FC = () => {
+  const { firebaseUser, isCloudDeviceConnected, cloudSyncVersion } = useAuth();
   const [faculty, setFaculty] = useState<FacultyProfile[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
@@ -38,7 +40,7 @@ export const FacultyView: React.FC = () => {
       u1();
       u2();
     };
-  }, []);
+  }, [firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const openAdd = () => {
     setEditing(null);

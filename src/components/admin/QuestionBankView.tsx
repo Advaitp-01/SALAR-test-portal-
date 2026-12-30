@@ -57,7 +57,7 @@ const MATH_SNIPPETS = [
 ];
 
 export const QuestionBankView: React.FC = () => {
-  const { isCloudDeviceConnected, isIsolatedTenant, cloudAuthNeeded, signInWithGoogle } = useAuth();
+  const { firebaseUser, isCloudDeviceConnected, isIsolatedTenant, cloudAuthNeeded, cloudSyncVersion, signInWithGoogle } = useAuth();
   const needsCloudAuth = !isIsolatedTenant && (!isCloudDeviceConnected || cloudAuthNeeded);
   const [folders, setFolders] = useState<QuestionFolder[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -176,6 +176,10 @@ export const QuestionBankView: React.FC = () => {
     setLinkingCloud(true);
     try {
       const res = await signInWithGoogle('SUPER_ADMIN');
+      if (res.redirecting) {
+        setPageError('');
+        return;
+      }
       if (res.error) {
         setPageError(res.error);
       } else {
@@ -210,7 +214,7 @@ export const QuestionBankView: React.FC = () => {
       u1();
       u2();
     };
-  }, [formatActionError]);
+  }, [formatActionError, firebaseUser?.uid, isCloudDeviceConnected, cloudSyncVersion]);
 
   const filteredQuestions = useMemo(() => {
     return questions.filter((q) => {
