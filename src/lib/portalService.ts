@@ -295,13 +295,15 @@ export async function publishPublicCbtSnapshot(params: {
 
 export async function extractMathQuestionsWithOCR(params: {
   file?: File;
+  images?: Array<{ fileBase64: string; mimeType: string; pageNumber?: number }>;
   rawText?: string;
   defaultClass: string;
   defaultExamCategory: string;
+  mcqOnly?: boolean;
 }) {
   let fileBase64 = '';
   let mimeType = 'image/png';
-  if (params.file) {
+  if (params.file && (!params.images || params.images.length === 0)) {
     mimeType = params.file.type || 'image/png';
     fileBase64 = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -317,9 +319,11 @@ export async function extractMathQuestionsWithOCR(params: {
     body: JSON.stringify({
       fileBase64,
       mimeType,
+      images: params.images,
       rawText: params.rawText || '',
       defaultClass: params.defaultClass,
       defaultExamCategory: params.defaultExamCategory,
+      mcqOnly: Boolean(params.mcqOnly),
     }),
   });
   const data = await resp.json();

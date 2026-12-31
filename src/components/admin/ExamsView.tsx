@@ -62,8 +62,13 @@ import {
 } from '../../lib/portalService';
 import { useAuth } from '../../context/AuthContext';
 import { mergeExamAttempts, useAdminServerCbtSync } from '../../lib/cbtAdminSync';
+import {
+  validatePdfQuestionDrafts,
+  type PdfQuestionDraft,
+} from '../../lib/pdfQuestionUtils';
 import { CBTExamInterface } from '../CBTExamInterface';
 import { MathText } from '../MathText';
+import { PdfQuestionImportPanel } from './PdfQuestionImportPanel';
 import { ShareExamModal } from './ShareExamModal';
 import type {
   Batch,
@@ -334,7 +339,7 @@ export const ExamsView: React.FC = () => {
   const [qNegMarks, setQNegMarks] = useState(1);
   const [qSaving, setQSaving] = useState(false);
   const [qError, setQError] = useState('');
-  const [qModalMode, setQModalMode] = useState<'single' | 'bulk'>('single');
+  const [qModalMode, setQModalMode] = useState<'single' | 'bulk' | 'pdf'>('single');
   const [bulkDefaultMode, setBulkDefaultMode] = useState<BulkQuestionMode>('SINGLE_MCQ');
   const [bulkMcqOnly, setBulkMcqOnly] = useState(false);
   const [bulkImages, setBulkImages] = useState<BulkImageDraft[]>([]);
@@ -342,6 +347,10 @@ export const ExamsView: React.FC = () => {
   const [bulkDragOver, setBulkDragOver] = useState(false);
   const [bulkDetecting, setBulkDetecting] = useState(false);
   const [bulkStatusText, setBulkStatusText] = useState('');
+  const [pdfImportFile, setPdfImportFile] = useState<File | null>(null);
+  const [pdfImportDrafts, setPdfImportDrafts] = useState<PdfQuestionDraft[]>([]);
+  const [pdfAttachOriginal, setPdfAttachOriginal] = useState(true);
+  const [pdfImportStatus, setPdfImportStatus] = useState('');
   const [linkingCloud, setLinkingCloud] = useState(false);
   const qUploadInputRef = useRef<HTMLInputElement | null>(null);
   const qReplaceInputRef = useRef<HTMLInputElement | null>(null);
@@ -758,12 +767,19 @@ export const ExamsView: React.FC = () => {
 
   const closeQuestionModal = useCallback(() => {
     clearBulkImageDrafts();
+    setPdfImportFile(null);
+    setPdfImportDrafts([]);
+    setPdfImportStatus('');
     setQuestionModalOpen(false);
   }, [clearBulkImageDrafts]);
 
-  const openQuestionBuilderForExam = (ex: Exam, initialMode: 'single' | 'bulk' = 'single') => {
+  const openQuestionBuilderForExam = (ex: Exam, initialMode: 'single' | 'bulk' | 'pdf' = 'single') => {
     const preset = getPresetMarksFromExam(ex);
     clearBulkImageDrafts();
+    setPdfImportFile(null);
+    setPdfImportDrafts([]);
+    setPdfImportStatus('');
+    setPdfAttachOriginal(true);
     setQModalMode(initialMode);
     setBulkDefaultMode('SINGLE_MCQ');
     setBulkMcqOnly(isMcqOnlyByDefaultForExam(ex));
@@ -1678,6 +1694,138 @@ export const ExamsView: React.FC = () => {
     }
   };
 
+  const handleCommitPdfQuestions = async (shareAfter: boolean) => {
+    const targetExam = resolveTargetExam();
+    if (!targetExam) {
+      setQError('Please select an Exam Folder / Paper first.');
+      return;
+    }
+    const validationErr = validatePdfQuestionDrafts(pdfImportDrafts);
+    if (validationErr) {
+      setQError(validationErr);
+      return;
+    }
+
+    setQError('');
+    setQSaving(true);
+    const total = pdfImportDrafts.length;
+    const fallbackMarks = getPresetMarksFromExam(targetExam);
+    const rawPos = Number(qPosMarks);
+    const pos = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : fallbackMarks.pos;
+    const rawNeg = Number(qNegMarks);
+    const neg = Number.isFinite(rawNeg) && rawNeg >= 0 ? Math.abs(rawNeg) : fallbackMarks.neg;
+    const now = new Date().toISOString();
+
+    try {
+      let uploadedPdfUrl = targetExam.pdfUrl || '';
+      if (pdfAttachOriginal && pdfImportFile) {
+        setPdfImportStatus('Uploading original reference PDF...');
+        const up = await uploadFileToServer(pdfImportFile);
+        uploadedPdfUrl = up.url;
+      }
+
+      setPdfImportStatus('Reading existing exam structure...');
+      const existingSnap = await getDocs(collection(db, 'exams', targetExam.id, 'questions'));
+      const currentDocs: Array<{ id: string } & Partial<ExamQuestion>> = existingSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Partial<ExamQuestion>),
+      }));
+      const maxOrder = currentDocs.reduce(
+        (max, d) => Math.max(max, typeof d.orderIndex === 'number' ? d.orderIndex : -1),
+        -1
+      );
+      const startIndex = Math.max(currentDocs.length, maxOrder + 1);
+      const existingMarks = currentDocs.reduce((sum, d) => sum + Number(d.positiveMarks || 0), 0);
+
+      const CHUNK_SIZE = 15;
+      for (let chunkStart = 0; chunkStart < total; chunkStart += CHUNK_SIZE) {
+        const chunkEnd = Math.min(total, chunkStart + CHUNK_SIZE);
+        setPdfImportStatus(`Syncing Q${chunkStart + 1}–Q${chunkEnd} of ${total} to Cloud...`);
+        const batch = writeBatch(db);
+        for (let i = chunkStart; i < chunkEnd; i += 1) {
+          const item = pdfImportDrafts[i];
+          const orderIdx = startIndex + i;
+          const displayNum = currentDocs.length + i + 1;
+          const qRef = doc(collection(db, 'exams', targetExam.id, 'questions'));
+          const isNumerical = item.questionType === 'NUMERICAL';
+          const normalizedKey =
+            item.questionType === 'MULTI_MCQ'
+              ? normalizeMultiAnswerKey(item.answerKey)
+              : item.answerKey.trim().toUpperCase();
+          batch.set(qRef, {
+            examId: targetExam.id,
+            examStatus: targetExam.status,
+            orderIndex: orderIdx,
+            title: item.title || `Question ${displayNum}`,
+            subject: qSubject,
+            questionText: item.questionText.trim(),
+            questionImageUrl: '',
+            questionType: item.questionType,
+            options: isNumerical
+              ? []
+              : item.options.length === 4
+              ? item.options.map((o) => ({ id: o.id, text: o.text.trim() }))
+              : [
+                  { id: 'A', text: '' },
+                  { id: 'B', text: '' },
+                  { id: 'C', text: '' },
+                  { id: 'D', text: '' },
+                ],
+            correctAnswer: normalizedKey,
+            explanation: item.explanation || '',
+            positiveMarks: pos,
+            negativeMarks: neg,
+            difficulty: item.difficulty || 'MEDIUM',
+            chapter: item.chapter || '',
+            topic: item.topic || '',
+            createdAt: now,
+          });
+        }
+        await batch.commit();
+      }
+
+      const nextCount = currentDocs.length + total;
+      const nextTotalMarks = existingMarks + total * pos;
+      await updateDoc(doc(db, 'exams', targetExam.id), {
+        questionCount: nextCount,
+        totalMarks: nextTotalMarks,
+        ...(uploadedPdfUrl ? { pdfUrl: uploadedPdfUrl } : {}),
+        updatedAt: now,
+      });
+
+      const updatedExam: Exam = {
+        ...targetExam,
+        questionCount: nextCount,
+        totalMarks: nextTotalMarks,
+        ...(uploadedPdfUrl ? { pdfUrl: uploadedPdfUrl } : {}),
+        updatedAt: now,
+      };
+      setQFallbackExam(updatedExam);
+      if (editingExam && editingExam.id === targetExam.id) {
+        setEditingExam(updatedExam);
+      }
+      setQTargetExamQuestionsCount(nextCount);
+
+      if (shareAfter || updatedExam.status === 'LIVE') {
+        setPdfImportStatus('Syncing Public CBT Link...');
+        await syncExamSnapshotQuietly(updatedExam);
+      }
+
+      closeQuestionModal();
+      pushToast(`Imported ${total} question(s) from PDF into "${targetExam.title}"!`);
+      if (shareAfter) {
+        shareExamLink(updatedExam);
+      }
+    } catch (err) {
+      const msg = formatActionError(err, 'Failed to save PDF questions.');
+      setQError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setPdfImportStatus('');
+      setQSaving(false);
+    }
+  };
+
   const handleOpenBulkImagesShortcut = () => {
     const preferredExam = editingExam || exams[0];
     if (!preferredExam) {
@@ -1686,6 +1834,16 @@ export const ExamsView: React.FC = () => {
       return;
     }
     openQuestionBuilderForExam(preferredExam, 'bulk');
+  };
+
+  const handleOpenPdfImportShortcut = () => {
+    const preferredExam = editingExam || exams[0];
+    if (!preferredExam) {
+      pushToast('Create an Exam Folder first, then upload your Question Paper PDF!');
+      openCreateFolderModal(undefined, false);
+      return;
+    }
+    openQuestionBuilderForExam(preferredExam, 'pdf');
   };
 
   const toggleAnswerKeyOption = (optId: string) => {
@@ -1885,6 +2043,14 @@ export const ExamsView: React.FC = () => {
             <CheckCircle2 className="w-3.5 h-3.5" />
             {needsCloudAuth ? 'Cloud Auth Required' : syncStatus === 'SYNCED' ? 'Cloud Sync Active' : 'Offline Mode'}
           </span>
+          <button
+            type="button"
+            onClick={handleOpenPdfImportShortcut}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold border border-blue-300 bg-blue-50 text-[#0032A0] rounded-lg hover:bg-blue-100 transition-colors"
+          >
+            <FileText className="w-4 h-4" />
+            Upload PDF
+          </button>
           <button
             type="button"
             onClick={handleOpenBulkImagesShortcut}
@@ -2835,6 +3001,14 @@ export const ExamsView: React.FC = () => {
                           </button>
                           <button
                             type="button"
+                            onClick={() => openQuestionBuilderForExam(editingExam, 'pdf')}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-blue-300 bg-blue-50 text-[#0032A0] rounded-lg hover:bg-blue-100"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            Upload PDF Paper
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openQuestionBuilderForExam(editingExam, 'bulk')}
                             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-emerald-300 bg-emerald-50 text-[#059669] rounded-lg hover:bg-emerald-100"
                           >
@@ -3247,7 +3421,7 @@ export const ExamsView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Mode Switcher: Single Question (Q#) vs Bulk Upload Images (Fast) */}
+              {/* Mode Switcher: Single Question (Q#) vs Bulk Upload Images vs Upload PDF Paper */}
               {!qEditingId && (
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
@@ -3279,10 +3453,74 @@ export const ExamsView: React.FC = () => {
                     <ImagePlus className="w-3.5 h-3.5" />
                     Bulk Upload Images (Fast{bulkImages.length > 0 ? ` · ${bulkImages.length}` : ''})
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQModalMode('pdf');
+                      setQError('');
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                      qModalMode === 'pdf'
+                        ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                        : 'bg-white text-[#0032A0] border-blue-300 hover:bg-blue-50'
+                    }`}
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    Upload PDF Paper{pdfImportDrafts.length > 0 ? ` · ${pdfImportDrafts.length}` : ''}
+                  </button>
                 </div>
               )}
 
-              {qModalMode === 'bulk' && !qEditingId ? (
+              {qModalMode === 'pdf' && !qEditingId ? (
+                <div className="space-y-3">
+                  <PdfQuestionImportPanel
+                    defaultClass={qClassLevel}
+                    defaultExamCategory={resolveTargetExam()?.target || resolveTargetExam()?.examType || 'JEE Main'}
+                    mcqOnly={bulkMcqOnly}
+                    onChangeMcqOnly={(checked) => {
+                      setBulkMcqOnly(checked);
+                      if (checked && bulkDefaultMode === 'NUMERICAL') {
+                        setBulkDefaultMode('SINGLE_MCQ');
+                      }
+                    }}
+                    posMarks={qPosMarks}
+                    negMarks={qNegMarks}
+                    onChangePosMarks={setQPosMarks}
+                    onChangeNegMarks={setQNegMarks}
+                    pdfFile={pdfImportFile}
+                    onChangePdfFile={setPdfImportFile}
+                    attachPdfToExam={pdfAttachOriginal}
+                    onChangeAttachPdfToExam={setPdfAttachOriginal}
+                    drafts={pdfImportDrafts}
+                    onChangeDrafts={setPdfImportDrafts}
+                    disabled={qSaving}
+                    onStatusChange={setPdfImportStatus}
+                    onErrorChange={setQError}
+                    onSendImagesToBulk={(files) => {
+                      setQModalMode('bulk');
+                      handleAddBulkImageFiles(files);
+                    }}
+                  />
+                  {pdfImportStatus && qSaving && (
+                    <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-lg text-xs font-mono text-[#0032A0]">
+                      {pdfImportStatus}
+                    </div>
+                  )}
+                  {qError && needsCloudAuth && (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 space-y-2">
+                      <p className="font-medium leading-relaxed">{qError}</p>
+                      <button
+                        type="button"
+                        disabled={linkingCloud}
+                        onClick={handleInlineLinkCloud}
+                        className="px-3 py-1.5 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-md disabled:opacity-60"
+                      >
+                        {linkingCloud ? 'Linking Cloud Account...' : 'Link Cloud Account Now'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : qModalMode === 'bulk' && !qEditingId ? (
                 <div className="space-y-4">
                   {/* Default Type + Custom Marking + MCQ-Only Guard */}
                   <div className="bg-slate-50 border border-[#E2E8F0] rounded-xl px-3.5 py-3 space-y-2.5">
@@ -3892,7 +4130,28 @@ export const ExamsView: React.FC = () => {
 
             {/* Footer Action Buttons */}
             <div className="flex flex-wrap items-center justify-end gap-2 px-4 sm:px-6 py-3.5 border-t border-[#E2E8F0] bg-slate-50/70 shrink-0">
-              {qModalMode === 'bulk' && !qEditingId ? (
+              {qModalMode === 'pdf' && !qEditingId ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={qSaving || pdfImportDrafts.length === 0}
+                    onClick={() => void handleCommitPdfQuestions(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#059669] hover:bg-emerald-700 text-white rounded-lg disabled:opacity-50"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    Save All {pdfImportDrafts.length} &amp; Share Link
+                  </button>
+                  <button
+                    type="button"
+                    disabled={qSaving || pdfImportDrafts.length === 0}
+                    onClick={() => void handleCommitPdfQuestions(false)}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {qSaving ? 'Syncing...' : `Save All ${pdfImportDrafts.length} PDF Questions & Sync`}
+                  </button>
+                </>
+              ) : qModalMode === 'bulk' && !qEditingId ? (
                 <>
                   <button
                     type="button"
