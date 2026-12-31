@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  detectPdfPageColumns,
+  detectQuestionCropsFromTextItems,
   formatPdfBytes,
   isValidPdfFile,
   normalizeExtractedPdfQuestions,
@@ -97,4 +99,68 @@ describe('pdfQuestionUtils', () => {
     assert.equal(formatPdfBytes(2048), '2.0 KB');
     assert.equal(formatPdfBytes(2 * 1024 * 1024), '2.00 MB');
   });
+
+  it('splits single-column PDF text into ordered Q1, Q2, Q3 crop regions', () => {
+    const items = [
+      { str: '1. Find the derivative of x^2.', x: 60, y: 100, width: 220, height: 14 },
+      { str: '(A) x  (B) 2x  (C) x^2  (D) 2', x: 70, y: 126, width: 210, height: 13 },
+      { str: '2.5 m/s is the initial velocity.', x: 70, y: 148, width: 200, height: 13 },
+      { str: '2. Unit of force is:', x: 60, y: 210, width: 160, height: 14 },
+      { str: '(A) Joule  (B) Newton  (C) Watt  (D) Ohm', x: 70, y: 236, width: 250, height: 13 },
+      { str: 'Q3. Value of pi is approximately:', x: 60, y: 310, width: 220, height: 14 },
+      { str: '(A) 2.14  (B) 3.14  (C) 4.14  (D) 1.41', x: 70, y: 336, width: 240, height: 13 },
+    ];
+    assert.equal(detectPdfPageColumns(items, 800), null);
+    const crops = detectQuestionCropsFromTextItems(items, 800, 1100);
+    assert.deepEqual(
+      crops.map((c) => c.printedNumber),
+      [1, 2, 3]
+    );
+    assert.ok(crops[0].y < crops[1].y && crops[1].y < crops[2].y);
+    // Ensure Q1 crop contains the "2.5 m/s" line without falsely splitting it
+    assert.ok(crops[0].y + crops[0].height > 148);
+  });
+
+  it('detects two-column exam papers and returns Q1, Q2, Q3, Q4 in reading order', () => {
+    const items = [
+      // Left column
+      { str: '1. Left top question stem', x: 50, y: 100, width: 210, height: 13 },
+      { str: '(A) Opt1', x: 60, y: 124, width: 80, height: 12 },
+      { str: '(B) Opt2', x: 180, y: 124, width: 80, height: 12 },
+      { str: '(C) Opt3', x: 60, y: 144, width: 80, height: 12 },
+      { str: '(D) Opt4', x: 180, y: 144, width: 80, height: 12 },
+      { str: '2. Left bottom question stem', x: 50, y: 260, width: 220, height: 13 },
+      { str: '(A) Opt1', x: 60, y: 284, width: 80, height: 12 },
+      { str: '(B) Opt2', x: 180, y: 284, width: 80, height: 12 },
+      { str: '(C) Opt3', x: 60, y: 304, width: 80, height: 12 },
+      // Right column
+      { str: '3. Right top question stem', x: 470, y: 100, width: 220, height: 13 },
+      { str: '(A) Opt1', x: 480, y: 124, width: 80, height: 12 },
+      { str: '(B) Opt2', x: 600, y: 124, width: 80, height: 12 },
+      { str: '(C) Opt3', x: 480, y: 144, width: 80, height: 12 },
+      { str: '(D) Opt4', x: 600, y: 144, width: 80, height: 12 },
+      { str: '4. Right bottom question stem', x: 470, y: 260, width: 230, height: 13 },
+      { str: '(A) Opt1', x: 480, y: 284, width: 80, height: 12 },
+      { str: '(B) Opt2', x: 600, y: 284, width: 80, height: 12 },
+      { str: '(C) Opt3', x: 480, y: 304, width: 80, height: 12 },
+    ];
+    const splitX = detectPdfPageColumns(items, 800);
+    assert.ok(splitX !== null && splitX > 300 && splitX < 500);
+    const crops = detectQuestionCropsFromTextItems(items, 800, 1100);
+    assert.deepEqual(
+      crops.map((c) => ({ n: c.printedNumber, col: c.column })),
+      [
+        { n: 1, col: 0 },
+        { n: 2, col: 0 },
+        { n: 3, col: 1 },
+        { n: 4, col: 1 },
+      ]
+    );
+  });
+
+  it('returns empty crops for scanned/empty PDF text layers so whole-page fallback runs', () => {
+    assert.deepEqual(detectQuestionCropsFromTextItems([], 800, 1100), []);
+    assert.deepEqual(detectPdfPageColumns([], 800), null);
+  });
 });
+

@@ -16,6 +16,8 @@ import {
   BarChart3,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Database,
   Edit2,
   FileText,
@@ -351,6 +353,7 @@ export const ExamsView: React.FC = () => {
   const [pdfImportDrafts, setPdfImportDrafts] = useState<PdfQuestionDraft[]>([]);
   const [pdfAttachOriginal, setPdfAttachOriginal] = useState(true);
   const [pdfImportStatus, setPdfImportStatus] = useState('');
+  const [bulkPreviewIdx, setBulkPreviewIdx] = useState<number | null>(null);
   const [linkingCloud, setLinkingCloud] = useState(false);
   const qUploadInputRef = useRef<HTMLInputElement | null>(null);
   const qReplaceInputRef = useRef<HTMLInputElement | null>(null);
@@ -3496,9 +3499,13 @@ export const ExamsView: React.FC = () => {
                     disabled={qSaving}
                     onStatusChange={setPdfImportStatus}
                     onErrorChange={setQError}
-                    onSendImagesToBulk={(files) => {
+                    onSendImagesToBulk={(files, summaryMessage) => {
                       setQModalMode('bulk');
                       handleAddBulkImageFiles(files);
+                      if (summaryMessage) {
+                        setBulkStatusText(summaryMessage);
+                        pushToast(summaryMessage);
+                      }
                     }}
                   />
                   {pdfImportStatus && qSaving && (
@@ -3727,11 +3734,18 @@ export const ExamsView: React.FC = () => {
                                 <span className="text-xs font-mono font-bold text-[#0032A0] w-7 shrink-0">
                                   Q{idx + 1}
                                 </span>
-                                <img
-                                  src={item.previewUrl}
-                                  alt={item.fileName}
-                                  className="w-11 h-9 object-contain bg-slate-50 border border-[#E2E8F0] rounded shrink-0"
-                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setBulkPreviewIdx(idx)}
+                                  title={`Inspect Q${idx + 1} (${item.fileName})`}
+                                  className="w-12 h-10 bg-slate-50 border border-[#E2E8F0] hover:border-[#0032A0] rounded shrink-0 overflow-hidden transition-colors cursor-zoom-in"
+                                >
+                                  <img
+                                    src={item.previewUrl}
+                                    alt={item.fileName}
+                                    className="w-full h-full object-contain"
+                                  />
+                                </button>
                                 <div className="min-w-0 flex-1">
                                   <p className="text-xs font-mono text-slate-700 truncate">
                                     {item.fileName}
@@ -4270,6 +4284,160 @@ export const ExamsView: React.FC = () => {
           onCopied={(msg) => pushToast(msg)}
         />
       )}
+
+      {/* One-by-One Q1, Q2, Q3 Cropped Image Inspector */}
+      {bulkPreviewIdx !== null && bulkImages[bulkPreviewIdx] && (() => {
+        const previewItem = bulkImages[bulkPreviewIdx];
+        return (
+          <div
+            className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4"
+            onClick={() => setBulkPreviewIdx(null)}
+          >
+            <div
+              className="bg-white rounded-xl border border-[#E2E8F0] shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[#E2E8F0] bg-slate-50">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="px-2.5 py-0.5 rounded bg-[#0032A0] text-white text-xs font-mono font-bold">
+                    Q{bulkPreviewIdx + 1}
+                  </span>
+                  <span className="text-xs font-mono text-slate-600 truncate">
+                    {previewItem.fileName} · {bulkPreviewIdx + 1} of {bulkImages.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBulkPreviewIdx(null)}
+                  className="p-1.5 text-slate-500 hover:bg-slate-200 rounded-md"
+                  aria-label="Close image preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-auto p-4 bg-slate-100 flex items-center justify-center min-h-[260px]">
+                <img
+                  src={previewItem.previewUrl}
+                  alt={`Q${bulkPreviewIdx + 1} ${previewItem.fileName}`}
+                  className="max-w-full max-h-[60vh] object-contain bg-white border border-[#E2E8F0] rounded shadow-sm"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-[#E2E8F0] bg-white">
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden">
+                    {(
+                      [
+                        { mode: 'SINGLE_MCQ', short: 'Single' },
+                        { mode: 'MULTI_MCQ', short: 'Multi' },
+                        { mode: 'NUMERICAL', short: 'Num' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.mode}
+                        type="button"
+                        onClick={() => handleSetBulkItemMode(previewItem.id, m.mode)}
+                        className={`px-2 py-1 text-[10px] font-semibold ${
+                          previewItem.questionType === m.mode
+                            ? 'bg-[#0F172A] text-white'
+                            : 'bg-white text-slate-500 hover:bg-slate-50'
+                        }`}
+                      >
+                        {m.short}
+                      </button>
+                    ))}
+                  </div>
+                  {previewItem.questionType === 'NUMERICAL' ? (
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={previewItem.answerKey}
+                      onChange={(e) => {
+                        const sanitized = sanitizeNumericalInput(e.target.value);
+                        setBulkImages((prev) =>
+                          prev.map((row) =>
+                            row.id === previewItem.id ? { ...row, answerKey: sanitized } : row
+                          )
+                        );
+                      }}
+                      placeholder="Answer"
+                      className="w-24 px-2 py-1 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded-md"
+                    />
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                        const active =
+                          previewItem.questionType === 'MULTI_MCQ'
+                            ? previewItem.answerKey
+                                .split(',')
+                                .map((s) => s.trim())
+                                .includes(letter)
+                            : previewItem.answerKey === letter;
+                        return (
+                          <button
+                            key={letter}
+                            type="button"
+                            onClick={() =>
+                              setBulkImages((prev) =>
+                                prev.map((row) =>
+                                  row.id === previewItem.id
+                                    ? {
+                                        ...row,
+                                        answerKey:
+                                          row.questionType === 'MULTI_MCQ'
+                                            ? toggleMultiAnswerOption(row.answerKey, letter)
+                                            : letter,
+                                      }
+                                    : row
+                                )
+                              )
+                            }
+                            className={`w-7 h-7 text-xs font-mono font-bold rounded border ${
+                              active
+                                ? previewItem.questionType === 'MULTI_MCQ'
+                                  ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                  : 'bg-[#059669] text-white border-[#059669]'
+                                : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-50'
+                            }`}
+                          >
+                            {letter}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={bulkPreviewIdx <= 0}
+                    onClick={() => setBulkPreviewIdx((i) => (i !== null && i > 0 ? i - 1 : i))}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white hover:bg-slate-50 rounded-lg disabled:opacity-40"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    {bulkPreviewIdx > 0 ? `Q${bulkPreviewIdx}` : 'Prev'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkPreviewIdx >= bulkImages.length - 1}
+                    onClick={() =>
+                      setBulkPreviewIdx((i) =>
+                        i !== null && i < bulkImages.length - 1 ? i + 1 : i
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-lg disabled:opacity-40"
+                  >
+                    {bulkPreviewIdx < bulkImages.length - 1 ? `Next (Q${bulkPreviewIdx + 2})` : 'Last'}
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Bottom-Right Stacked Toast Notifications (Matches Screenshot 2) */}
       {toasts.length > 0 && (
