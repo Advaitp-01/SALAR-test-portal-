@@ -242,7 +242,11 @@ export function generateStudentResultPdf(params: GenerateResultPdfParams): { fil
         qr.questionType === 'MULTI_MCQ'
           ? 'MULTI'
           : qr.questionType === 'NUMERICAL' || qr.questionType === 'INTEGER'
-          ? 'NUM'
+          ? 'INT/NUM'
+          : qr.questionType === 'MATRIX'
+          ? 'MATRIX'
+          : qr.questionType === 'PASSAGE'
+          ? 'PASSAGE'
           : 'MCQ';
 
       const marksStr = `${qr.marksAwarded > 0 ? `+${qr.marksAwarded}` : qr.marksAwarded}/${qr.maxMarks}`;

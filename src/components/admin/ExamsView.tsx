@@ -40,12 +40,16 @@ import {
 } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import {
+  isMatrixGridFormat,
   isValidImageFile,
+  normalizeMatrixAnswerKey,
   normalizeMultiAnswerKey,
   parseQuickAnswerKeys,
   sanitizeNumericalInput,
   sortImageFilesNaturally,
+  getSubjectBadgeStyle,
   summarizeBulkDrafts,
+  summarizeSubjects,
   toggleMultiAnswerOption,
   validateBulkDrafts,
   type BulkImageDraft,
@@ -66,10 +70,12 @@ import { useAuth } from '../../context/AuthContext';
 import { mergeExamAttempts, useAdminServerCbtSync } from '../../lib/cbtAdminSync';
 import {
   validatePdfQuestionDrafts,
+  type DetectedPassageEntry,
   type DetectedPdfAnswerEntry,
   type PdfQuestionDraft,
 } from '../../lib/pdfQuestionUtils';
 import { CBTExamInterface } from '../CBTExamInterface';
+import { MatrixMatchGrid } from '../common/MatrixMatchGrid';
 import { MathText } from '../MathText';
 import { PdfQuestionImportPanel } from './PdfQuestionImportPanel';
 import { ShareExamModal } from './ShareExamModal';
@@ -158,6 +164,8 @@ const QUESTION_SUBJECT_OPTIONS = [
   'Chemistry',
   'Mathematics',
   'Biology',
+  'Mental Ability',
+  'Other',
   'Combined PCMB',
   'Combined PCM',
 ];
@@ -356,6 +364,9 @@ export const ExamsView: React.FC = () => {
   const [pdfImportStatus, setPdfImportStatus] = useState('');
   const [bulkPreviewIdx, setBulkPreviewIdx] = useState<number | null>(null);
   const [bulkViewMode, setBulkViewMode] = useState<'paper' | 'single' | 'compact'>('paper');
+  const [bulkTypeFilter, setBulkTypeFilter] = useState<'ALL' | BulkQuestionMode>('ALL');
+  const [bulkSubjectFilter, setBulkSubjectFilter] = useState<string>('ALL');
+  const [savedSubjectFilter, setSavedSubjectFilter] = useState<string>('ALL');
   const [bulkSingleIdx, setBulkSingleIdx] = useState(0);
   const [linkingCloud, setLinkingCloud] = useState(false);
   const qUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -1322,7 +1333,12 @@ export const ExamsView: React.FC = () => {
 
   const handleAddBulkImageFiles = (
     fileList: FileList | File[],
-    autoAnswerKeys?: Map<number, DetectedPdfAnswerEntry>
+    autoAnswerKeys?: Map<number, DetectedPdfAnswerEntry>,
+    meta?: {
+      detectedTypes?: Map<number, BulkQuestionMode>;
+      detectedSubjects?: Map<number, string>;
+      detectedPassages?: Map<number, DetectedPassageEntry>;
+    }
   ) => {
     const valid = sortImageFilesNaturally(Array.from(fileList).filter(isValidImageFile));
     if (valid.length === 0) {
@@ -1330,22 +1346,45 @@ export const ExamsView: React.FC = () => {
       return;
     }
     setQError('');
+    const passageUrlCache = new Map<File, string>();
     const defaultAnswer =
-      bulkDefaultMode === 'NUMERICAL' ? '' : bulkDefaultMode === 'MULTI_MCQ' ? 'A,B' : 'A';
+      bulkDefaultMode === 'NUMERICAL' ? '' : bulkDefaultMode === 'MULTI_MCQ' ? 'A,B' : bulkDefaultMode === 'MATRIX' ? '' : 'A';
     const newDrafts: BulkImageDraft[] = valid.map((file, idx) => {
       const qNumMatch = file.name.match(/^Q(\d+)\./i);
       const qNum = qNumMatch ? Number(qNumMatch[1]) : idx + 1;
       const detected = autoAnswerKeys?.get(qNum);
-      const qType: BulkQuestionMode = detected
-        ? bulkMcqOnly && detected.questionType === 'NUMERICAL'
-          ? 'SINGLE_MCQ'
-          : detected.questionType
-        : bulkDefaultMode;
+      const autoType = meta?.detectedTypes?.get(qNum);
+      const autoSubject = meta?.detectedSubjects?.get(qNum);
+      const passage = meta?.detectedPassages?.get(qNum);
+      let qType: BulkQuestionMode = bulkDefaultMode;
+      if (detected) {
+        qType = bulkMcqOnly && detected.questionType === 'NUMERICAL' ? 'SINGLE_MCQ' : detected.questionType;
+      } else if (autoType) {
+        qType = bulkMcqOnly && autoType === 'NUMERICAL' ? 'SINGLE_MCQ' : autoType;
+      }
+      // Keep Passage label/type even when answer key is a single MCQ letter
+      if (passage && passage.label !== 'Direction' && qType === 'SINGLE_MCQ') {
+        qType = 'PASSAGE';
+      }
       const qKey = detected
         ? bulkMcqOnly && detected.questionType === 'NUMERICAL'
           ? ''
           : detected.answerKey
+        : qType === 'MATRIX'
+        ? ''
+        : qType === 'NUMERICAL'
+        ? ''
         : defaultAnswer;
+
+      let passagePreviewUrl: string | undefined;
+      if (passage?.imageFile) {
+        passagePreviewUrl = passageUrlCache.get(passage.imageFile);
+        if (!passagePreviewUrl) {
+          passagePreviewUrl = URL.createObjectURL(passage.imageFile);
+          passageUrlCache.set(passage.imageFile, passagePreviewUrl);
+        }
+      }
+
       return {
         id: `blk_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
         file,
@@ -1353,7 +1392,12 @@ export const ExamsView: React.FC = () => {
         previewUrl: URL.createObjectURL(file),
         questionType: qType,
         answerKey: qKey,
-        detectedBy: detected ? 'PASTE' : 'DEFAULT',
+        detectedBy: detected ? 'PASTE' : autoType ? 'AI' : 'DEFAULT',
+        subject: autoSubject,
+        passageLabel: passage?.label,
+        passageFile: passage?.imageFile,
+        passagePreviewUrl,
+        passageText: passage?.text,
       };
     });
     setBulkImages((prev) => {
@@ -1363,8 +1407,10 @@ export const ExamsView: React.FC = () => {
       );
       return combined;
     });
-    if (autoAnswerKeys && autoAnswerKeys.size > 0) {
+    if ((autoAnswerKeys && autoAnswerKeys.size > 0) || meta?.detectedTypes?.size || meta?.detectedSubjects?.size) {
       setBulkViewMode('paper');
+      setBulkTypeFilter('ALL');
+      setBulkSubjectFilter('ALL');
       setBulkSingleIdx(0);
     } else {
       pushToast(`Prepared ${valid.length} image(s) in order!`);
@@ -1386,9 +1432,14 @@ export const ExamsView: React.FC = () => {
     let nextKey = item.answerKey;
     if (nextMode === 'NUMERICAL') {
       nextKey = /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(item.answerKey.trim()) ? item.answerKey.trim() : '';
+    } else if (nextMode === 'MATRIX') {
+      nextKey = normalizeMatrixAnswerKey(item.answerKey);
     } else if (nextMode === 'MULTI_MCQ') {
       const norm = normalizeMultiAnswerKey(item.answerKey);
       nextKey = norm || 'A,B';
+    } else if (nextMode === 'PASSAGE') {
+      const norm = normalizeMultiAnswerKey(item.answerKey);
+      nextKey = norm || 'A';
     } else {
       const single = normalizeMultiAnswerKey(item.answerKey).split(',')[0];
       nextKey = single || 'A';
@@ -1426,7 +1477,10 @@ export const ExamsView: React.FC = () => {
         if (item.questionType === 'NUMERICAL') {
           return { ...item, answerKey: sanitizeNumericalInput(rawValue) };
         }
-        if (item.questionType === 'MULTI_MCQ') {
+        if (item.questionType === 'MATRIX') {
+          return { ...item, answerKey: normalizeMatrixAnswerKey(rawValue) };
+        }
+        if (item.questionType === 'MULTI_MCQ' || item.questionType === 'PASSAGE') {
           return { ...item, answerKey: normalizeMultiAnswerKey(rawValue) };
         }
         return { ...item, answerKey: rawValue.toUpperCase() };
@@ -1451,8 +1505,8 @@ export const ExamsView: React.FC = () => {
     if (parsed.size === 0) {
       setQError(
         bulkMcqOnly
-          ? 'No MCQ keys detected. Paste keys like "1 B 2 B 3 C 4 D" or "1. A, 2. A,C" (disable MCQ Only to allow numerical keys).'
-          : 'Could not detect keys. Try "1.A  2.A,C  3.42  4.-3.5" or "1 B 2 B 3 C 4 D".'
+          ? 'No MCQ keys detected. Paste keys like "1 B 2 B 3 C 4 D" or "1. A, 2. A,C" (disable MCQ Only to allow numerical/matrix keys).'
+          : 'Could not detect keys. Try "1.A  2.A,C  3.42  4.A-p,q;B-r;C-s;D-p".'
       );
       return;
     }
@@ -1624,6 +1678,17 @@ export const ExamsView: React.FC = () => {
         );
       }
 
+      // Upload shared Passage / Direction images once each (deduplicated by File reference)
+      const passageUploadedUrls = new Map<File, string>();
+      const uniquePassageFiles = Array.from(
+        new Set(bulkImages.map((it) => it.passageFile).filter((f): f is File => Boolean(f)))
+      );
+      for (const pf of uniquePassageFiles) {
+        setBulkStatusText(`Uploading shared passage (${passageUploadedUrls.size + 1}/${uniquePassageFiles.length})...`);
+        const pRes = await uploadFileToServer(pf);
+        passageUploadedUrls.set(pf, pRes.url);
+      }
+
       setBulkStatusText('Reading existing exam structure...');
       const existingSnap = await getDocs(collection(db, 'exams', targetExam.id, 'questions'));
       const currentDocs: Array<{ id: string } & Partial<ExamQuestion>> = existingSnap.docs.map((d) => ({
@@ -1649,27 +1714,35 @@ export const ExamsView: React.FC = () => {
           const displayNum = currentDocs.length + i + 1;
           const qRef = doc(collection(db, 'exams', targetExam.id, 'questions'));
           const isNumerical = item.questionType === 'NUMERICAL';
+          const isMatrixGrid = item.questionType === 'MATRIX' && isMatrixGridFormat(item.answerKey);
           const normalizedKey =
-            item.questionType === 'MULTI_MCQ'
+            item.questionType === 'MULTI_MCQ' || item.questionType === 'PASSAGE'
               ? normalizeMultiAnswerKey(item.answerKey)
+              : item.questionType === 'MATRIX'
+              ? normalizeMatrixAnswerKey(item.answerKey)
               : item.answerKey.trim().toUpperCase();
+          const passageUrl = item.passageFile ? passageUploadedUrls.get(item.passageFile) : undefined;
           batch.set(qRef, {
             examId: targetExam.id,
             examStatus: targetExam.status,
             orderIndex: orderIdx,
             title: `Question ${displayNum}`,
-            subject: qSubject,
+            subject: item.subject || qSubject,
             questionText: '',
             questionImageUrl: uploadedUrls[i],
+            ...(passageUrl ? { passageImageUrl: passageUrl } : {}),
+            ...(item.passageLabel ? { passageLabel: item.passageLabel } : {}),
+            ...(item.passageText ? { passageText: item.passageText } : {}),
             questionType: item.questionType,
-            options: isNumerical
-              ? []
-              : [
-                  { id: 'A', text: '' },
-                  { id: 'B', text: '' },
-                  { id: 'C', text: '' },
-                  { id: 'D', text: '' },
-                ],
+            options:
+              isNumerical || isMatrixGrid
+                ? []
+                : [
+                    { id: 'A', text: '' },
+                    { id: 'B', text: '' },
+                    { id: 'C', text: '' },
+                    { id: 'D', text: '' },
+                  ],
             correctAnswer: normalizedKey,
             explanation: '',
             positiveMarks: pos,
@@ -3177,60 +3250,141 @@ export const ExamsView: React.FC = () => {
                         </div>
                       )}
 
-                      {questionSubView === 'list' && (
-                        <div className="space-y-3">
-                          {examQuestions.length === 0 ? (
-                            <div className="border border-dashed border-[#E2E8F0] rounded-xl p-8 text-center text-xs text-slate-500">
-                              No questions added yet. Click &ldquo;Add Question [Q1]&rdquo; above to type or paste a screenshot!
-                            </div>
-                          ) : (
-                            examQuestions.map((q, idx) => (
-                              <div key={q.id} className="border border-[#E2E8F0] rounded-lg p-4 space-y-2">
-                                <div className="flex items-center justify-between gap-2 text-xs font-mono">
-                                  <span className="font-bold text-[#0032A0]">
-                                    Q{idx + 1} · {q.subject || editingExam.subject || 'Combined PCMB'} · {q.questionType} · +{q.positiveMarks}/-{q.negativeMarks}
-                                  </span>
-                                  <div className="flex items-center gap-1">
+                      {questionSubView === 'list' && (() => {
+                        const savedSubjectList = summarizeSubjects(
+                          examQuestions,
+                          editingExam.subject || 'Combined PCMB'
+                        );
+                        const filteredSaved = examQuestions
+                          .map((q, idx) => ({ q, idx, subj: (q.subject || editingExam.subject || 'Combined PCMB').trim() }))
+                          .filter(({ subj }) => savedSubjectFilter === 'ALL' || subj === savedSubjectFilter);
+                        return (
+                          <div className="space-y-3">
+                            {examQuestions.length > 0 && savedSubjectList.length >= 2 && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                                <button
+                                  type="button"
+                                  onClick={() => setSavedSubjectFilter('ALL')}
+                                  className={`px-2.5 py-1 rounded-md border transition-colors ${
+                                    savedSubjectFilter === 'ALL'
+                                      ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  All ({examQuestions.length})
+                                </button>
+                                {savedSubjectList.map(({ subject: sName, count }) => {
+                                  const st = getSubjectBadgeStyle(sName);
+                                  const active = savedSubjectFilter === sName;
+                                  return (
                                     <button
+                                      key={sName}
                                       type="button"
-                                      onClick={() => openQuestionEditorForExam(editingExam, q, idx)}
-                                      className="text-slate-600 hover:text-[#0032A0] hover:bg-blue-50 p-1 rounded"
-                                      title={`Edit Q${idx + 1}`}
+                                      onClick={() => setSavedSubjectFilter(sName)}
+                                      className={`px-2.5 py-1 rounded-md border transition-colors ${
+                                        active ? st.chipActive : st.chipIdle
+                                      }`}
                                     >
-                                      <Edit2 className="w-4 h-4" />
+                                      {sName} ({count})
                                     </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteExamQuestion(q)}
-                                      className="text-red-600 hover:bg-red-50 p-1 rounded"
-                                      title={`Delete Q${idx + 1}`}
-                                    >
-                                      <Trash2 className="w-4 h-4" />
-                                    </button>
-                                  </div>
-                                </div>
-                                {q.questionText && (
-                                  <div className="text-sm text-slate-800">
-                                    <MathText text={q.questionText} />
-                                  </div>
-                                )}
-                                {q.questionImageUrl && (
-                                  <div className="bg-white py-1">
-                                    <img
-                                      src={q.questionImageUrl}
-                                      alt={`Question ${idx + 1}`}
-                                      className="max-w-full w-auto h-auto max-h-[380px] object-contain"
-                                    />
-                                  </div>
-                                )}
-                                <p className="text-xs font-mono text-emerald-700 font-semibold">
-                                  Answer Key: {q.correctAnswer}
-                                </p>
+                                  );
+                                })}
                               </div>
-                            ))
-                          )}
-                        </div>
-                      )}
+                            )}
+                            {examQuestions.length === 0 ? (
+                              <div className="border border-dashed border-[#E2E8F0] rounded-xl p-8 text-center text-xs text-slate-500">
+                                No questions added yet. Click &ldquo;Add Question [Q1]&rdquo; above to type or paste a screenshot!
+                              </div>
+                            ) : (
+                              <div className="bg-white border border-[#E2E8F0] rounded-xl divide-y divide-slate-200 overflow-hidden">
+                                {filteredSaved.map(({ q, idx, subj }, renderIdx) => {
+                                  const prevSubj = renderIdx > 0 ? filteredSaved[renderIdx - 1].subj : null;
+                                  const showSubjBanner = savedSubjectList.length >= 2 && subj !== prevSubj;
+                                  const st = getSubjectBadgeStyle(subj);
+                                  const sectionTotal = savedSubjectList.find((x) => x.subject === subj)?.count;
+                                  return (
+                                    <React.Fragment key={q.id}>
+                                      {showSubjBanner && (
+                                        <div className={`px-4 py-2 border-y flex items-center justify-between text-xs font-bold uppercase tracking-wider ${st.headerBg} ${st.headerText}`}>
+                                          <span className="inline-flex items-center gap-2">
+                                            <span className={`w-2.5 h-2.5 rounded-full ${st.dot}`} />
+                                            {subj}
+                                          </span>
+                                          {sectionTotal ? (
+                                            <span className="font-mono text-[10px] font-semibold normal-case tracking-normal opacity-80">
+                                              {sectionTotal} question{sectionTotal === 1 ? '' : 's'}
+                                            </span>
+                                          ) : null}
+                                        </div>
+                                      )}
+                                      <div className="px-4 sm:px-5 py-3.5 bg-white space-y-2">
+                                        {q.passageImageUrl && (
+                                          <div className="bg-teal-50/40 border border-teal-200 rounded-lg p-2.5">
+                                            <p className="text-[10px] font-mono font-bold uppercase tracking-wider text-teal-800 mb-1">
+                                              {q.passageLabel || 'Passage'}
+                                            </p>
+                                            <img
+                                              src={q.passageImageUrl}
+                                              alt={q.passageLabel || 'Passage'}
+                                              className="max-w-full w-auto h-auto object-contain bg-white block"
+                                            />
+                                          </div>
+                                        )}
+                                        {q.questionText && (
+                                          <div className="text-sm text-slate-800">
+                                            <MathText text={q.questionText} />
+                                          </div>
+                                        )}
+                                        {q.questionImageUrl && (
+                                          <div className="bg-white py-1 text-left">
+                                            <img
+                                              src={q.questionImageUrl}
+                                              alt={`Question ${idx + 1}`}
+                                              className="max-w-full w-auto h-auto object-contain block"
+                                            />
+                                          </div>
+                                        )}
+                                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs font-mono">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <span className="font-bold text-[#0032A0]">Q{idx + 1}</span>
+                                            <span className={`px-1.5 py-0.5 text-[10px] font-bold uppercase rounded border ${st.badge}`}>
+                                              {subj}
+                                            </span>
+                                            <span className="text-slate-500 text-[11px]">
+                                              {q.questionType} · +{q.positiveMarks}/-{q.negativeMarks}
+                                            </span>
+                                            <span className="text-emerald-700 font-semibold">
+                                              Key: {q.correctAnswer}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              onClick={() => openQuestionEditorForExam(editingExam, q, idx)}
+                                              className="text-slate-600 hover:text-[#0032A0] hover:bg-blue-50 p-1 rounded"
+                                              title={`Edit Q${idx + 1}`}
+                                            >
+                                              <Edit2 className="w-4 h-4" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteExamQuestion(q)}
+                                              className="text-red-600 hover:bg-red-50 p-1 rounded"
+                                              title={`Delete Q${idx + 1}`}
+                                            >
+                                              <Trash2 className="w-4 h-4" />
+                                            </button>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </React.Fragment>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </>
                   )}
                 </div>
@@ -3533,11 +3687,13 @@ export const ExamsView: React.FC = () => {
                     disabled={qSaving}
                     onStatusChange={setPdfImportStatus}
                     onErrorChange={setQError}
-                    onSendImagesToBulk={(files, summaryMessage, autoAnswerKeys) => {
+                    onSendImagesToBulk={(files, summaryMessage, autoAnswerKeys, meta) => {
                       setQModalMode('bulk');
                       setBulkViewMode('paper');
+                      setBulkTypeFilter('ALL');
+                      setBulkSubjectFilter('ALL');
                       setBulkSingleIdx(0);
-                      handleAddBulkImageFiles(files, autoAnswerKeys);
+                      handleAddBulkImageFiles(files, autoAnswerKeys, meta);
                       if (summaryMessage) {
                         setBulkStatusText(summaryMessage);
                         pushToast(summaryMessage);
@@ -3690,20 +3846,100 @@ export const ExamsView: React.FC = () => {
                   {/* Smart Answer Key Paste + AI Detection + Scrollable Prepared List */}
                   {bulkImages.length > 0 && (() => {
                     const summary = summarizeBulkDrafts(bulkImages);
+                    const subjectSummary = summarizeSubjects(bulkImages);
+                    const hasDetectedSubjects = subjectSummary.length > 0;
+                    const filteredBulkEntries = bulkImages
+                      .map((item, idx) => ({ item, idx }))
+                      .filter(
+                        ({ item }) =>
+                          (bulkTypeFilter === 'ALL' || item.questionType === bulkTypeFilter) &&
+                          (bulkSubjectFilter === 'ALL' || (item.subject || qSubject) === bulkSubjectFilter)
+                      );
+                    const TYPE_BADGE: Record<BulkQuestionMode, { label: string; cls: string }> = {
+                      SINGLE_MCQ: { label: 'Single', cls: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+                      MULTI_MCQ: { label: 'Multi', cls: 'bg-blue-50 text-[#0032A0] border-blue-200' },
+                      NUMERICAL: { label: 'Int/Num', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+                      MATRIX: { label: 'Matrix', cls: 'bg-purple-50 text-purple-800 border-purple-200' },
+                      PASSAGE: { label: 'Passage', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
+                    };
+                    const TYPE_MODES: ReadonlyArray<{ mode: BulkQuestionMode; short: string }> = [
+                      { mode: 'SINGLE_MCQ', short: 'Single' },
+                      { mode: 'MULTI_MCQ', short: 'Multi' },
+                      { mode: 'NUMERICAL', short: 'Int/Num' },
+                      { mode: 'MATRIX', short: 'Matrix' },
+                      { mode: 'PASSAGE', short: 'Passage' },
+                    ];
                     return (
                       <div className="space-y-3">
-                        {/* AI Smart Tools + Summary Counts */}
+                        {/* AI Smart Tools + Interactive Type Filter Counts */}
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                            <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                            <button
+                              type="button"
+                              onClick={() => setBulkTypeFilter('ALL')}
+                              className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                bulkTypeFilter === 'ALL'
+                                  ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                              }`}
+                            >
+                              All: {bulkImages.length}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBulkTypeFilter('SINGLE_MCQ')}
+                              className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                bulkTypeFilter === 'SINGLE_MCQ'
+                                  ? 'bg-emerald-700 text-white border-emerald-700'
+                                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                              }`}
+                            >
                               Single: {summary.singleCount}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-blue-50 text-[#0032A0] border border-blue-200 font-semibold">
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBulkTypeFilter('MULTI_MCQ')}
+                              className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                bulkTypeFilter === 'MULTI_MCQ'
+                                  ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                  : 'bg-blue-50 text-[#0032A0] border-blue-200 hover:bg-blue-100'
+                              }`}
+                            >
                               Multi: {summary.multiCount}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
-                              Numerical: {summary.numericalCount}
-                            </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBulkTypeFilter('NUMERICAL')}
+                              className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                bulkTypeFilter === 'NUMERICAL'
+                                  ? 'bg-amber-700 text-white border-amber-700'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                              }`}
+                            >
+                              Int/Num: {summary.numericalCount}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBulkTypeFilter('MATRIX')}
+                              className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                bulkTypeFilter === 'MATRIX'
+                                  ? 'bg-purple-700 text-white border-purple-700'
+                                  : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                              }`}
+                            >
+                              Matrix: {summary.matrixCount}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBulkTypeFilter('PASSAGE')}
+                              className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                                bulkTypeFilter === 'PASSAGE'
+                                  ? 'bg-teal-700 text-white border-teal-700'
+                                  : 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                              }`}
+                            >
+                              Passage: {summary.passageCount}
+                            </button>
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
@@ -3738,6 +3974,42 @@ export const ExamsView: React.FC = () => {
                             </button>
                           </div>
                         </div>
+
+                        {/* Subject Section Filter Chips (PCM / PCMB / Mental Ability / Other) */}
+                        {hasDetectedSubjects && (
+                          <div className="flex flex-wrap items-center gap-1.5 bg-slate-50 border border-[#E2E8F0] rounded-lg px-2.5 py-2 text-[11px] font-semibold">
+                            <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mr-1">
+                              Subjects:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setBulkSubjectFilter('ALL')}
+                              className={`px-2.5 py-0.5 rounded-md border transition-colors ${
+                                bulkSubjectFilter === 'ALL'
+                                  ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              All ({bulkImages.length})
+                            </button>
+                            {subjectSummary.map(({ subject: sName, count }) => {
+                              const st = getSubjectBadgeStyle(sName);
+                              const active = bulkSubjectFilter === sName;
+                              return (
+                                <button
+                                  key={sName}
+                                  type="button"
+                                  onClick={() => setBulkSubjectFilter(sName)}
+                                  className={`px-2.5 py-0.5 rounded-md border transition-colors ${
+                                    active ? st.chipActive : st.chipIdle
+                                  }`}
+                                >
+                                  {sName} ({count})
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
 
                         {/* Quick Paste Smart Auto-Detector */}
                         <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
@@ -3793,128 +4065,228 @@ export const ExamsView: React.FC = () => {
                         </div>
 
                         {bulkViewMode === 'paper' ? (
-                          <div className="max-h-[60vh] overflow-y-auto bg-white border border-[#E2E8F0] rounded-xl divide-y divide-slate-200">
-                            {bulkImages.map((item, idx) => (
-                              <div
-                                key={item.id}
-                                className="px-4 sm:px-5 py-3.5 bg-white hover:bg-slate-50/40 transition-colors"
-                              >
-                                <div
-                                  onClick={() => setBulkPreviewIdx(idx)}
-                                  title="Click to zoom full size"
-                                  className="cursor-zoom-in text-left bg-white"
-                                >
-                                  <img
-                                    src={item.previewUrl}
-                                    alt={`Question ${idx + 1}`}
-                                    className="max-w-full w-auto h-auto max-h-[460px] object-contain block"
-                                  />
-                                </div>
-
-                                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-[11px] font-mono font-bold text-[#0032A0]">
-                                      Q{idx + 1}
-                                    </span>
-                                    {item.questionType === 'NUMERICAL' ? (
-                                      <input
-                                        type="text"
-                                        inputMode="decimal"
-                                        value={item.answerKey}
-                                        onChange={(e) => handleSetBulkItemAnswer(item.id, e.target.value)}
-                                        placeholder="e.g. 42 or -3.5"
-                                        className="w-28 px-2 py-1 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded focus:outline-none focus:border-[#0032A0]"
-                                      />
-                                    ) : item.questionType === 'MULTI_MCQ' ? (
-                                      <div className="flex items-center gap-1.5" title="Select all correct options">
-                                        {(['A', 'B', 'C', 'D'] as const).map((letter) => {
-                                          const picked = item.answerKey.split(',').map((s) => s.trim()).includes(letter);
-                                          return (
-                                            <button
-                                              key={letter}
-                                              type="button"
-                                              onClick={() => handleToggleBulkMultiOption(item.id, letter)}
-                                              className={`min-w-[38px] h-7 px-2.5 text-xs font-mono font-bold rounded border transition-colors ${
-                                                picked
-                                                  ? 'bg-[#0032A0] text-white border-[#0032A0]'
-                                                  : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
-                                              }`}
-                                            >
-                                              ({letter.toLowerCase()})
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                    ) : (
-                                      <div className="flex items-center gap-1.5">
-                                        {(['A', 'B', 'C', 'D'] as const).map((letter) => {
-                                          const active = item.answerKey === letter;
-                                          return (
-                                            <button
-                                              key={letter}
-                                              type="button"
-                                              onClick={() => handleSetBulkItemAnswer(item.id, letter)}
-                                              className={`min-w-[38px] h-7 px-2.5 text-xs font-mono font-bold rounded border transition-colors ${
-                                                active
-                                                  ? 'bg-[#059669] text-white border-[#059669]'
-                                                  : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
-                                              }`}
-                                            >
-                                              ({letter.toLowerCase()})
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                    )}
-                                    {item.answerKey ? (
-                                      <span className="text-[10px] font-mono font-bold text-emerald-700">
-                                        Key: {item.answerKey}
-                                      </span>
-                                    ) : (
-                                      <span className="text-[10px] font-semibold text-amber-700">
-                                        Pick answer
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-[10px] font-mono text-slate-400 hidden sm:inline">
-                                      {item.fileName}
-                                    </span>
-                                    <div className="flex items-center rounded border border-[#E2E8F0] overflow-hidden shrink-0">
-                                      {(
-                                        [
-                                          { mode: 'SINGLE_MCQ', short: 'Single' },
-                                          { mode: 'MULTI_MCQ', short: 'Multi' },
-                                          { mode: 'NUMERICAL', short: 'Num' },
-                                        ] as const
-                                      ).map((m) => (
-                                        <button
-                                          key={m.mode}
-                                          type="button"
-                                          onClick={() => handleSetBulkItemMode(item.id, m.mode)}
-                                          className={`px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                                            item.questionType === m.mode
-                                              ? 'bg-[#0F172A] text-white'
-                                              : 'bg-white text-slate-500 hover:bg-slate-50'
-                                          }`}
-                                        >
-                                          {m.short}
-                                        </button>
-                                      ))}
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemoveBulkImage(item.id)}
-                                      className="p-1 text-red-500 hover:bg-red-50 rounded shrink-0"
-                                      aria-label={`Remove ${item.fileName}`}
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
+                          <div className="max-h-[66vh] overflow-y-auto bg-white border border-[#E2E8F0] rounded-xl divide-y divide-slate-200">
+                            {filteredBulkEntries.length === 0 ? (
+                              <div className="p-8 text-center text-xs text-slate-500">
+                                No questions match this filter. Click <strong>All</strong> to view the full paper.
                               </div>
-                            ))}
+                            ) : (
+                              filteredBulkEntries.map(({ item, idx }, renderIdx) => {
+                                const badge = TYPE_BADGE[item.questionType];
+                                const itemSubj = (item.subject || qSubject).trim();
+                                const prevSubj =
+                                  renderIdx > 0
+                                    ? (filteredBulkEntries[renderIdx - 1].item.subject || qSubject).trim()
+                                    : null;
+                                const showSubjBanner = subjectSummary.length >= 2 && itemSubj !== prevSubj;
+                                const subjStyle = getSubjectBadgeStyle(itemSubj);
+                                const sectionTotal = subjectSummary.find((x) => x.subject === itemSubj)?.count;
+                                const isMatrixGrid =
+                                  item.questionType === 'MATRIX' &&
+                                  (isMatrixGridFormat(item.answerKey) || !['A', 'B', 'C', 'D'].includes(item.answerKey.trim().toUpperCase()));
+                                return (
+                                  <React.Fragment key={item.id}>
+                                    {showSubjBanner && (
+                                      <div className={`sticky top-0 z-10 px-4 sm:px-5 py-2 border-y flex items-center justify-between text-xs font-bold uppercase tracking-wider ${subjStyle.headerBg} ${subjStyle.headerText}`}>
+                                        <span className="inline-flex items-center gap-2">
+                                          <span className={`w-2.5 h-2.5 rounded-full ${subjStyle.dot}`} />
+                                          {itemSubj}
+                                        </span>
+                                        {sectionTotal ? (
+                                          <span className="font-mono text-[10px] font-semibold normal-case tracking-normal opacity-80">
+                                            {sectionTotal} question{sectionTotal === 1 ? '' : 's'}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    )}
+                                    <div className="px-4 sm:px-5 py-3.5 bg-white hover:bg-slate-50/40 transition-colors">
+                                      {item.passagePreviewUrl && (
+                                        <div className="mb-2.5 bg-teal-50/40 border border-teal-200 rounded-lg p-2.5">
+                                          <p className="text-[10px] font-mono font-bold uppercase tracking-wider text-teal-800 mb-1">
+                                            {item.passageLabel || 'Passage'}
+                                          </p>
+                                          <img
+                                            src={item.passagePreviewUrl}
+                                            alt={item.passageLabel || 'Passage'}
+                                            className="max-w-full w-auto h-auto object-contain bg-white block"
+                                          />
+                                        </div>
+                                      )}
+                                      <div
+                                        onClick={() => setBulkPreviewIdx(idx)}
+                                        title="Click to zoom full PDF crop"
+                                        className="cursor-zoom-in text-left bg-white"
+                                      >
+                                        <img
+                                          src={item.previewUrl}
+                                          alt={`Question ${idx + 1}`}
+                                          className="max-w-full w-auto h-auto object-contain block"
+                                        />
+                                      </div>
+
+                                      <div className="mt-2.5 flex flex-wrap items-start justify-between gap-2 pt-2 border-t border-slate-100">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="text-[11px] font-mono font-bold text-[#0032A0]">
+                                            Q{idx + 1}
+                                          </span>
+                                          <select
+                                            value={itemSubj}
+                                            onChange={(e) => {
+                                              const nextSubj = e.target.value;
+                                              setBulkImages((prev) =>
+                                                prev.map((row) =>
+                                                  row.id === item.id ? { ...row, subject: nextSubj } : row
+                                                )
+                                              );
+                                            }}
+                                            aria-label={`Subject for Q${idx + 1}`}
+                                            className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded border cursor-pointer focus:outline-none ${subjStyle.badge}`}
+                                          >
+                                            {QUESTION_SUBJECT_OPTIONS.map((opt) => (
+                                              <option key={opt} value={opt}>
+                                                {opt}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <span className={`px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase rounded border ${badge.cls}`}>
+                                            {badge.label}
+                                          </span>
+
+                                        {item.questionType === 'NUMERICAL' ? (
+                                          <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={item.answerKey}
+                                            onChange={(e) => handleSetBulkItemAnswer(item.id, e.target.value)}
+                                            placeholder="e.g. 4 or -3.5"
+                                            className="w-28 px-2 py-1 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded focus:outline-none focus:border-[#0032A0]"
+                                          />
+                                        ) : item.questionType === 'MATRIX' ? (
+                                          <div className="flex flex-wrap items-center gap-2.5">
+                                            <MatrixMatchGrid
+                                              compact
+                                              value={isMatrixGrid ? item.answerKey : ''}
+                                              onChange={(nextVal) =>
+                                                setBulkImages((prev) =>
+                                                  prev.map((row) =>
+                                                    row.id === item.id ? { ...row, answerKey: nextVal } : row
+                                                  )
+                                                )
+                                              }
+                                            />
+                                            <div className="flex flex-col gap-1">
+                                              <span className="text-[10px] font-mono text-slate-500">Or MCQ option:</span>
+                                              <div className="flex items-center gap-1">
+                                                {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                                  const active = item.answerKey.trim().toUpperCase() === letter;
+                                                  return (
+                                                    <button
+                                                      key={letter}
+                                                      type="button"
+                                                      onClick={() => handleSetBulkItemAnswer(item.id, letter)}
+                                                      className={`min-w-[32px] h-6 px-1.5 text-[10px] font-mono font-bold rounded border transition-colors ${
+                                                        active
+                                                          ? 'bg-purple-700 text-white border-purple-700'
+                                                          : 'bg-white text-slate-700 border-slate-300 hover:border-purple-600'
+                                                      }`}
+                                                    >
+                                                      ({letter.toLowerCase()})
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          </div>
+                                        ) : item.questionType === 'MULTI_MCQ' || item.questionType === 'PASSAGE' ? (
+                                          <div className="flex items-center gap-1.5" title="Select all correct option(s)">
+                                            {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                              const picked = item.answerKey.split(',').map((s) => s.trim()).includes(letter);
+                                              return (
+                                                <button
+                                                  key={letter}
+                                                  type="button"
+                                                  onClick={() => handleToggleBulkMultiOption(item.id, letter)}
+                                                  className={`min-w-[38px] h-7 px-2.5 text-xs font-mono font-bold rounded border transition-colors ${
+                                                    picked
+                                                      ? item.questionType === 'PASSAGE'
+                                                        ? 'bg-teal-700 text-white border-teal-700'
+                                                        : 'bg-[#0032A0] text-white border-[#0032A0]'
+                                                      : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
+                                                  }`}
+                                                >
+                                                  ({letter.toLowerCase()})
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        ) : (
+                                          <div className="flex items-center gap-1.5">
+                                            {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                              const active = item.answerKey === letter;
+                                              return (
+                                                <button
+                                                  key={letter}
+                                                  type="button"
+                                                  onClick={() => handleSetBulkItemAnswer(item.id, letter)}
+                                                  className={`min-w-[38px] h-7 px-2.5 text-xs font-mono font-bold rounded border transition-colors ${
+                                                    active
+                                                      ? 'bg-[#059669] text-white border-[#059669]'
+                                                      : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
+                                                  }`}
+                                                >
+                                                  ({letter.toLowerCase()})
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+
+                                        {item.answerKey ? (
+                                          <span className="text-[10px] font-mono font-bold text-emerald-700">
+                                            Key: {item.answerKey}
+                                          </span>
+                                        ) : (
+                                          <span className="text-[10px] font-semibold text-amber-700">
+                                            Pick answer
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="flex items-center gap-2">
+                                        <span className="text-[10px] font-mono text-slate-400 hidden sm:inline">
+                                          {item.fileName}
+                                        </span>
+                                        <div className="flex items-center rounded border border-[#E2E8F0] overflow-hidden shrink-0">
+                                          {TYPE_MODES.map((m) => (
+                                            <button
+                                              key={m.mode}
+                                              type="button"
+                                              onClick={() => handleSetBulkItemMode(item.id, m.mode)}
+                                              className={`px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                                                item.questionType === m.mode
+                                                  ? 'bg-[#0F172A] text-white'
+                                                  : 'bg-white text-slate-500 hover:bg-slate-50'
+                                              }`}
+                                            >
+                                              {m.short}
+                                            </button>
+                                          ))}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRemoveBulkImage(item.id)}
+                                          className="p-1 text-red-500 hover:bg-red-50 rounded shrink-0"
+                                          aria-label={`Remove ${item.fileName}`}
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                    </div>
+                                  </React.Fragment>
+                                );
+                              })
+                            )}
                           </div>
                         ) : bulkViewMode === 'single' ? (
                           (() => {
@@ -3950,19 +4322,34 @@ export const ExamsView: React.FC = () => {
                                       <span className="px-2.5 py-0.5 rounded bg-[#0032A0] text-white text-xs font-mono font-bold">
                                         Q{safeIdx + 1}
                                       </span>
+                                      <select
+                                        value={(cur.subject || qSubject).trim()}
+                                        onChange={(e) => {
+                                          const nextSubj = e.target.value;
+                                          setBulkImages((prev) =>
+                                            prev.map((row) =>
+                                              row.id === cur.id ? { ...row, subject: nextSubj } : row
+                                            )
+                                          );
+                                        }}
+                                        aria-label={`Subject for Q${safeIdx + 1}`}
+                                        className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded border cursor-pointer focus:outline-none ${
+                                          getSubjectBadgeStyle(cur.subject || qSubject).badge
+                                        }`}
+                                      >
+                                        {QUESTION_SUBJECT_OPTIONS.map((opt) => (
+                                          <option key={opt} value={opt}>
+                                            {opt}
+                                          </option>
+                                        ))}
+                                      </select>
                                       <span className="text-xs font-mono text-slate-500">
                                         of {bulkImages.length} · {cur.fileName}
                                       </span>
                                     </div>
                                     <div className="flex items-center gap-2">
                                       <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden shrink-0">
-                                        {(
-                                          [
-                                            { mode: 'SINGLE_MCQ', short: 'Single' },
-                                            { mode: 'MULTI_MCQ', short: 'Multi' },
-                                            { mode: 'NUMERICAL', short: 'Num' },
-                                          ] as const
-                                        ).map((m) => (
+                                        {TYPE_MODES.map((m) => (
                                           <button
                                             key={m.mode}
                                             type="button"
@@ -3987,6 +4374,19 @@ export const ExamsView: React.FC = () => {
                                     </div>
                                   </div>
 
+                                  {cur.passagePreviewUrl && (
+                                    <div className="mx-5 mt-4 bg-teal-50/40 border border-teal-200 rounded-lg p-3">
+                                      <p className="text-[10px] font-mono font-bold uppercase tracking-wider text-teal-800 mb-1">
+                                        {cur.passageLabel || 'Passage'}
+                                      </p>
+                                      <img
+                                        src={cur.passagePreviewUrl}
+                                        alt={cur.passageLabel || 'Passage'}
+                                        className="max-w-full w-auto h-auto object-contain bg-white block"
+                                      />
+                                    </div>
+                                  )}
+
                                   <div
                                     onClick={() => setBulkPreviewIdx(safeIdx)}
                                     className="px-5 py-5 bg-white flex justify-start cursor-zoom-in min-h-[160px]"
@@ -3994,12 +4394,12 @@ export const ExamsView: React.FC = () => {
                                     <img
                                       src={cur.previewUrl}
                                       alt={`Question ${safeIdx + 1}`}
-                                      className="max-w-full w-auto h-auto max-h-[48vh] object-contain"
+                                      className="max-w-full w-auto h-auto object-contain"
                                     />
                                   </div>
 
                                   <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-50 border-t border-[#E2E8F0]">
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                       <span className="text-xs font-semibold text-slate-600">Answer:</span>
                                       {cur.questionType === 'NUMERICAL' ? (
                                         <input
@@ -4010,7 +4410,37 @@ export const ExamsView: React.FC = () => {
                                           placeholder="e.g. 42"
                                           className="w-28 px-2.5 py-1.5 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded-md"
                                         />
-                                      ) : cur.questionType === 'MULTI_MCQ' ? (
+                                      ) : cur.questionType === 'MATRIX' ? (
+                                        <div className="flex flex-wrap items-center gap-3">
+                                          <MatrixMatchGrid
+                                            compact
+                                            value={isMatrixGridFormat(cur.answerKey) ? cur.answerKey : ''}
+                                            onChange={(nextVal) =>
+                                              setBulkImages((prev) =>
+                                                prev.map((row) =>
+                                                  row.id === cur.id ? { ...row, answerKey: nextVal } : row
+                                                )
+                                              )
+                                            }
+                                          />
+                                          <div className="flex items-center gap-1">
+                                            {(['A', 'B', 'C', 'D'] as const).map((letter) => (
+                                              <button
+                                                key={letter}
+                                                type="button"
+                                                onClick={() => handleSetBulkItemAnswer(cur.id, letter)}
+                                                className={`min-w-[34px] h-7 px-2 text-xs font-mono font-bold rounded border ${
+                                                  cur.answerKey.trim().toUpperCase() === letter
+                                                    ? 'bg-purple-700 text-white border-purple-700'
+                                                    : 'bg-white text-slate-700 border-slate-300'
+                                                }`}
+                                              >
+                                                ({letter.toLowerCase()})
+                                              </button>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      ) : cur.questionType === 'MULTI_MCQ' || cur.questionType === 'PASSAGE' ? (
                                         (['A', 'B', 'C', 'D'] as const).map((letter) => {
                                           const picked = cur.answerKey.split(',').map((s) => s.trim()).includes(letter);
                                           return (
@@ -4020,11 +4450,13 @@ export const ExamsView: React.FC = () => {
                                               onClick={() => handleToggleBulkMultiOption(cur.id, letter)}
                                               className={`min-w-[42px] h-8 px-2.5 text-xs font-mono font-bold rounded-md border ${
                                                 picked
-                                                  ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                                  ? cur.questionType === 'PASSAGE'
+                                                    ? 'bg-teal-700 text-white border-teal-700'
+                                                    : 'bg-[#0032A0] text-white border-[#0032A0]'
                                                   : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0]'
                                               }`}
                                             >
-                                              ({letter})
+                                              ({letter.toLowerCase()})
                                             </button>
                                           );
                                         })
@@ -4042,7 +4474,7 @@ export const ExamsView: React.FC = () => {
                                                   : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0]'
                                               }`}
                                             >
-                                              ({letter})
+                                              ({letter.toLowerCase()})
                                             </button>
                                           );
                                         })
@@ -4097,31 +4529,48 @@ export const ExamsView: React.FC = () => {
                                       className="w-full h-full object-contain"
                                     />
                                   </button>
-                                  <div className="min-w-0 flex-1">
-                                    <p className="text-xs font-mono text-slate-700 truncate">
-                                      {item.fileName}
-                                    </p>
-                                    {item.detectedBy && item.detectedBy !== 'DEFAULT' && (
-                                      <span className="inline-block text-[9px] font-mono uppercase tracking-wider px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 mt-0.5">
-                                        {item.detectedBy === 'AI' ? 'AI Detected' : 'Key Parsed'}
-                                      </span>
-                                    )}
-                                  </div>
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-xs font-mono text-slate-700 truncate">
+                                        {item.fileName}
+                                      </p>
+                                      <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                                        <select
+                                          value={(item.subject || qSubject).trim()}
+                                          onChange={(e) => {
+                                            const nextSubj = e.target.value;
+                                            setBulkImages((prev) =>
+                                              prev.map((row) =>
+                                                row.id === item.id ? { ...row, subject: nextSubj } : row
+                                              )
+                                            );
+                                          }}
+                                          aria-label={`Subject for Q${idx + 1}`}
+                                          className={`px-1 py-0.5 text-[9px] font-mono font-bold rounded border cursor-pointer focus:outline-none ${
+                                            getSubjectBadgeStyle(item.subject || qSubject).badge
+                                          }`}
+                                        >
+                                          {QUESTION_SUBJECT_OPTIONS.map((opt) => (
+                                            <option key={opt} value={opt}>
+                                              {opt}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        {item.detectedBy && item.detectedBy !== 'DEFAULT' && (
+                                          <span className="inline-block text-[9px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            {item.detectedBy === 'AI' ? 'AI Detected' : 'Key Parsed'}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
                                 </div>
 
                                 <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden shrink-0">
-                                  {(
-                                    [
-                                      { mode: 'SINGLE_MCQ', short: 'Single' },
-                                      { mode: 'MULTI_MCQ', short: 'Multi' },
-                                      { mode: 'NUMERICAL', short: 'Num' },
-                                    ] as const
-                                  ).map((m) => (
+                                  {TYPE_MODES.map((m) => (
                                     <button
                                       key={m.mode}
                                       type="button"
                                       onClick={() => handleSetBulkItemMode(item.id, m.mode)}
-                                      className={`px-2 py-1 text-[10px] font-semibold transition-colors ${
+                                      className={`px-1.5 py-1 text-[10px] font-semibold transition-colors ${
                                         item.questionType === m.mode
                                           ? 'bg-[#0F172A] text-white'
                                           : 'bg-white text-slate-500 hover:bg-slate-50'
@@ -4141,7 +4590,21 @@ export const ExamsView: React.FC = () => {
                                     placeholder="e.g. 42 or -3.5"
                                     className="w-28 px-2.5 py-1.5 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded-md focus:outline-none focus:border-[#0032A0] shrink-0"
                                   />
-                                ) : item.questionType === 'MULTI_MCQ' ? (
+                                ) : item.questionType === 'MATRIX' ? (
+                                  <input
+                                    type="text"
+                                    value={item.answerKey}
+                                    onChange={(e) =>
+                                      setBulkImages((prev) =>
+                                        prev.map((row) =>
+                                          row.id === item.id ? { ...row, answerKey: e.target.value } : row
+                                        )
+                                      )
+                                    }
+                                    placeholder="A-p,q;B-r or A"
+                                    className="w-36 px-2 py-1.5 text-xs font-mono border border-purple-300 bg-purple-50/40 rounded-md focus:outline-none focus:border-purple-700 shrink-0"
+                                  />
+                                ) : item.questionType === 'MULTI_MCQ' || item.questionType === 'PASSAGE' ? (
                                   <div className="flex items-center gap-1 shrink-0" title="Select all correct options">
                                     {(['A', 'B', 'C', 'D'] as const).map((letter) => {
                                       const picked = item.answerKey
@@ -4155,7 +4618,9 @@ export const ExamsView: React.FC = () => {
                                           onClick={() => handleToggleBulkMultiOption(item.id, letter)}
                                           className={`w-7 h-7 text-xs font-mono font-bold rounded border transition-colors ${
                                             picked
-                                              ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                              ? item.questionType === 'PASSAGE'
+                                                ? 'bg-teal-700 text-white border-teal-700'
+                                                : 'bg-[#0032A0] text-white border-[#0032A0]'
                                               : 'bg-white text-slate-600 border-[#E2E8F0] hover:bg-slate-50'
                                           }`}
                                         >

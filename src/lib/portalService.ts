@@ -30,6 +30,7 @@ import type {
 import {
   detectAnswerTypeAndKey,
   fileToResizedDataUrl,
+  normalizeMatrixAnswerKey,
   normalizeMultiAnswerKey,
   sanitizeNumericalInput,
   type BulkQuestionMode,
@@ -388,6 +389,22 @@ function normalizeDetectedBulkEntry(
     };
   }
 
+  if (upperType === 'MATRIX') {
+    const normMatrix = normalizeMatrixAnswerKey(keyStr);
+    return {
+      questionType: 'MATRIX',
+      answerKey: normMatrix,
+    };
+  }
+
+  if (upperType === 'PASSAGE') {
+    const norm = normalizeMultiAnswerKey(keyStr);
+    return {
+      questionType: 'PASSAGE',
+      answerKey: norm,
+    };
+  }
+
   if (upperType === 'MULTI_MCQ') {
     const norm = normalizeMultiAnswerKey(keyStr);
     return {
@@ -585,6 +602,24 @@ export function gradeExamAttempt(
       } else {
         isCorrect = candidate.toLowerCase() === official.toLowerCase();
       }
+    } else if (q.questionType === 'MATRIX') {
+      const candNorm = normalizeMatrixAnswerKey(candidate);
+      const offNorm = normalizeMatrixAnswerKey(official);
+      isCorrect = candNorm.length > 0 && candNorm.toUpperCase() === offNorm.toUpperCase();
+    } else if (q.questionType === 'PASSAGE' && official.includes(',')) {
+      const candSet = candidate
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .sort()
+        .join(',');
+      const offSet = official
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .sort()
+        .join(',');
+      isCorrect = candSet.length > 0 && candSet === offSet;
     } else {
       isCorrect = candidate.toUpperCase() === official.toUpperCase();
     }

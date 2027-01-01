@@ -16,6 +16,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  normalizeMatrixAnswerKey,
   normalizeMultiAnswerKey,
   parseQuickAnswerKeys,
   sanitizeNumericalInput,
@@ -32,6 +33,7 @@ import {
   renderPdfPagesToImageFiles,
   renderPdfQuestionsToImageFiles,
   summarizePdfQuestionDrafts,
+  type DetectedPassageEntry,
   type DetectedPdfAnswerEntry,
   type PdfQuestionDraft,
   type RawExtractedQuestion,
@@ -60,16 +62,24 @@ interface PdfQuestionImportPanelProps {
   onSendImagesToBulk: (
     files: File[],
     summaryMessage?: string,
-    autoAnswerKeys?: Map<number, DetectedPdfAnswerEntry>
+    autoAnswerKeys?: Map<number, DetectedPdfAnswerEntry>,
+    meta?: {
+      detectedTypes?: Map<number, BulkQuestionMode>;
+      detectedSubjects?: Map<number, string>;
+      detectedPassages?: Map<number, DetectedPassageEntry>;
+    }
   ) => void;
 }
 
 function hasValidAnswerKey(q: PdfQuestionDraft): boolean {
-  if (q.questionType === 'MULTI_MCQ') {
+  if (q.questionType === 'MULTI_MCQ' || q.questionType === 'PASSAGE') {
     return Boolean(normalizeMultiAnswerKey(q.answerKey));
   }
   if (q.questionType === 'NUMERICAL') {
     return /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(q.answerKey.trim());
+  }
+  if (q.questionType === 'MATRIX') {
+    return Boolean(normalizeMatrixAnswerKey(q.answerKey));
   }
   return ['A', 'B', 'C', 'D'].includes(q.answerKey.trim().toUpperCase());
 }
@@ -344,8 +354,6 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
       }
 
       const result = await renderPdfQuestionsToImageFiles(pdfFile, pages, {
-        scale: 2.0,
-        maxWidth: 1800,
         onProgress: (_done, _total, msg) => {
           setStatus(msg);
         },
@@ -363,6 +371,18 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
       } else {
         parts.push(`Sent ${result.files.length} full page image(s)`);
       }
+      const typeParts: string[] = [];
+      if (result.sectionCounts.single > 0) typeParts.push(`Single: ${result.sectionCounts.single}`);
+      if (result.sectionCounts.multi > 0) typeParts.push(`Multi: ${result.sectionCounts.multi}`);
+      if (result.sectionCounts.numerical > 0) typeParts.push(`Int/Num: ${result.sectionCounts.numerical}`);
+      if (result.sectionCounts.matrix > 0) typeParts.push(`Matrix: ${result.sectionCounts.matrix}`);
+      if (result.sectionCounts.passage > 0) typeParts.push(`Passage: ${result.sectionCounts.passage}`);
+      if (typeParts.length > 1) parts.push(typeParts.join(', '));
+      if (result.subjectCounts.length >= 2) {
+        parts.push(result.subjectCounts.map((s) => `${s.subject}: ${s.count}`).join(', '));
+      } else if (result.subjectCounts.length === 1) {
+        parts.push(`Subject: ${result.subjectCounts[0].subject}`);
+      }
       if (result.detectedAnswerKeys.size > 0) {
         parts.push(`auto-applied ${result.detectedAnswerKeys.size} answer key(s) from page ${result.answerKeyPages.join(', ')}`);
       }
@@ -378,7 +398,12 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
       onSendImagesToBulk(
         result.files,
         note,
-        result.detectedAnswerKeys.size > 0 ? result.detectedAnswerKeys : undefined
+        result.detectedAnswerKeys.size > 0 ? result.detectedAnswerKeys : undefined,
+        {
+          detectedTypes: result.detectedTypes,
+          detectedSubjects: result.detectedSubjects,
+          detectedPassages: result.detectedPassages,
+        }
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not split PDF into questions.');
@@ -600,12 +625,14 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
   };
 
   const renderTypeSwitch = (q: PdfQuestionDraft) => (
-    <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden">
+    <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden flex-wrap">
       {(
         [
           { mode: 'SINGLE_MCQ', short: 'Single' },
           { mode: 'MULTI_MCQ', short: 'Multi' },
-          { mode: 'NUMERICAL', short: 'Num' },
+          { mode: 'NUMERICAL', short: 'Int/Num' },
+          { mode: 'MATRIX', short: 'Matrix' },
+          { mode: 'PASSAGE', short: 'Passage' },
         ] as const
       ).map((m) => (
         <button

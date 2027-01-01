@@ -1,4 +1,4 @@
-export type BulkQuestionMode = 'SINGLE_MCQ' | 'MULTI_MCQ' | 'NUMERICAL';
+export type BulkQuestionMode = 'SINGLE_MCQ' | 'MULTI_MCQ' | 'NUMERICAL' | 'MATRIX' | 'PASSAGE';
 
 export interface BulkImageDraft {
   id: string;
@@ -8,6 +8,118 @@ export interface BulkImageDraft {
   questionType: BulkQuestionMode;
   answerKey: string;
   detectedBy?: 'DEFAULT' | 'PASTE' | 'AI';
+  subject?: string;
+  sectionLabel?: string;
+  passageLabel?: string;
+  passageFile?: File;
+  passagePreviewUrl?: string;
+  passageText?: string;
+}
+
+export const PDF_SUBJECT_ORDER = [
+  'Physics',
+  'Chemistry',
+  'Mathematics',
+  'Biology',
+  'Mental Ability',
+  'Other',
+] as const;
+
+export interface SubjectBadgeStyle {
+  badge: string;
+  chipActive: string;
+  chipIdle: string;
+  headerBg: string;
+  headerText: string;
+  dot: string;
+}
+
+const DEFAULT_SUBJECT_STYLE: SubjectBadgeStyle = {
+  badge: 'bg-slate-100 text-slate-800 border-slate-300',
+  chipActive: 'bg-slate-800 text-white border-slate-800',
+  chipIdle: 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100',
+  headerBg: 'bg-slate-100 border-slate-300',
+  headerText: 'text-slate-800',
+  dot: 'bg-slate-500',
+};
+
+export function getSubjectBadgeStyle(subject?: string): SubjectBadgeStyle {
+  const key = String(subject || '').trim().toLowerCase();
+  if (key.includes('phy')) {
+    return {
+      badge: 'bg-sky-50 text-sky-800 border-sky-200',
+      chipActive: 'bg-sky-700 text-white border-sky-700',
+      chipIdle: 'bg-sky-50 text-sky-800 border-sky-200 hover:bg-sky-100',
+      headerBg: 'bg-sky-50 border-sky-200',
+      headerText: 'text-sky-900',
+      dot: 'bg-sky-600',
+    };
+  }
+  if (key.includes('chem')) {
+    return {
+      badge: 'bg-orange-50 text-orange-800 border-orange-200',
+      chipActive: 'bg-orange-700 text-white border-orange-700',
+      chipIdle: 'bg-orange-50 text-orange-800 border-orange-200 hover:bg-orange-100',
+      headerBg: 'bg-orange-50 border-orange-200',
+      headerText: 'text-orange-900',
+      dot: 'bg-orange-600',
+    };
+  }
+  if (key.includes('math') || key === 'mat') {
+    return {
+      badge: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+      chipActive: 'bg-indigo-700 text-white border-indigo-700',
+      chipIdle: 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100',
+      headerBg: 'bg-indigo-50 border-indigo-200',
+      headerText: 'text-indigo-900',
+      dot: 'bg-indigo-600',
+    };
+  }
+  if (key.includes('bio') || key.includes('bot') || key.includes('zoo')) {
+    return {
+      badge: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      chipActive: 'bg-emerald-700 text-white border-emerald-700',
+      chipIdle: 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100',
+      headerBg: 'bg-emerald-50 border-emerald-200',
+      headerText: 'text-emerald-900',
+      dot: 'bg-emerald-600',
+    };
+  }
+  if (key.includes('mental') || key.includes('reason') || key === 'm.a.' || key === 'ma' || key.includes('aptitude')) {
+    return {
+      badge: 'bg-rose-50 text-rose-800 border-rose-200',
+      chipActive: 'bg-rose-700 text-white border-rose-700',
+      chipIdle: 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100',
+      headerBg: 'bg-rose-50 border-rose-200',
+      headerText: 'text-rose-900',
+      dot: 'bg-rose-600',
+    };
+  }
+  return DEFAULT_SUBJECT_STYLE;
+}
+
+export function sortSubjectNames(names: string[]): string[] {
+  const rank = (name: string) => {
+    const idx = (PDF_SUBJECT_ORDER as readonly string[]).indexOf(name);
+    return idx === -1 ? PDF_SUBJECT_ORDER.length + 1 : idx;
+  };
+  return [...names].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+export function summarizeSubjects<T extends { subject?: string }>(
+  items: T[],
+  fallbackSubject?: string
+): Array<{ subject: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const subj = (item.subject || fallbackSubject || '').trim();
+    if (!subj) continue;
+    counts.set(subj, (counts.get(subj) || 0) + 1);
+  }
+  return sortSubjectNames(Array.from(counts.keys())).map((subject) => ({
+    subject,
+    count: counts.get(subject) || 0,
+  }));
 }
 
 export interface ParsedBulkAnswerEntry {
@@ -71,6 +183,71 @@ export function sanitizeNumericalInput(raw: string): string {
   return `${sign}${body.slice(0, dotIdx + 1)}${body.slice(dotIdx + 1).replace(/\./g, '')}`;
 }
 
+export const MATRIX_ROWS = ['A', 'B', 'C', 'D'] as const;
+export const MATRIX_COLS = ['p', 'q', 'r', 's', 't'] as const;
+
+export type MatrixRow = (typeof MATRIX_ROWS)[number];
+export type MatrixCol = (typeof MATRIX_COLS)[number];
+
+/**
+ * Parses a Matrix Match answer string such as "A-p,q; B-r; C-s; D-p" or "A->p,r B->q"
+ * into a normalized row->sorted-cols map.
+ */
+export function parseMatrixAnswerKey(raw: string): Record<MatrixRow, MatrixCol[]> {
+  const result: Record<MatrixRow, MatrixCol[]> = { A: [], B: [], C: [], D: [] };
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return result;
+  const pairRegex = /\(?\s*([A-Da-d])\s*\)?\s*(?:->|→|:|-|=)\s*\(?\s*([p-tP-T](?:\s*[,+/&]\s*[p-tP-T])*)\s*\)?/g;
+  let m: RegExpExecArray | null;
+  while ((m = pairRegex.exec(cleaned)) !== null) {
+    const row = m[1].toUpperCase() as MatrixRow;
+    const cols = m[2]
+      .toLowerCase()
+      .split(/[,+/&\s]+/)
+      .filter((c): c is MatrixCol => (MATRIX_COLS as readonly string[]).includes(c));
+    const existing = new Set<MatrixCol>(result[row]);
+    cols.forEach((c) => existing.add(c));
+    result[row] = MATRIX_COLS.filter((c) => existing.has(c));
+  }
+  return result;
+}
+
+/**
+ * Formats a row->cols matrix map into canonical string "A-p,q; B-r; C-s; D-p".
+ */
+export function formatMatrixAnswerKey(map: Record<MatrixRow, MatrixCol[]>): string {
+  const parts: string[] = [];
+  for (const row of MATRIX_ROWS) {
+    const cols = MATRIX_COLS.filter((c) => (map[row] || []).includes(c));
+    if (cols.length > 0) parts.push(`${row}-${cols.join(',')}`);
+  }
+  return parts.join('; ');
+}
+
+export function normalizeMatrixAnswerKey(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/[-:→>]/.test(trimmed)) {
+    return formatMatrixAnswerKey(parseMatrixAnswerKey(trimmed));
+  }
+  // MCQ-coded matrix match option (A-D)
+  const single = normalizeMultiAnswerKey(trimmed).split(',')[0] || '';
+  return single;
+}
+
+export function toggleMatrixCell(current: string, row: MatrixRow, col: MatrixCol): string {
+  const map = parseMatrixAnswerKey(current);
+  const set = new Set<MatrixCol>(map[row]);
+  if (set.has(col)) set.delete(col);
+  else set.add(col);
+  map[row] = MATRIX_COLS.filter((c) => set.has(c));
+  return formatMatrixAnswerKey(map);
+}
+
+export function isMatrixGridFormat(raw: string): boolean {
+  return /[A-Da-d]\s*\)?\s*(?:->|→|:|-|=)\s*\(?\s*[p-tP-T]/.test(String(raw || ''));
+}
+
 export interface DetectAnswerOptions {
   mcqOnly?: boolean;
 }
@@ -91,6 +268,17 @@ export function detectAnswerTypeAndKey(
   // Strip surrounding brackets/parens and common trailing delimiters
   cleaned = cleaned.replace(/^[\[(]+|[\]),;\s]+$/g, '').trim();
   if (!cleaned) return null;
+
+  // 0. Matrix match check (e.g. "A-p,q; B-r; C-s; D-p", "A->p, B->q, C->r, D->s")
+  if (!options?.mcqOnly && isMatrixGridFormat(cleaned)) {
+    const normalizedMatrix = formatMatrixAnswerKey(parseMatrixAnswerKey(cleaned));
+    if (normalizedMatrix) {
+      return {
+        questionType: 'MATRIX',
+        answerKey: normalizedMatrix,
+      };
+    }
+  }
 
   // 1. Numerical check (integers, decimals, signed values) — skipped when mcqOnly is active
   if (!options?.mcqOnly && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) {
@@ -299,16 +487,22 @@ export function summarizeBulkDrafts(items: BulkImageDraft[]): {
   singleCount: number;
   multiCount: number;
   numericalCount: number;
+  matrixCount: number;
+  passageCount: number;
 } {
   let singleCount = 0;
   let multiCount = 0;
   let numericalCount = 0;
+  let matrixCount = 0;
+  let passageCount = 0;
   for (const item of items) {
     if (item.questionType === 'MULTI_MCQ') multiCount += 1;
     else if (item.questionType === 'NUMERICAL') numericalCount += 1;
+    else if (item.questionType === 'MATRIX') matrixCount += 1;
+    else if (item.questionType === 'PASSAGE') passageCount += 1;
     else singleCount += 1;
   }
-  return { singleCount, multiCount, numericalCount };
+  return { singleCount, multiCount, numericalCount, matrixCount, passageCount };
 }
 
 /**
@@ -331,6 +525,16 @@ export function validateBulkDrafts(items: BulkImageDraft[]): string | null {
       const val = item.answerKey.trim();
       if (!val || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(val)) {
         return `Please enter a valid numerical answer (e.g. 42 or -3.5) for Q${num} (${item.fileName}).`;
+      }
+    } else if (item.questionType === 'MATRIX') {
+      const norm = normalizeMatrixAnswerKey(item.answerKey);
+      if (!norm) {
+        return `Please set Matrix Match answer (either grid A-p,q; B-r… or MCQ option A–D) for Q${num} (${item.fileName}).`;
+      }
+    } else if (item.questionType === 'PASSAGE') {
+      const norm = normalizeMultiAnswerKey(item.answerKey);
+      if (!norm) {
+        return `Please select the answer option(s) (A–D) for Passage Q${num} (${item.fileName}).`;
       }
     }
   }

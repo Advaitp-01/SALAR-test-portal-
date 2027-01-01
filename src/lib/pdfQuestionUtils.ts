@@ -1,6 +1,11 @@
 import {
   detectAnswerTypeAndKey,
+  formatMatrixAnswerKey,
+  isMatrixGridFormat,
+  normalizeMatrixAnswerKey,
   normalizeMultiAnswerKey,
+  parseMatrixAnswerKey,
+  sortSubjectNames,
   type BulkQuestionMode,
 } from './bulkImageUtils.ts';
 
@@ -107,10 +112,13 @@ function normalizeQuestionType(
   const detectedFromKey = rawAnswer ? detectAnswerTypeAndKey(rawAnswer, { mcqOnly }) : null;
 
   if (typeUpper === 'MULTI_MCQ') return 'MULTI_MCQ';
+  if (typeUpper === 'MATRIX' || typeUpper === 'MATRIX_MATCH') return 'MATRIX';
+  if (typeUpper === 'PASSAGE' || typeUpper === 'COMPREHENSION' || typeUpper === 'PARAGRAPH') return 'PASSAGE';
   if (!mcqOnly && (typeUpper === 'NUMERICAL' || typeUpper === 'INTEGER')) {
     return 'NUMERICAL';
   }
   if (detectedFromKey) {
+    if (detectedFromKey.questionType === 'MATRIX') return mcqOnly ? 'SINGLE_MCQ' : 'MATRIX';
     if (detectedFromKey.questionType === 'MULTI_MCQ') return 'MULTI_MCQ';
     if (!mcqOnly && detectedFromKey.questionType === 'NUMERICAL' && !hasAnyOptionText) {
       return 'NUMERICAL';
@@ -130,7 +138,10 @@ function normalizeAnswerForMode(rawAnswer: string, mode: BulkQuestionMode): stri
     const cleaned = trimmed.replace(/[^\d.+\-]/g, '');
     return /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned) ? cleaned.replace(/^\+/, '') : '';
   }
-  if (mode === 'MULTI_MCQ') {
+  if (mode === 'MATRIX') {
+    return normalizeMatrixAnswerKey(trimmed);
+  }
+  if (mode === 'MULTI_MCQ' || mode === 'PASSAGE') {
     return normalizeMultiAnswerKey(trimmed);
   }
   const single = normalizeMultiAnswerKey(trimmed).split(',')[0];
@@ -185,11 +196,15 @@ export function summarizePdfQuestionDrafts(items: PdfQuestionDraft[]): {
   singleCount: number;
   multiCount: number;
   numericalCount: number;
+  matrixCount: number;
+  passageCount: number;
   missingKeyCount: number;
 } {
   let singleCount = 0;
   let multiCount = 0;
   let numericalCount = 0;
+  let matrixCount = 0;
+  let passageCount = 0;
   let missingKeyCount = 0;
   for (const item of items) {
     if (item.questionType === 'MULTI_MCQ') {
@@ -198,12 +213,18 @@ export function summarizePdfQuestionDrafts(items: PdfQuestionDraft[]): {
     } else if (item.questionType === 'NUMERICAL') {
       numericalCount += 1;
       if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(item.answerKey.trim())) missingKeyCount += 1;
+    } else if (item.questionType === 'MATRIX') {
+      matrixCount += 1;
+      if (!normalizeMatrixAnswerKey(item.answerKey)) missingKeyCount += 1;
+    } else if (item.questionType === 'PASSAGE') {
+      passageCount += 1;
+      if (!normalizeMultiAnswerKey(item.answerKey)) missingKeyCount += 1;
     } else {
       singleCount += 1;
       if (!['A', 'B', 'C', 'D'].includes(item.answerKey.trim().toUpperCase())) missingKeyCount += 1;
     }
   }
-  return { singleCount, multiCount, numericalCount, missingKeyCount };
+  return { singleCount, multiCount, numericalCount, matrixCount, passageCount, missingKeyCount };
 }
 
 export function validatePdfQuestionDrafts(items: PdfQuestionDraft[]): string | null {
@@ -225,6 +246,14 @@ export function validatePdfQuestionDrafts(items: PdfQuestionDraft[]): string | n
     } else if (q.questionType === 'NUMERICAL') {
       if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(q.answerKey.trim())) {
         return `Please enter a valid numerical answer (e.g. 42 or -3.5) for Q${num} before saving.`;
+      }
+    } else if (q.questionType === 'MATRIX') {
+      if (!normalizeMatrixAnswerKey(q.answerKey)) {
+        return `Please set a Matrix Match answer (A-p,q; B-r… or A–D) for Q${num} before saving.`;
+      }
+    } else if (q.questionType === 'PASSAGE') {
+      if (!normalizeMultiAnswerKey(q.answerKey)) {
+        return `Please select answer option(s) (A–D) for Passage Q${num} before saving.`;
       }
     }
   }
@@ -515,11 +544,173 @@ export interface PdfQuestionCropBox {
     width: number;
     height: number;
   };
+  /** Auto-detected question type from section headers / question text */
+  detectedType?: BulkQuestionMode;
+  /** Auto-detected subject (e.g. Physics, Chemistry, Mathematics, Biology, Mental Ability, Other) */
+  detectedSubject?: string;
+  /** Optional section header label (e.g. "Matrix Match", "Integer Type") */
+  sectionLabel?: string;
+  /** Optional linked Passage / Direction label */
+  passageLabel?: string;
+  /** Optional shared passage crop region on the same page */
+  passageBox?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+  /** Extracted plain text inside the crop box for smart type/key classification */
+  questionText?: string;
 }
 
 export interface DetectedPdfAnswerEntry {
   questionType: BulkQuestionMode;
   answerKey: string;
+}
+
+/**
+ * Normalizes a short coaching-paper or answer-key column header into a canonical subject name.
+ */
+export function normalizePdfSubjectLabel(raw: string): string | null {
+  const cleaned = String(raw || '')
+    .replace(/[^a-zA-Z.&/\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+  if (!cleaned || cleaned.length > 32) return null;
+  if (/^(?:PHY|PHYS|PHYSICS|PH)\.?$/.test(cleaned)) return 'Physics';
+  if (/^(?:CHEM|CHEMISTRY|CH)\.?$/.test(cleaned)) return 'Chemistry';
+  if (/^(?:MAT|MATH|MATHS|MATHEMATICS|MT)\.?$/.test(cleaned)) return 'Mathematics';
+  if (/^(?:BIO|BIOLOGY|BOTANY|ZOOLOGY|BOT|ZOO|BI)\.?$/.test(cleaned)) return 'Biology';
+  if (/^(?:M\.?\s*A\.?|MENTAL\s*ABILITY|REASONING|LOGICAL\s*REASONING|APTITUDE|MAT\s*\/\s*IQ|IQ)$/.test(cleaned)) {
+    return 'Mental Ability';
+  }
+  if (/^(?:OTHER|OTHERS|G\.?\s*K\.?|GENERAL\s*KNOWLEDGE|GENERAL\s*AWARENESS|ENGLISH|ENG|EVS|CS|COMPUTER|SOCIAL\s*STUDIES|SST)$/.test(cleaned)) {
+    return 'Other';
+  }
+  return null;
+}
+
+/**
+ * Detects a standalone PCM/PCMB/Foundation subject section banner on a question page, such as:
+ * - "PHYSICS"
+ * - "PART - I : PHYSICS"
+ * - "SECTION - B : CHEMISTRY"
+ * - "SUBJECT: MATHEMATICS"
+ * - "MENTAL ABILITY (MAT)"
+ */
+export function detectPdfSubjectHeaderFromText(line: string): string | null {
+  const s = String(line || '').replace(/\s+/g, ' ').trim();
+  if (!s || s.length > 85) return null;
+  // Reject question-like lines starting with "1." / "(a)" or ending with "?"
+  if (/^(?:\d{1,3}\s*[.)]|\(?[a-dA-D][.)])/.test(s) || /\?$/.test(s)) return null;
+
+  // Direct standalone label ("PHY", "PHYSICS", "CHEMISTRY", "MATHEMATICS", "BIOLOGY", "M.A.")
+  const direct = normalizePdfSubjectLabel(s);
+  if (direct) return direct;
+
+  // Prefixed banner ("PART - A : PHYSICS", "SECTION II - CHEMISTRY", "SUBJECT: BIOLOGY")
+  const bannerMatch = s.match(
+    /^(?:(?:PART|SECTION|SEC|GROUP|SUBJECT|SUB)\s*[-–:\s]*(?:[IVX\d]+|[A-F])\s*[-–:.\s]+|(?:SUBJECT|SUB)\s*[-–:]\s*)([A-Za-z.\s/&]{2,30})(?:\s*\([^)]{0,24}\))?\s*(?:[-–:].{0,40})?$/i
+  );
+  if (bannerMatch) {
+    return normalizePdfSubjectLabel(bannerMatch[1]);
+  }
+
+  // Trailing marks or parenthetical tag ("PHYSICS (25 Marks)", "CHEMISTRY (Q. 1 to 25)", "BIOLOGY - BOTANY")
+  const headMatch = s.match(
+    /^(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS|BIOLOGY|BOTANY|ZOOLOGY|MENTAL\s+ABILITY|REASONING|GENERAL\s+KNOWLEDGE)\s*(?:\(|[-–:])/i
+  );
+  if (headMatch) {
+    return normalizePdfSubjectLabel(headMatch[1]);
+  }
+
+  return null;
+}
+
+/**
+ * Detects a JEE/NEET/coaching exam section header from a single line of PDF text.
+ */
+export function detectPdfSectionTypeFromText(line: string): { type: BulkQuestionMode; label: string } | null {
+  const s = String(line || '').replace(/\s+/g, ' ').trim();
+  if (!s || s.length > 140) return null;
+  if (/(?:MATRIX\s*[-–]?\s*MATCH|MATCH\s+THE\s+(?:COLUMN|FOLLOWING|LIST)|COLUMN\s*[-–]?\s*I\s+(?:WITH|AND)\s+COLUMN\s*[-–]?\s*II|LIST\s*[-–]?\s*I\s+(?:WITH|AND)\s+LIST\s*[-–]?\s*II)/i.test(s)) {
+    return { type: 'MATRIX', label: 'Matrix Match' };
+  }
+  if (/(?:PARAGRAPH\s+FOR\s+QUESTION|LINKED\s+COMPREHENSION|COMPREHENSION\s*(?:[-–:\d]|TYPE|PASSAGE)|READ\s+THE\s+FOLLOWING\s+PASSAGE|^PASSAGE\s*[-–:\d]|^DIRECTIONS?\s*(?:\(|for|[-–:]))/i.test(s)) {
+    return { type: 'PASSAGE', label: 'Passage' };
+  }
+  if (/(?:INTEGER\s*(?:VALUE|TYPE|ANSWER)|NUMERICAL\s*(?:VALUE|TYPE|ANSWER)|SINGLE\s*DIGIT\s*INTEGER|NON[\s-]*NEGATIVE\s*INTEGER|FILL\s+IN\s+THE\s+BLANK)/i.test(s)) {
+    return { type: 'NUMERICAL', label: 'Integer / Numerical' };
+  }
+  if (/(?:ONE\s+OR\s+MORE\s+(?:THAN\s+ONE\s+)?(?:OPTIONS?\s+)?(?:IS|ARE\s+)?CORRECT|MORE\s+THAN\s+ONE\s+(?:OPTION|CORRECT)|MULTIPLE\s+(?:CHOICE|CORRECT|ANSWER)|MULTI\s*CORRECT)/i.test(s)) {
+    return { type: 'MULTI_MCQ', label: 'Multiple MCQ' };
+  }
+  if (/(?:ONLY\s+ONE\s+(?:OPTION\s+)?(?:IS\s+)?CORRECT|ONE\s+OPTION\s+CORRECT|SINGLE\s+(?:CHOICE|CORRECT)|SINGLE\s+MCQ)/i.test(s)) {
+    return { type: 'SINGLE_MCQ', label: 'Single MCQ' };
+  }
+  return null;
+}
+
+/**
+ * Parses passage / direction range markers such as:
+ * - "Paragraph for Question Nos. 16 to 18"
+ * - "Comprehension - 1 (Q. 12 - 14)"
+ * - "Direction : Below given are letter/number series..."
+ */
+export function parsePassageRangeLabel(line: string): { label: string; from?: number; to?: number } | null {
+  const s = String(line || '').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  const isPassageHeader =
+    /(?:PARAGRAPH\s+FOR\s+QUESTION|LINKED\s+COMPREHENSION|COMPREHENSION\s*(?:[-–:]?\s*\d|TYPE)|PASSAGE\s*[-–:]?\s*\d|^DIRECTIONS?\s*[:\-–(])/i.test(s);
+  if (!isPassageHeader) return null;
+
+  const rangeMatch = s.match(/(?:Q(?:uestion)?s?\.?\s*(?:Nos?\.?)?\s*)?(\d{1,3})\s*(?:to|[-–—&])\s*(\d{1,3})/i);
+  if (rangeMatch) {
+    const from = Number(rangeMatch[1]);
+    const to = Number(rangeMatch[2]);
+    if (from >= 1 && to >= from && to - from <= 12) {
+      const prefix = /^direction/i.test(s) ? 'Direction' : /^comprehension/i.test(s) ? 'Passage' : 'Passage';
+      return { label: `${prefix} (Q${from}–Q${to})`, from, to };
+    }
+  }
+  const label = /^direction/i.test(s) ? 'Direction' : 'Passage';
+  return { label };
+}
+
+/**
+ * Classifies a single question's type using its extracted text and active section context.
+ */
+export function detectPdfQuestionTypeFromText(
+  text: string,
+  sectionType?: BulkQuestionMode | null,
+  passageActive?: boolean
+): BulkQuestionMode {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  // Explicit per-question Matrix Match indicators override section defaults
+  if (
+    /(?:MATCH\s+(?:THE\s+)?(?:COLUMN|LIST|FOLLOWING)|COLUMN\s*[-–]?\s*I\b.*COLUMN\s*[-–]?\s*II\b|LIST\s*[-–]?\s*I\b.*LIST\s*[-–]?\s*II\b)/i.test(s) ||
+    (/\(\s*p\s*\)/i.test(s) && /\(\s*q\s*\)/i.test(s) && /\(\s*r\s*\)/i.test(s) && /\(\s*s\s*\)/i.test(s))
+  ) {
+    return 'MATRIX';
+  }
+  if (passageActive || sectionType === 'PASSAGE') {
+    return 'PASSAGE';
+  }
+  if (sectionType === 'MATRIX') return 'MATRIX';
+  if (sectionType === 'MULTI_MCQ') return 'MULTI_MCQ';
+  if (sectionType === 'NUMERICAL') return 'NUMERICAL';
+
+  // Without a section header, check whether options (a)/(b)/(c)/(d) exist
+  const hasOptionA = /(?:^|\s)[(\[]\s*[Aa]\s*[)\]]|\bA\s*\)/.test(s);
+  const hasOptionB = /(?:^|\s)[(\[]\s*[Bb]\s*[)\]]|\bB\s*\)/.test(s);
+  const hasOptionC = /(?:^|\s)[(\[]\s*[Cc]\s*[)\]]|\bC\s*\)/.test(s);
+  if (!hasOptionA && !hasOptionB && !hasOptionC && s.length > 25) {
+    if (/(?:INTEGER|NUMERICAL|VALUE\s+OF|FIND\s+THE|CALCULATE|HOW\s+MANY|EQUAL\s+TO\s+_{2,}|_{3,})/i.test(s)) {
+      return 'NUMERICAL';
+    }
+  }
+  return 'SINGLE_MCQ';
 }
 
 interface TextLine {
@@ -705,8 +896,13 @@ export function detectPdfPageColumns(
  */
 export function extractAnswerKeyTableFromTextItems(
   items: PdfTextItemBox[]
-): { isAnswerKeyPage: boolean; keys: Map<number, DetectedPdfAnswerEntry> } {
+): {
+  isAnswerKeyPage: boolean;
+  keys: Map<number, DetectedPdfAnswerEntry>;
+  subjects: Map<number, string>;
+} {
   const keys = new Map<number, DetectedPdfAnswerEntry>();
+  const subjects = new Map<number, string>();
   const nonEmpty = items
     .filter((it) => it && typeof it.str === 'string' && it.str.trim().length > 0)
     .map((it) => ({
@@ -718,18 +914,64 @@ export function extractAnswerKeyTableFromTextItems(
     }));
 
   if (nonEmpty.length < 8) {
-    return { isAnswerKeyPage: false, keys };
+    return { isAnswerKeyPage: false, keys, subjects };
   }
 
-  // Pass 1: inline tokens like "10 B", "49. A", "12) C", "15-D"
+  const hasAnswerKeyHeading = nonEmpty.some((it) =>
+    /(?:ANSWER\s*KEY|ANSWERS\s*(?:&|AND)\s*SOLUTIONS|OFFICIAL\s*KEY)/i.test(it.str)
+  );
+
+  // Locate any subject column headers (e.g. "PHY", "CHEM", "MAT", "BIO", "M.A.", "Other")
+  const subjectHeaders: Array<{ subject: string; xCenter: number; xLeft: number; yBottom: number }> = [];
+  for (const it of nonEmpty) {
+    const subj = normalizePdfSubjectLabel(it.str);
+    if (!subj) continue;
+    subjectHeaders.push({
+      subject: subj,
+      xCenter: it.x + it.width * 0.5,
+      xLeft: it.x,
+      yBottom: it.y + it.height,
+    });
+  }
+  subjectHeaders.sort((a, b) => a.yBottom - b.yBottom || a.xLeft - b.xLeft);
+
+  // Group headers into table header rows and pick the row with the most subject labels
+  const headerRows: Array<typeof subjectHeaders> = [];
+  for (const h of subjectHeaders) {
+    const row = headerRows.find((r) => Math.abs(r[0].yBottom - h.yBottom) <= 18);
+    if (row) row.push(h);
+    else headerRows.push([h]);
+  }
+  const activeHeaderRow = headerRows.sort((a, b) => b.length - a.length)[0] || [];
+  activeHeaderRow.sort((a, b) => a.xLeft - b.xLeft);
+
+  const keyPositions = new Map<number, { x: number; y: number }>();
+
+  // Pass 1: inline tokens like "10 B", "49. A", "12) C", "15-D", "18. A,C", "21. A-p,q; B-r; C-s; D-p", "25 4"
   const consumed = new Set<number>();
   for (let i = 0; i < nonEmpty.length; i += 1) {
-    const s = nonEmpty[i].str;
+    const cur = nonEmpty[i];
+    const s = cur.str;
+
+    // Matrix inline: "21. A-p,q; B-r; C-s; D-p" or "21 A-p, B-q, C-r, D-s"
+    const matMatch = s.match(/^(\d{1,3})\s*[.):\-]?\s*([A-Da-d]\s*(?:->|→|:|-|=)\s*[p-tP-T].*)$/);
+    if (matMatch && isMatrixGridFormat(matMatch[2])) {
+      const qNum = Number(matMatch[1]);
+      const normMat = formatMatrixAnswerKey(parseMatrixAnswerKey(matMatch[2]));
+      if (qNum >= 1 && qNum <= 300 && normMat) {
+        keys.set(qNum, { questionType: 'MATRIX', answerKey: normMat });
+        keyPositions.set(qNum, { x: cur.x, y: cur.y });
+        consumed.add(i);
+        continue;
+      }
+    }
+
     const m = s.match(/^(\d{1,3})\s*[.):\-]?\s*[\[(]?\s*([A-Da-d])\s*[\])]?$/);
     if (m) {
       const qNum = Number(m[1]);
       if (qNum >= 1 && qNum <= 300) {
         keys.set(qNum, { questionType: 'SINGLE_MCQ', answerKey: m[2].toUpperCase() });
+        keyPositions.set(qNum, { x: cur.x, y: cur.y });
         consumed.add(i);
       }
       continue;
@@ -743,12 +985,25 @@ export function extractAnswerKeyTableFromTextItems(
           questionType: norm.includes(',') ? 'MULTI_MCQ' : 'SINGLE_MCQ',
           answerKey: norm,
         });
+        keyPositions.set(qNum, { x: cur.x, y: cur.y });
+        consumed.add(i);
+        continue;
+      }
+    }
+
+    // Integer/Numerical inline (only when page has Answer Key heading or punctuation delimiter)
+    const numAns = s.match(/^(\d{1,3})\s*[.):\-]\s*([+-]?(?:\d+\.?\d*|\.\d+))$/);
+    if (numAns && hasAnswerKeyHeading) {
+      const qNum = Number(numAns[1]);
+      if (qNum >= 1 && qNum <= 300) {
+        keys.set(qNum, { questionType: 'NUMERICAL', answerKey: numAns[2].replace(/^\+/, '') });
+        keyPositions.set(qNum, { x: cur.x, y: cur.y });
         consumed.add(i);
       }
     }
   }
 
-  // Pass 2: split column tokens on same Y row (e.g. "1" at x=131 and "B" at x=148)
+  // Pass 2: split column tokens on same Y row (e.g. "1" at x=131 and "B" / "A,C" / "4" / "A-p,q" at x=148)
   for (let i = 0; i < nonEmpty.length; i += 1) {
     if (consumed.has(i)) continue;
     const cur = nonEmpty[i];
@@ -759,34 +1014,84 @@ export function extractAnswerKeyTableFromTextItems(
 
     let bestIdx = -1;
     let bestDx = Infinity;
+    let bestEntry: DetectedPdfAnswerEntry | null = null;
     for (let j = 0; j < nonEmpty.length; j += 1) {
       if (j === i || consumed.has(j)) continue;
       const cand = nonEmpty[j];
       const dy = Math.abs(cand.y + cand.height * 0.5 - (cur.y + cur.height * 0.5));
       if (dy > Math.max(8, cur.height * 0.8)) continue;
       const dx = cand.x - (cur.x + cur.width);
-      if (dx < -4 || dx > Math.max(60, cur.height * 7)) continue;
-      if (/^[(\[]?[A-Da-d][)\]]?$/.test(cand.str) && dx < bestDx) {
+      if (dx < -4 || dx > Math.max(90, cur.height * 10)) continue;
+
+      if (isMatrixGridFormat(cand.str)) {
+        const normMat = formatMatrixAnswerKey(parseMatrixAnswerKey(cand.str));
+        if (normMat && dx < bestDx) {
+          bestDx = dx;
+          bestIdx = j;
+          bestEntry = { questionType: 'MATRIX', answerKey: normMat };
+        }
+      } else if (/^[(\[]?[A-Da-d][)\]]?$/.test(cand.str) && dx < bestDx) {
+        const letter = cand.str.replace(/[^A-Da-d]/g, '').toUpperCase();
         bestDx = dx;
         bestIdx = j;
+        bestEntry = { questionType: 'SINGLE_MCQ', answerKey: letter };
+      } else if (/^[A-Da-d](?:\s*[,+/]\s*[A-Da-d]){1,3}$/.test(cand.str) && dx < bestDx) {
+        const norm = normalizeMultiAnswerKey(cand.str);
+        if (norm) {
+          bestDx = dx;
+          bestIdx = j;
+          bestEntry = { questionType: norm.includes(',') ? 'MULTI_MCQ' : 'SINGLE_MCQ', answerKey: norm };
+        }
+      } else if (hasAnswerKeyHeading && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cand.str) && dx < bestDx) {
+        bestDx = dx;
+        bestIdx = j;
+        bestEntry = { questionType: 'NUMERICAL', answerKey: cand.str.replace(/^\+/, '') };
       }
     }
-    if (bestIdx !== -1) {
-      const letter = nonEmpty[bestIdx].str.replace(/[^A-Da-d]/g, '').toUpperCase();
-      keys.set(qNum, { questionType: 'SINGLE_MCQ', answerKey: letter });
+    if (bestIdx !== -1 && bestEntry) {
+      keys.set(qNum, bestEntry);
+      keyPositions.set(qNum, { x: cur.x, y: cur.y });
       consumed.add(i);
       consumed.add(bestIdx);
     }
   }
 
+  // Assign subjects from column header row (works cleanly for tables like "PHY | CHEM | MAT | BIO | M.A. | Other")
+  if (activeHeaderRow.length >= 2) {
+    const headerRowY = Math.min(...activeHeaderRow.map((h) => h.yBottom));
+    keyPositions.forEach((pos, qNum) => {
+      if (pos.y < headerRowY - 6) return;
+      let matchedSubject: string | null = null;
+      for (let hIdx = 0; hIdx < activeHeaderRow.length; hIdx += 1) {
+        const h = activeHeaderRow[hIdx];
+        const prev = activeHeaderRow[hIdx - 1];
+        const next = activeHeaderRow[hIdx + 1];
+        const leftBound = prev ? prev.xLeft + (h.xLeft - prev.xLeft) * 0.55 : h.xLeft - 36;
+        const rightBound = next ? h.xLeft + (next.xLeft - h.xLeft) * 0.55 : Infinity;
+        if (pos.x >= leftBound && pos.x < rightBound) {
+          matchedSubject = h.subject;
+          break;
+        }
+      }
+      if (!matchedSubject) {
+        // Fallback: closest header left of or equal to token X
+        const leftHeaders = activeHeaderRow.filter((h) => h.xLeft <= pos.x + 12);
+        if (leftHeaders.length > 0) {
+          matchedSubject = leftHeaders[leftHeaders.length - 1].subject;
+        }
+      }
+      if (matchedSubject) subjects.set(qNum, matchedSubject);
+    });
+  }
+
   // Determine whether the page itself is an Answer Key sheet (and not a question paper)
-  const longTextCount = nonEmpty.filter((it) => it.str.length >= 25).length;
+  const longTextCount = nonEmpty.filter((it) => it.str.length >= 28 && !isMatrixGridFormat(it.str)).length;
   const isAnswerKeyPage =
     keys.size >= 5 &&
-    consumed.size >= nonEmpty.length * 0.45 &&
+    (consumed.size >= nonEmpty.length * 0.45 || (hasAnswerKeyHeading && keys.size >= 8)) &&
     longTextCount <= 2;
 
-  return { isAnswerKeyPage, keys };
+  return { isAnswerKeyPage, keys, subjects };
 }
 
 /**
@@ -801,6 +1106,7 @@ export function detectQuestionCropsFromTextItems(
   pageHeight: number,
   options?: {
     expectedStartNumber?: number;
+    initialSubject?: string;
     paddingX?: number;
     paddingY?: number;
   }
@@ -862,7 +1168,22 @@ export function detectQuestionCropsFromTextItems(
 
   const rawCrops: PdfQuestionCropBox[] = [];
   let runningExpected = options?.expectedStartNumber ?? null;
+  let runningSubject: string | null = options?.initialSubject || null;
   let col0LastCropIndex = -1;
+
+  // Check full-width header/banner lines for an initial subject heading (e.g. "PART - I : PHYSICS")
+  if (splitX !== null) {
+    const wideHeaders = validItems
+      .filter((it) => it.width >= pageWidth * 0.12 && it.y < pageHeight * 0.25)
+      .sort((a, b) => a.y - b.y);
+    for (const wh of wideHeaders) {
+      const s = detectPdfSubjectHeaderFromText(wh.str);
+      if (s) {
+        runningSubject = s;
+        break;
+      }
+    }
+  }
 
   for (const colDef of columns) {
     const scopedItems =
@@ -938,28 +1259,111 @@ export function detectQuestionCropsFromTextItems(
       Math.max(...(footerLines.length > 0 ? footerLines : lines).map((l) => l.yBottom))
     );
 
+    let runningSectionType: BulkQuestionMode | null = null;
+    let runningSectionLabel = '';
+    let activePassage: { label: string; from?: number; to?: number; box?: { x: number; y: number; width: number; height: number } } | null = null;
+
+    // Scan lines inside this column for subject headers, section headers, and passage / direction blocks
+    const subjectAtLine = new Map<number, string>();
+    const sectionAtLine = new Map<number, { type: BulkQuestionMode; label: string }>();
+    const passageAtLine = new Map<number, { label: string; from?: number; to?: number }>();
+    for (let i = 0; i < lines.length; i += 1) {
+      const subj = detectPdfSubjectHeaderFromText(lines[i].text);
+      if (subj) subjectAtLine.set(i, subj);
+      const sec = detectPdfSectionTypeFromText(lines[i].text);
+      if (sec) sectionAtLine.set(i, sec);
+      const pRange = parsePassageRangeLabel(lines[i].text);
+      if (pRange) passageAtLine.set(i, pRange);
+    }
+
     for (let idx = 0; idx < accepted.length; idx += 1) {
       const cur = accepted[idx];
       const next = accepted[idx + 1];
-      const curSlice = next
-        ? lines.slice(cur.lineIdx, next.lineIdx)
-        : footerLines.slice(Math.min(cur.lineIdx, Math.max(0, footerLines.length - 1)));
+      const prevEndIdx = idx === 0 ? 0 : accepted[idx - 1].lineIdx;
+
+      // Apply any subject header, section header, or passage block sitting between the previous question and this question
+      for (let li = prevEndIdx; li < cur.lineIdx; li += 1) {
+        const subj = subjectAtLine.get(li);
+        if (subj) {
+          runningSubject = subj;
+          // New subject resets active section type unless overridden right below
+          runningSectionType = null;
+          runningSectionLabel = '';
+          activePassage = null;
+        }
+        const sec = sectionAtLine.get(li);
+        if (sec && sec.type !== 'PASSAGE') {
+          runningSectionType = sec.type;
+          runningSectionLabel = sec.label;
+          if (activePassage && activePassage.to === undefined) activePassage = null;
+        }
+        const pHdr = passageAtLine.get(li);
+        if (pHdr) {
+          const pLines = lines.slice(li, cur.lineIdx);
+          const pLastBottom = pLines.length > 0 ? Math.max(...pLines.map((l) => l.yBottom)) : lines[li].yBottom;
+          const pTop = Math.max(0, lines[li].yTop - Math.min(padY, 6));
+          const pBottom = Math.min(pageHeight, Math.min(cur.yTop - 1, pLastBottom + Math.max(2, padY * 0.5)));
+          activePassage = {
+            ...pHdr,
+            box:
+              pBottom - pTop >= avgHeight * 0.9
+                ? {
+                    x: Math.max(0, colXMin),
+                    y: pTop,
+                    width: Math.max(20, Math.min(pageWidth - Math.max(0, colXMin), colXMax - Math.max(0, colXMin))),
+                    height: pBottom - pTop,
+                  }
+                : undefined,
+          };
+        }
+      }
+
+      // Check if an active passage covers this question number
+      let passageForQ: typeof activePassage = null;
+      if (activePassage) {
+        if (activePassage.from !== undefined && activePassage.to !== undefined) {
+          if (cur.num >= activePassage.from && cur.num <= activePassage.to) {
+            passageForQ = activePassage;
+          } else if (cur.num > activePassage.to) {
+            activePassage = null;
+          }
+        } else if (activePassage.label === 'Direction' && (idx === 0 || cur.num - (accepted[0]?.num ?? cur.num) <= 6)) {
+          passageForQ = activePassage;
+        }
+      }
+
+      // Exclude trailing subject headers / section headers / passage blocks that belong to the NEXT question from THIS question's crop
+      let effectiveEndLineIdx = next ? next.lineIdx : footerLines.length;
+      if (next) {
+        for (let li = cur.lineIdx + 1; li < next.lineIdx; li += 1) {
+          if (subjectAtLine.has(li) || sectionAtLine.has(li) || passageAtLine.has(li)) {
+            effectiveEndLineIdx = li;
+            break;
+          }
+        }
+      }
+
+      const curSlice = lines.slice(cur.lineIdx, Math.max(cur.lineIdx + 1, effectiveEndLineIdx));
       const curLastBottom = curSlice.length > 0
         ? Math.max(...curSlice.map((l) => l.yBottom))
         : lastContentY;
+      const curText = curSlice.map((l) => l.text).join(' ');
+
+      const boundaryYTop =
+        next && effectiveEndLineIdx < next.lineIdx && lines[effectiveEndLineIdx]
+          ? lines[effectiveEndLineIdx].yTop
+          : next?.yTop;
 
       const cropTop = Math.max(0, cur.yTop - Math.min(padY, Math.max(4, avgHeight * 0.32)));
       let rawBottom: number;
-      if (next) {
-        const gapToNext = next.yTop - curLastBottom;
+      if (boundaryYTop !== undefined) {
+        const gapToNext = boundaryYTop - curLastBottom;
         if (gapToNext > avgHeight * 1.15) {
-          // Larger vertical gap may contain a vector figure/fraction — preserve up to just before next question
-          rawBottom = Math.max(curLastBottom + padY, next.yTop - Math.max(2, padY * 0.45));
+          rawBottom = Math.max(curLastBottom + padY, boundaryYTop - Math.max(2, padY * 0.45));
         } else if (gapToNext > 0) {
-          // Tight MCQ spacing (e.g. Q1 -> Q2): split cleanly inside the whitespace gap without clipping descenders
-          rawBottom = Math.min(next.yTop - 1, curLastBottom + Math.max(2, gapToNext * 0.55));
+          rawBottom = Math.min(boundaryYTop - 1, curLastBottom + Math.max(2, gapToNext * 0.55));
         } else {
-          rawBottom = Math.max(cur.yTop + avgHeight * 1.5, next.yTop - 1);
+          rawBottom = Math.max(cur.yTop + avgHeight * 1.5, boundaryYTop - 1);
         }
       } else {
         rawBottom = lastContentY + padY;
@@ -969,6 +1373,12 @@ export function detectQuestionCropsFromTextItems(
 
       if (cropHeight < avgHeight * 1.2) continue;
 
+      const detectedType = detectPdfQuestionTypeFromText(
+        curText,
+        runningSectionType,
+        Boolean(passageForQ && passageForQ.label !== 'Direction')
+      );
+
       rawCrops.push({
         printedNumber: cur.num,
         x: Math.max(0, colXMin),
@@ -976,6 +1386,12 @@ export function detectQuestionCropsFromTextItems(
         width: Math.max(20, Math.min(pageWidth - Math.max(0, colXMin), colXMax - Math.max(0, colXMin))),
         height: cropHeight,
         column: colDef.col,
+        detectedType,
+        detectedSubject: runningSubject || undefined,
+        sectionLabel: runningSectionLabel || undefined,
+        passageLabel: passageForQ?.label,
+        passageBox: passageForQ?.box,
+        questionText: curText,
       });
       if (colDef.col === 0) col0LastCropIndex = rawCrops.length - 1;
       runningExpected = cur.num + 1;
@@ -985,6 +1401,12 @@ export function detectQuestionCropsFromTextItems(
   return rawCrops;
 }
 
+export interface DetectedPassageEntry {
+  label: string;
+  imageFile?: File;
+  text?: string;
+}
+
 export interface SplitPdfQuestionsResult {
   files: File[];
   croppedQuestionCount: number;
@@ -992,6 +1414,17 @@ export interface SplitPdfQuestionsResult {
   answerKeyPages: number[];
   blankPagesSkipped: number[];
   detectedAnswerKeys: Map<number, DetectedPdfAnswerEntry>;
+  detectedTypes: Map<number, BulkQuestionMode>;
+  detectedSubjects: Map<number, string>;
+  detectedPassages: Map<number, DetectedPassageEntry>;
+  sectionCounts: {
+    single: number;
+    multi: number;
+    numerical: number;
+    matrix: number;
+    passage: number;
+  };
+  subjectCounts: Array<{ subject: string; count: number }>;
   totalPagesProcessed: number;
 }
 
@@ -1155,9 +1588,16 @@ export async function renderPdfQuestionsToImageFiles(
   const answerKeyPages: number[] = [];
   const blankPagesSkipped: number[] = [];
   const detectedAnswerKeys = new Map<number, DetectedPdfAnswerEntry>();
+  const detectedTypes = new Map<number, BulkQuestionMode>();
+  const detectedSubjects = new Map<number, string>();
+  const answerKeySubjects = new Map<number, string>();
+  const detectedPassages = new Map<number, DetectedPassageEntry>();
+  const sectionCounts = { single: 0, multi: 0, numerical: 0, matrix: 0, passage: 0 };
+  const passageFileCache = new Map<string, File>();
   let croppedQuestionCount = 0;
   let nextQNumber = Math.max(1, options?.startNumber ?? 1);
   let lastPrintedNumber: number | undefined;
+  let lastDetectedSubject: string | undefined;
 
   try {
     for (let i = 0; i < pageNumbers.length; i += 1) {
@@ -1206,16 +1646,18 @@ export async function renderPdfQuestionsToImageFiles(
         if (keyResult.isAnswerKeyPage) {
           answerKeyPages.push(pageNum);
           keyResult.keys.forEach((entry, qNum) => detectedAnswerKeys.set(qNum, entry));
+          keyResult.subjects.forEach((subj, qNum) => answerKeySubjects.set(qNum, subj));
           options?.onProgress?.(
             i + 1,
             pageNumbers.length,
-            `Detected ${keyResult.keys.size} answer key(s) on page ${pageNum}`
+            `Detected ${keyResult.keys.size} answer key(s)${keyResult.subjects.size > 0 ? ' + subjects' : ''} on page ${pageNum}`
           );
           continue;
         }
 
         crops = detectQuestionCropsFromTextItems(mappedItems, canvas.width, canvas.height, {
           expectedStartNumber: lastPrintedNumber !== undefined ? lastPrintedNumber + 1 : undefined,
+          initialSubject: lastDetectedSubject,
         });
       } catch {
         crops = [];
@@ -1296,6 +1738,54 @@ export async function renderPdfQuestionsToImageFiles(
               type: 'image/png',
             })
           );
+
+          // Record auto-detected question type & subject
+          const qType = box.detectedType || 'SINGLE_MCQ';
+          detectedTypes.set(labelNum, qType);
+          if (box.detectedSubject) {
+            detectedSubjects.set(labelNum, box.detectedSubject);
+            lastDetectedSubject = box.detectedSubject;
+          }
+          if (qType === 'MULTI_MCQ') sectionCounts.multi += 1;
+          else if (qType === 'NUMERICAL') sectionCounts.numerical += 1;
+          else if (qType === 'MATRIX') sectionCounts.matrix += 1;
+          else if (qType === 'PASSAGE') sectionCounts.passage += 1;
+          else sectionCounts.single += 1;
+
+          // Crop and attach shared Passage / Direction block image if present
+          if (box.passageLabel && box.passageBox) {
+            const pKey = `${pageNum}_${Math.round(box.passageBox.x)}_${Math.round(box.passageBox.y)}`;
+            let pFile = passageFileCache.get(pKey);
+            if (!pFile) {
+              const px = Math.max(0, Math.floor(box.passageBox.x));
+              const py = Math.max(0, Math.floor(box.passageBox.y));
+              const pw = Math.max(1, Math.min(canvas.width - px, Math.ceil(box.passageBox.width)));
+              const ph = Math.max(1, Math.min(canvas.height - py, Math.ceil(box.passageBox.height)));
+              const pCanvas = document.createElement('canvas');
+              pCanvas.width = pw + 16;
+              pCanvas.height = ph + 16;
+              const pCtx = pCanvas.getContext('2d');
+              if (pCtx) {
+                pCtx.fillStyle = '#FFFFFF';
+                pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height);
+                pCtx.drawImage(canvas, px, py, pw, ph, 8, 8, pw, ph);
+                stripOuterBorderRules(pCanvas);
+                const cleanPassage = trimVerticalWhitespace(pCanvas, 8);
+                const pBlob = await new Promise<Blob | null>((resolve) =>
+                  cleanPassage.toBlob(resolve, 'image/png', 0.94)
+                );
+                if (pBlob) {
+                  pFile = new File([pBlob], `Passage_${passageFileCache.size + 1}.png`, { type: 'image/png' });
+                  passageFileCache.set(pKey, pFile);
+                }
+              }
+            }
+            detectedPassages.set(labelNum, {
+              label: box.passageLabel,
+              imageFile: pFile,
+            });
+          }
+
           croppedQuestionCount += 1;
           nextQNumber += 1;
           lastPrintedNumber = box.printedNumber;
@@ -1312,6 +1802,28 @@ export async function renderPdfQuestionsToImageFiles(
     await loadingTask.destroy();
   }
 
+  // Merge answer-key inferred types when a key explicitly reveals MATRIX, MULTI_MCQ, or NUMERICAL
+  detectedAnswerKeys.forEach((entry, qNum) => {
+    if (entry.questionType === 'MATRIX' || entry.questionType === 'MULTI_MCQ' || entry.questionType === 'NUMERICAL') {
+      detectedTypes.set(qNum, entry.questionType);
+    }
+  });
+
+  // Answer Key table column subjects (e.g. PHY | CHEM | MAT | BIO | M.A. | Other) are authoritative
+  answerKeySubjects.forEach((subj, qNum) => {
+    detectedSubjects.set(qNum, subj);
+  });
+
+  // Build ordered subject counts summary
+  const subjectMap = new Map<string, number>();
+  detectedSubjects.forEach((subj) => {
+    subjectMap.set(subj, (subjectMap.get(subj) || 0) + 1);
+  });
+  const subjectCounts = sortSubjectNames(Array.from(subjectMap.keys())).map((subject) => ({
+    subject,
+    count: subjectMap.get(subject) || 0,
+  }));
+
   return {
     files,
     croppedQuestionCount,
@@ -1319,6 +1831,11 @@ export async function renderPdfQuestionsToImageFiles(
     answerKeyPages,
     blankPagesSkipped,
     detectedAnswerKeys,
+    detectedTypes,
+    detectedSubjects,
+    detectedPassages,
+    sectionCounts,
+    subjectCounts,
     totalPagesProcessed: pageNumbers.length,
   };
 }

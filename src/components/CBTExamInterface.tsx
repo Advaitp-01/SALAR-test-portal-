@@ -27,7 +27,9 @@ import {
 } from '../lib/cbtSubmissionGuard';
 import { gradeExamAttempt } from '../lib/portalService';
 import { triggerAdminCbtRefresh } from '../lib/cbtAdminSync';
+import { getSubjectBadgeStyle, isMatrixGridFormat, sortSubjectNames } from '../lib/bulkImageUtils';
 import { useAuth } from '../context/AuthContext';
+import { MatrixMatchGrid } from './common/MatrixMatchGrid';
 import { MathText } from './MathText';
 import { ExamScorecardView } from './ExamScorecardView';
 import type { Exam, ExamAttempt, ExamQuestion, StudentAnswerEntry } from '../types/portal';
@@ -757,6 +759,32 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
     return { answered, review, unanswered };
   }, [questions, answers]);
 
+  const subjectSections = useMemo(() => {
+    const groups = new Map<string, number[]>();
+    questions.forEach((q, idx) => {
+      const subj = (q.subject || exam.subject || '').trim();
+      if (!subj) return;
+      const list = groups.get(subj) || [];
+      list.push(idx);
+      groups.set(subj, list);
+    });
+    if (groups.size < 2) return [];
+    return sortSubjectNames(Array.from(groups.keys())).map((subject) => {
+      const indices = groups.get(subject) || [];
+      const answeredCount = indices.filter((i) => {
+        const a = answers[questions[i]?.id];
+        return Boolean(a?.response && a.response.trim());
+      }).length;
+      return {
+        subject,
+        indices,
+        firstIdx: indices[0] ?? 0,
+        answeredCount,
+        totalCount: indices.length,
+      };
+    });
+  }, [questions, answers, exam.subject]);
+
   const earlySubmitCheck = useMemo(
     () =>
       evaluateEarlySubmitAvailability({
@@ -1013,6 +1041,40 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
         </div>
       )}
 
+      {/* Subject Section Tabs (PCM / PCMB / Mental Ability / Other) */}
+      {subjectSections.length >= 2 && (
+        <div className="bg-white border-b border-[#E2E8F0] px-3 sm:px-6 py-2">
+          <div className="max-w-7xl mx-auto flex items-center gap-2 overflow-x-auto no-scrollbar">
+            <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-400 shrink-0 mr-1">
+              Sections:
+            </span>
+            {subjectSections.map((sec) => {
+              const style = getSubjectBadgeStyle(sec.subject);
+              const isActive = (currentQuestion?.subject || exam.subject || '').trim() === sec.subject;
+              return (
+                <button
+                  key={sec.subject}
+                  type="button"
+                  onClick={() => setCurrentIdx(sec.firstIdx)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors shrink-0 ${
+                    isActive ? style.chipActive : style.chipIdle
+                  }`}
+                >
+                  <span>{sec.subject}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums ${
+                      isActive ? 'bg-white/20 text-white' : 'bg-white text-slate-600'
+                    }`}
+                  >
+                    {sec.answeredCount}/{sec.totalCount}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Main Split Workspace */}
       <div className="flex-1 flex flex-col lg:flex-row max-w-7xl w-full mx-auto p-4 gap-5">
         {/* Question Area */}
@@ -1021,12 +1083,35 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
             <>
               <div className="p-5 sm:p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
-                  <div className="flex items-center gap-2 text-xs font-mono">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                     <span className="font-bold text-[#0032A0]">
                       Question {currentIdx + 1} of {questions.length}
                     </span>
+                    {(currentQuestion.subject || exam.subject) && (
+                      <span
+                        className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase tracking-wide ${
+                          getSubjectBadgeStyle(currentQuestion.subject || exam.subject).badge
+                        }`}
+                      >
+                        {currentQuestion.subject || exam.subject}
+                      </span>
+                    )}
                     <span aria-hidden="true">·</span>
-                    <span className="text-slate-600">{currentQuestion.questionType}</span>
+                    <span className="text-slate-600">
+                      {currentQuestion.questionType === 'SINGLE_MCQ'
+                        ? 'Single Choice'
+                        : currentQuestion.questionType === 'MULTI_MCQ'
+                        ? 'Multiple Choice'
+                        : currentQuestion.questionType === 'INTEGER'
+                        ? 'Integer Type'
+                        : currentQuestion.questionType === 'NUMERICAL'
+                        ? 'Numerical Value'
+                        : currentQuestion.questionType === 'MATRIX'
+                        ? 'Matrix Match'
+                        : currentQuestion.questionType === 'PASSAGE'
+                        ? 'Passage Based'
+                        : currentQuestion.questionType}
+                    </span>
                   </div>
                   <div className="text-xs font-mono">
                     <span className="text-emerald-700 font-semibold">+{currentQuestion.positiveMarks}</span>
@@ -1034,6 +1119,34 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                     <span className="text-red-600 font-semibold">-{currentQuestion.negativeMarks}</span>
                   </div>
                 </div>
+
+                {(currentQuestion.passageImageUrl || currentQuestion.passageText) && (
+                  <div className="rounded-lg border border-teal-200 bg-teal-50/40 p-3 space-y-2">
+                    <p className="text-[11px] font-mono font-bold uppercase tracking-wider text-teal-800">
+                      {currentQuestion.passageLabel || 'Passage / Comprehension'}
+                    </p>
+                    {currentQuestion.passageText && (
+                      <div className="text-sm text-slate-800 leading-relaxed">
+                        <MathText text={currentQuestion.passageText} />
+                      </div>
+                    )}
+                    {currentQuestion.passageImageUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setZoomImageUrl(currentQuestion.passageImageUrl || null)}
+                        className="block text-left bg-white p-1.5 rounded border border-teal-100 hover:border-teal-400 transition-colors"
+                        title="Click to zoom passage"
+                      >
+                        <img
+                          src={currentQuestion.passageImageUrl}
+                          alt={currentQuestion.passageLabel || 'Passage'}
+                          referrerPolicy="no-referrer"
+                          className="max-h-[300px] max-w-full w-auto h-auto object-contain block"
+                        />
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {currentQuestion.questionText && (
                   <div className="text-base text-[#0F172A] leading-relaxed">
@@ -1064,7 +1177,7 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                           onError={() =>
                             setBrokenImageIds((prev) => ({ ...prev, [currentQuestion.id]: true }))
                           }
-                          className="max-h-[420px] max-w-full w-auto h-auto object-contain block"
+                          className="max-h-[680px] max-w-full w-auto h-auto object-contain block"
                         />
                       </button>
                       <span className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono text-slate-400">
@@ -1077,7 +1190,9 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
 
                 {/* Options / Input */}
                 {(currentQuestion.questionType === 'SINGLE_MCQ' ||
-                  currentQuestion.questionType === 'IMAGE_BASED') && (
+                  currentQuestion.questionType === 'IMAGE_BASED' ||
+                  (currentQuestion.questionType === 'PASSAGE' && !String(currentQuestion.correctAnswer || '').includes(',')) ||
+                  (currentQuestion.questionType === 'MATRIX' && !isMatrixGridFormat(currentQuestion.correctAnswer))) && (
                   <div className="space-y-2.5 pt-2">
                     {(currentQuestion.options && currentQuestion.options.length > 0
                       ? currentQuestion.options
@@ -1120,7 +1235,8 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                   </div>
                 )}
 
-                {currentQuestion.questionType === 'MULTI_MCQ' && (
+                {(currentQuestion.questionType === 'MULTI_MCQ' ||
+                  (currentQuestion.questionType === 'PASSAGE' && String(currentQuestion.correctAnswer || '').includes(','))) && (
                   <div className="space-y-2.5 pt-2">
                     <p className="text-xs font-mono text-slate-500">Select all correct options:</p>
                     {(currentQuestion.options && currentQuestion.options.length > 0
@@ -1187,6 +1303,25 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                     />
                   </div>
                 )}
+
+                {currentQuestion.questionType === 'MATRIX' &&
+                  isMatrixGridFormat(currentQuestion.correctAnswer) && (
+                    <div className="pt-2 space-y-2.5">
+                      <p className="text-xs font-semibold text-slate-700">
+                        Match each row (A–D) with one or more options (p–s):
+                      </p>
+                      <MatrixMatchGrid
+                        activeColor="blue"
+                        value={currentEntry?.response || ''}
+                        onChange={(nextVal) => updateCurrentResponse(nextVal)}
+                      />
+                      {currentEntry?.response && (
+                        <p className="text-xs font-mono text-[#0032A0] font-semibold">
+                          Selected: {currentEntry.response}
+                        </p>
+                      )}
+                    </div>
+                  )}
               </div>
 
               {/* Action Bar */}
@@ -1278,31 +1413,77 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-5 gap-2">
-            {questions.map((q, idx) => {
-              const entry = answers[q.id];
-              const isCurr = idx === currentIdx;
-              let style = 'bg-slate-100 text-slate-700 border-[#E2E8F0]';
-              if (entry?.markedForReview) style = 'bg-amber-500 text-white border-amber-600';
-              else if (entry?.response && entry.response.trim()) style = 'bg-emerald-600 text-white border-emerald-700';
+          {subjectSections.length >= 2 ? (
+            <div className="space-y-4">
+              {subjectSections.map((sec) => {
+                const secStyle = getSubjectBadgeStyle(sec.subject);
+                return (
+                  <div key={sec.subject} className="space-y-2">
+                    <div className={`flex items-center justify-between px-2.5 py-1 rounded-md border text-[11px] font-bold ${secStyle.headerBg} ${secStyle.headerText}`}>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full ${secStyle.dot}`} />
+                        {sec.subject}
+                      </span>
+                      <span className="font-mono text-[10px] tabular-nums">
+                        {sec.answeredCount}/{sec.totalCount}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-2">
+                      {sec.indices.map((idx) => {
+                        const q = questions[idx];
+                        const entry = answers[q.id];
+                        const isCurr = idx === currentIdx;
+                        let style = 'bg-slate-100 text-slate-700 border-[#E2E8F0]';
+                        if (entry?.markedForReview) style = 'bg-amber-500 text-white border-amber-600';
+                        else if (entry?.response && entry.response.trim()) style = 'bg-emerald-600 text-white border-emerald-700';
+                        return (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => {
+                              setCurrentIdx(idx);
+                              setPaletteOpen(false);
+                            }}
+                            className={`h-10 rounded-lg border font-mono text-xs font-bold transition-all ${style} ${
+                              isCurr ? 'ring-2 ring-[#0032A0] ring-offset-1' : ''
+                            }`}
+                          >
+                            {idx + 1}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="grid grid-cols-5 gap-2">
+              {questions.map((q, idx) => {
+                const entry = answers[q.id];
+                const isCurr = idx === currentIdx;
+                let style = 'bg-slate-100 text-slate-700 border-[#E2E8F0]';
+                if (entry?.markedForReview) style = 'bg-amber-500 text-white border-amber-600';
+                else if (entry?.response && entry.response.trim()) style = 'bg-emerald-600 text-white border-emerald-700';
 
-              return (
-                <button
-                  key={q.id}
-                  type="button"
-                  onClick={() => {
-                    setCurrentIdx(idx);
-                    setPaletteOpen(false);
-                  }}
-                  className={`h-10 rounded-lg border font-mono text-xs font-bold transition-all ${style} ${
-                    isCurr ? 'ring-2 ring-[#0032A0] ring-offset-1' : ''
-                  }`}
-                >
-                  {idx + 1}
-                </button>
-              );
-            })}
-          </div>
+                return (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() => {
+                      setCurrentIdx(idx);
+                      setPaletteOpen(false);
+                    }}
+                    className={`h-10 rounded-lg border font-mono text-xs font-bold transition-all ${style} ${
+                      isCurr ? 'ring-2 ring-[#0032A0] ring-offset-1' : ''
+                    }`}
+                  >
+                    {idx + 1}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </aside>
       </div>
 

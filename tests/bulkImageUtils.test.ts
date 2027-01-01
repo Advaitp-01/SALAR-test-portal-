@@ -6,6 +6,7 @@ import {
   parseQuickAnswerKeys,
   sanitizeNumericalInput,
   summarizeBulkDrafts,
+  summarizeSubjects,
   toggleMultiAnswerOption,
   validateBulkDrafts,
   type BulkImageDraft,
@@ -171,13 +172,41 @@ describe('bulkImageUtils — Single, Multiple & Numerical Key Detection', () => 
       makeDraft({ id: '1', fileName: '1.png', questionType: 'SINGLE_MCQ', answerKey: 'B' }),
       makeDraft({ id: '2', fileName: '2.png', questionType: 'MULTI_MCQ', answerKey: 'A,C' }),
       makeDraft({ id: '3', fileName: '3.png', questionType: 'NUMERICAL', answerKey: '-3.5' }),
+      makeDraft({ id: '4', fileName: '4.png', questionType: 'MATRIX', answerKey: 'A-p,q; B-r; C-s; D-p' }),
+      makeDraft({ id: '5', fileName: '5.png', questionType: 'PASSAGE', answerKey: 'C' }),
     ];
     assert.deepEqual(summarizeBulkDrafts(validBatch), {
       singleCount: 1,
       multiCount: 1,
       numericalCount: 1,
+      matrixCount: 1,
+      passageCount: 1,
     });
     assert.equal(validateBulkDrafts(validBatch), null);
+    assert.deepEqual(detectAnswerTypeAndKey('A-p,q; B-r; C-s; D-p'), {
+      questionType: 'MATRIX',
+      answerKey: 'A-p,q; B-r; C-s; D-p',
+    });
+
+    assert.deepEqual(
+      summarizeSubjects([
+        { subject: 'Other' },
+        { subject: 'Biology' },
+        { subject: 'Physics' },
+        { subject: 'Mathematics' },
+        { subject: 'Chemistry' },
+        { subject: 'Physics' },
+        { subject: 'Mental Ability' },
+      ]),
+      [
+        { subject: 'Physics', count: 2 },
+        { subject: 'Chemistry', count: 1 },
+        { subject: 'Mathematics', count: 1 },
+        { subject: 'Biology', count: 1 },
+        { subject: 'Mental Ability', count: 1 },
+        { subject: 'Other', count: 1 },
+      ]
+    );
 
     const missingNum = [
       makeDraft({ id: '1', fileName: 'q1.png', questionType: 'NUMERICAL', answerKey: '' }),

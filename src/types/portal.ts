@@ -238,7 +238,7 @@ export interface QuestionFolder {
   createdAt?: string;
 }
 
-export type QuestionType = 'SINGLE_MCQ' | 'MULTI_MCQ' | 'NUMERICAL' | 'INTEGER' | 'IMAGE_BASED';
+export type QuestionType = 'SINGLE_MCQ' | 'MULTI_MCQ' | 'NUMERICAL' | 'INTEGER' | 'MATRIX' | 'PASSAGE' | 'IMAGE_BASED';
 
 export interface QuestionOption {
   id: string;
@@ -253,6 +253,9 @@ export interface Question {
   title: string;
   questionText: string;
   questionImageUrl?: string;
+  passageText?: string;
+  passageImageUrl?: string;
+  passageLabel?: string;
   questionType: QuestionType;
   options?: QuestionOption[];
   correctAnswer: string;
@@ -314,6 +317,9 @@ export interface ExamQuestion {
   subject?: string;
   questionText: string;
   questionImageUrl?: string;
+  passageText?: string;
+  passageImageUrl?: string;
+  passageLabel?: string;
   questionType: QuestionType;
   options?: QuestionOption[];
   correctAnswer: string;

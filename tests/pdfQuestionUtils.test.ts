@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   detectPdfPageColumns,
+  detectPdfQuestionTypeFromText,
+  detectPdfSectionTypeFromText,
+  detectPdfSubjectHeaderFromText,
   detectQuestionCropsFromTextItems,
   extractAnswerKeyTableFromTextItems,
   formatPdfBytes,
   installPdfLegacyPolyfills,
   isValidPdfFile,
   normalizeExtractedPdfQuestions,
+  normalizePdfSubjectLabel,
   parsePageRangeSelection,
+  parsePassageRangeLabel,
   PDF_LEGACY_POLYFILL_HEADER,
   summarizePdfQuestionDrafts,
   validatePdfQuestionDrafts,
@@ -301,6 +306,123 @@ describe('pdfQuestionUtils', () => {
     assert.ok((q11?.continuation?.y ?? 0) < 250);
     assert.ok((q11?.continuation?.height ?? 0) > 35);
     assert.ok(crops[0].y > 190, 'Top full-width header must be excluded from Q10 crop');
+  });
+
+  it('detects section headers, Matrix Match, Integer/Numerical, Multi-MCQ, and Passage blocks', () => {
+    assert.equal(detectPdfSectionTypeFromText('SECTION - I : Single Choice (Only one option correct)')?.type, 'SINGLE_MCQ');
+    assert.equal(detectPdfSectionTypeFromText('SECTION - II : One or more than one correct')?.type, 'MULTI_MCQ');
+    assert.equal(detectPdfSectionTypeFromText('SECTION - III : Integer Value Type')?.type, 'NUMERICAL');
+    assert.equal(detectPdfSectionTypeFromText('SECTION - IV : Matrix Match Type')?.type, 'MATRIX');
+    assert.equal(detectPdfSectionTypeFromText('Paragraph for Question Nos. 16 to 18')?.type, 'PASSAGE');
+
+    assert.deepEqual(parsePassageRangeLabel('Paragraph for Question Nos. 16 to 18'), {
+      label: 'Passage (Q16–Q18)',
+      from: 16,
+      to: 18,
+    });
+
+    assert.equal(
+      detectPdfQuestionTypeFromText('Match Column-I with Column-II: (A) Speed (p) m/s (q) kg (r) N (s) J'),
+      'MATRIX'
+    );
+    assert.equal(detectPdfQuestionTypeFromText('Find the integer value of k for which the series converges.', 'NUMERICAL'), 'NUMERICAL');
+    assert.equal(detectPdfQuestionTypeFromText('Based on the passage, the velocity is (a) 2 (b) 4 (c) 6 (d) 8', null, true), 'PASSAGE');
+
+    // Answer key page with mixed Single, Multi, Integer, and Matrix Match keys
+    const mixedKeyItems = [
+      { str: 'ANSWER KEY', x: 100, y: 40, width: 120, height: 14 },
+      { str: '1. B', x: 80, y: 80, width: 40, height: 11 },
+      { str: '2. A,C', x: 80, y: 100, width: 50, height: 11 },
+      { str: '3. 4', x: 80, y: 120, width: 40, height: 11 },
+      { str: '4. -3.5', x: 80, y: 140, width: 50, height: 11 },
+      { str: '5. A-p,q; B-r; C-s; D-p', x: 80, y: 160, width: 150, height: 11 },
+      { str: '6. D', x: 80, y: 180, width: 40, height: 11 },
+      { str: '7. B,D', x: 80, y: 200, width: 50, height: 11 },
+      { str: '8. 12', x: 80, y: 220, width: 40, height: 11 },
+    ];
+    const mixedRes = extractAnswerKeyTableFromTextItems(mixedKeyItems);
+    assert.equal(mixedRes.isAnswerKeyPage, true);
+    assert.deepEqual(mixedRes.keys.get(1), { questionType: 'SINGLE_MCQ', answerKey: 'B' });
+    assert.deepEqual(mixedRes.keys.get(2), { questionType: 'MULTI_MCQ', answerKey: 'A,C' });
+    assert.deepEqual(mixedRes.keys.get(3), { questionType: 'NUMERICAL', answerKey: '4' });
+    assert.deepEqual(mixedRes.keys.get(4), { questionType: 'NUMERICAL', answerKey: '-3.5' });
+    assert.deepEqual(mixedRes.keys.get(5), { questionType: 'MATRIX', answerKey: 'A-p,q; B-r; C-s; D-p' });
+
+    // Passage block attached cleanly to Q16 & Q17 without bleeding into Q15
+    const passageItems = [
+      { str: '15. Previous standalone question', x: 50, y: 80, width: 220, height: 12 },
+      { str: '(a) 1  (b) 2  (c) 3  (d) 4', x: 60, y: 102, width: 180, height: 11 },
+      { str: 'Paragraph for Question Nos. 16 to 17', x: 50, y: 150, width: 260, height: 12 },
+      { str: 'A particle moves with constant acceleration a = 2 m/s^2.', x: 50, y: 170, width: 340, height: 11 },
+      { str: '16. Velocity after 4 seconds is', x: 50, y: 210, width: 220, height: 12 },
+      { str: '(a) 4 m/s  (b) 8 m/s  (c) 12 m/s  (d) 16 m/s', x: 60, y: 232, width: 260, height: 11 },
+      { str: '17. Match Column-I with Column-II (p) a (q) b (r) c (s) d', x: 50, y: 270, width: 360, height: 12 },
+      { str: '(A) Speed (p) scalar', x: 60, y: 292, width: 150, height: 11 },
+    ];
+    const pCrops = detectQuestionCropsFromTextItems(passageItems, 800, 1000);
+    assert.deepEqual(pCrops.map((c) => c.printedNumber), [15, 16, 17]);
+    assert.equal(pCrops[0].detectedType, 'SINGLE_MCQ');
+    assert.ok(pCrops[0].y + pCrops[0].height < 150, 'Q15 must end before the Passage header');
+    assert.equal(pCrops[1].detectedType, 'PASSAGE');
+    assert.equal(pCrops[1].passageLabel, 'Passage (Q16–Q17)');
+    assert.ok(pCrops[1].passageBox && pCrops[1].passageBox.height > 20);
+    assert.equal(pCrops[2].detectedType, 'MATRIX');
+    assert.equal(pCrops[2].passageLabel, 'Passage (Q16–Q17)');
+  });
+
+  it('separates PCM, PCMB, Mental Ability, and Other from headers and Answer Key table columns', () => {
+    assert.equal(normalizePdfSubjectLabel('PHY'), 'Physics');
+    assert.equal(normalizePdfSubjectLabel('CHEM'), 'Chemistry');
+    assert.equal(normalizePdfSubjectLabel('MAT'), 'Mathematics');
+    assert.equal(normalizePdfSubjectLabel('BIO'), 'Biology');
+    assert.equal(normalizePdfSubjectLabel('M.A.'), 'Mental Ability');
+    assert.equal(normalizePdfSubjectLabel('Other'), 'Other');
+
+    assert.equal(detectPdfSubjectHeaderFromText('PART - I : PHYSICS'), 'Physics');
+    assert.equal(detectPdfSubjectHeaderFromText('SECTION - II : CHEMISTRY (25 Marks)'), 'Chemistry');
+    assert.equal(detectPdfSubjectHeaderFromText('MATHEMATICS'), 'Mathematics');
+    assert.equal(detectPdfSubjectHeaderFromText('BIOLOGY'), 'Biology');
+    assert.equal(detectPdfSubjectHeaderFromText('1. Physics defines force as?'), null);
+
+    // GPAT-style Answer Key table with 6 subject columns
+    const keyTable = [
+      { str: 'PHY', x: 80, y: 80, width: 28, height: 10 },
+      { str: 'CHEM', x: 140, y: 80, width: 34, height: 10 },
+      { str: 'MAT', x: 200, y: 80, width: 26, height: 10 },
+      { str: 'BIO', x: 260, y: 80, width: 24, height: 10 },
+      { str: 'M.A.', x: 320, y: 80, width: 28, height: 10 },
+      { str: 'Other', x: 380, y: 80, width: 32, height: 10 },
+      { str: '1', x: 80, y: 100, width: 8, height: 10 }, { str: 'B', x: 96, y: 100, width: 9, height: 10 },
+      { str: '9', x: 140, y: 100, width: 8, height: 10 }, { str: 'A', x: 156, y: 100, width: 9, height: 10 },
+      { str: '17', x: 200, y: 100, width: 12, height: 10 }, { str: 'C', x: 218, y: 100, width: 9, height: 10 },
+      { str: '25', x: 260, y: 100, width: 12, height: 10 }, { str: 'D', x: 278, y: 100, width: 9, height: 10 },
+      { str: '33', x: 320, y: 100, width: 12, height: 10 }, { str: 'B', x: 338, y: 100, width: 9, height: 10 },
+      { str: '41', x: 380, y: 100, width: 12, height: 10 }, { str: 'A', x: 398, y: 100, width: 9, height: 10 },
+    ];
+    const parsedKey = extractAnswerKeyTableFromTextItems(keyTable);
+    assert.equal(parsedKey.isAnswerKeyPage, true);
+    assert.equal(parsedKey.subjects.get(1), 'Physics');
+    assert.equal(parsedKey.subjects.get(9), 'Chemistry');
+    assert.equal(parsedKey.subjects.get(17), 'Mathematics');
+    assert.equal(parsedKey.subjects.get(25), 'Biology');
+    assert.equal(parsedKey.subjects.get(33), 'Mental Ability');
+    assert.equal(parsedKey.subjects.get(41), 'Other');
+
+    // Question page with PHYSICS and CHEMISTRY banners
+    const pcmItems = [
+      { str: 'PART - I : PHYSICS', x: 50, y: 40, width: 180, height: 13 },
+      { str: '1. SI unit of force is', x: 50, y: 70, width: 160, height: 12 },
+      { str: '(a) N  (b) J  (c) W  (d) Pa', x: 60, y: 92, width: 180, height: 11 },
+      { str: 'PART - II : CHEMISTRY', x: 50, y: 140, width: 190, height: 13 },
+      { str: '2. Atomic number of carbon is', x: 50, y: 170, width: 200, height: 12 },
+      { str: '(a) 4  (b) 6  (c) 8  (d) 12', x: 60, y: 192, width: 180, height: 11 },
+    ];
+    const pcmCrops = detectQuestionCropsFromTextItems(pcmItems, 800, 1000);
+    assert.deepEqual(pcmCrops.map((c) => [c.printedNumber, c.detectedSubject]), [
+      [1, 'Physics'],
+      [2, 'Chemistry'],
+    ]);
+    assert.ok(pcmCrops[0].y + pcmCrops[0].height < 140, 'Q1 crop must exclude CHEMISTRY banner below it');
   });
 });
 
