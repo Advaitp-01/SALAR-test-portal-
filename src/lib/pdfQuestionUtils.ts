@@ -816,8 +816,8 @@ export function detectQuestionCropsFromTextItems(
   const avgHeight =
     validItems.reduce((sum, it) => sum + Math.max(6, Math.min(36, it.height || 10)), 0) / validItems.length;
   const yTolerance = Math.max(3, avgHeight * 0.45);
-  const padX = options?.paddingX ?? Math.max(6, pageWidth * 0.012);
-  const padY = options?.paddingY ?? Math.max(5, avgHeight * 0.55);
+  const padX = options?.paddingX ?? Math.max(6, pageWidth * 0.008);
+  const padY = options?.paddingY ?? Math.max(4, avgHeight * 0.3);
 
   const splitX = detectPdfPageColumns(validItems, pageWidth);
 
@@ -833,12 +833,12 @@ export function detectQuestionCropsFromTextItems(
           {
             col: 0,
             x0: 0,
-            x1: splitX - 2,
+            x1: splitX - 3,
             colItems: columnCandidateItems.filter((it) => it.x < splitX - 2 && it.x + it.width * 0.5 < splitX + 6),
           },
           {
             col: 1,
-            x0: splitX + 2,
+            x0: splitX + 3,
             x1: pageWidth,
             colItems: columnCandidateItems.filter((it) => it.x >= splitX - 4),
           },
@@ -856,7 +856,7 @@ export function detectQuestionCropsFromTextItems(
         parseQuestionMarkerFromLine(ln.text) !== null
     );
     if (firstCol0Q && firstCol0Q.yTop > pageHeight * 0.12) {
-      headerCutoffY = Math.max(0, firstCol0Q.yTop - padY * 2);
+      headerCutoffY = Math.max(0, firstCol0Q.yTop - Math.max(padY * 1.4, avgHeight * 0.6));
     }
   }
 
@@ -914,8 +914,13 @@ export function detectQuestionCropsFromTextItems(
       const contLines = lines.slice(0, accepted[0].lineIdx);
       const hasOptionLike = contLines.some((l) => /^\(?[a-dA-D][.)]/.test(l.text.trim()) || l.text.trim().length > 2);
       if (hasOptionLike) {
-        const contTop = Math.max(0, contLines[0].yTop - padY * 0.6);
-        const contBottom = Math.min(pageHeight, accepted[0].yTop - padY * 0.4);
+        const contLastBottom = Math.max(...contLines.map((l) => l.yBottom));
+        const contGap = Math.max(0, accepted[0].yTop - contLastBottom);
+        const contTop = Math.max(0, contLines[0].yTop - Math.min(padY, 6));
+        const contBottom = Math.min(
+          pageHeight,
+          Math.min(accepted[0].yTop - 1, contLastBottom + Math.max(2, Math.min(padY, contGap * 0.55)))
+        );
         if (contBottom - contTop >= avgHeight * 0.9) {
           rawCrops[col0LastCropIndex].continuation = {
             x: Math.max(0, colXMin),
@@ -936,8 +941,29 @@ export function detectQuestionCropsFromTextItems(
     for (let idx = 0; idx < accepted.length; idx += 1) {
       const cur = accepted[idx];
       const next = accepted[idx + 1];
-      const cropTop = Math.max(0, cur.yTop - padY);
-      const rawBottom = next ? Math.max(cur.yTop + avgHeight * 1.8, next.yTop - padY * 0.5) : lastContentY + padY;
+      const curSlice = next
+        ? lines.slice(cur.lineIdx, next.lineIdx)
+        : footerLines.slice(Math.min(cur.lineIdx, Math.max(0, footerLines.length - 1)));
+      const curLastBottom = curSlice.length > 0
+        ? Math.max(...curSlice.map((l) => l.yBottom))
+        : lastContentY;
+
+      const cropTop = Math.max(0, cur.yTop - Math.min(padY, Math.max(4, avgHeight * 0.32)));
+      let rawBottom: number;
+      if (next) {
+        const gapToNext = next.yTop - curLastBottom;
+        if (gapToNext > avgHeight * 1.15) {
+          // Larger vertical gap may contain a vector figure/fraction — preserve up to just before next question
+          rawBottom = Math.max(curLastBottom + padY, next.yTop - Math.max(2, padY * 0.45));
+        } else if (gapToNext > 0) {
+          // Tight MCQ spacing (e.g. Q1 -> Q2): split cleanly inside the whitespace gap without clipping descenders
+          rawBottom = Math.min(next.yTop - 1, curLastBottom + Math.max(2, gapToNext * 0.55));
+        } else {
+          rawBottom = Math.max(cur.yTop + avgHeight * 1.5, next.yTop - 1);
+        }
+      } else {
+        rawBottom = lastContentY + padY;
+      }
       const cropBottom = Math.min(pageHeight, rawBottom);
       const cropHeight = cropBottom - cropTop;
 
@@ -992,11 +1018,120 @@ function isCanvasMostlyBlank(canvas: HTMLCanvasElement): boolean {
 }
 
 /**
+ * Erases thin horizontal header lines or vertical column-divider lines that fall
+ * inside the outer margin band of a cropped question image.
+ */
+function stripOuterBorderRules(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const { width, height } = canvas;
+  if (width < 24 || height < 24) return;
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const { data } = imgData;
+  const isDark = (x: number, y: number) => {
+    const idx = (y * width + x) * 4;
+    return data[idx] < 160 && data[idx + 1] < 160 && data[idx + 2] < 160;
+  };
+  const clearPixel = (x: number, y: number) => {
+    const idx = (y * width + x) * 4;
+    data[idx] = 255;
+    data[idx + 1] = 255;
+    data[idx + 2] = 255;
+    data[idx + 3] = 255;
+  };
+
+  let changed = false;
+  const bandX = Math.min(18, Math.floor(width * 0.04));
+  const bandY = Math.min(14, Math.floor(height * 0.12));
+
+  // Horizontal rules in top / bottom outer band
+  for (let y = 0; y < bandY; y += 1) {
+    let dark = 0;
+    for (let x = 0; x < width; x += 1) if (isDark(x, y)) dark += 1;
+    if (dark / width > 0.55) {
+      for (let x = 0; x < width; x += 1) clearPixel(x, y);
+      changed = true;
+    }
+  }
+  for (let y = height - bandY; y < height; y += 1) {
+    let dark = 0;
+    for (let x = 0; x < width; x += 1) if (isDark(x, y)) dark += 1;
+    if (dark / width > 0.55) {
+      for (let x = 0; x < width; x += 1) clearPixel(x, y);
+      changed = true;
+    }
+  }
+
+  // Vertical column-divider rules in left / right outer band
+  for (let x = 0; x < bandX; x += 1) {
+    let dark = 0;
+    for (let y = 0; y < height; y += 1) if (isDark(x, y)) dark += 1;
+    if (dark / height > 0.55) {
+      for (let y = 0; y < height; y += 1) clearPixel(x, y);
+      changed = true;
+    }
+  }
+  for (let x = width - bandX; x < width; x += 1) {
+    let dark = 0;
+    for (let y = 0; y < height; y += 1) if (isDark(x, y)) dark += 1;
+    if (dark / height > 0.55) {
+      for (let y = 0; y < height; y += 1) clearPixel(x, y);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    ctx.putImageData(imgData, 0, 0);
+  }
+}
+
+/**
+ * Trims excess pure-white vertical padding on a cropped question image while
+ * preserving the left margin alignment across Q1, Q2, Q3... and leaving a
+ * uniform crisp white pad around the text.
+ */
+function trimVerticalWhitespace(source: HTMLCanvasElement, padY = 10): HTMLCanvasElement {
+  const ctx = source.getContext('2d');
+  if (!ctx) return source;
+  const { width, height } = source;
+  if (width < 10 || height < 24) return source;
+  const { data } = ctx.getImageData(0, 0, width, height);
+  const rowHasInk = (y: number) => {
+    const base = y * width * 4;
+    for (let x = 0; x < width; x += 1) {
+      const i = base + x * 4;
+      if (data[i] < 242 || data[i + 1] < 242 || data[i + 2] < 242) return true;
+    }
+    return false;
+  };
+  let top = 0;
+  while (top < height && !rowHasInk(top)) top += 1;
+  if (top >= height) return source;
+  let bottom = height - 1;
+  while (bottom > top && !rowHasInk(bottom)) bottom -= 1;
+
+  const outTop = Math.max(0, top - padY);
+  const outBottom = Math.min(height - 1, bottom + padY);
+  const outH = outBottom - outTop + 1;
+  if (outH >= height - 4) return source;
+
+  const out = document.createElement('canvas');
+  out.width = width;
+  out.height = outH;
+  const octx = out.getContext('2d');
+  if (!octx) return source;
+  octx.fillStyle = '#FFFFFF';
+  octx.fillRect(0, 0, width, outH);
+  octx.drawImage(source, 0, outTop, width, outH, 0, 0, width, outH);
+  return out;
+}
+
+/**
  * Renders selected PDF pages and crops individual one-to-one question images
  * named Q1.png, Q2.png, Q3.png... using the PDF text layer when available.
  * Automatically detects and parses Answer Key pages (like "1 B 2 C ... 50 C"),
- * stitches cross-column option continuations (e.g. Q11 (b)(c)(d)), and skips
- * completely blank trailing pages.
+ * stitches cross-column option continuations (e.g. Q11 (b)(c)(d)), strips stray
+ * header/column rule lines, and skips completely blank trailing pages.
  */
 export async function renderPdfQuestionsToImageFiles(
   file: File,
@@ -1013,8 +1148,8 @@ export async function renderPdfQuestionsToImageFiles(
   const loadingTask = pdfjs.getDocument({ data });
   const pdfDoc = await loadingTask.promise;
 
-  const scale = options?.scale ?? 2.0;
-  const maxWidth = options?.maxWidth ?? 1800;
+  const scale = options?.scale ?? 3.0;
+  const maxWidth = options?.maxWidth ?? 2200;
   const files: File[] = [];
   const fallbackWholePages: number[] = [];
   const answerKeyPages: number[] = [];
@@ -1110,16 +1245,17 @@ export async function renderPdfQuestionsToImageFiles(
           const sw = Math.max(1, Math.min(canvas.width - sx, Math.ceil(box.width)));
           const sh = Math.max(1, Math.min(canvas.height - sy, Math.ceil(box.height)));
 
-          let cw = sw + 16;
-          let ch = sh + 16;
+          const outerPad = 10;
+          let cw = sw + outerPad * 2;
+          let ch = sh + outerPad * 2;
           let contDraw: { cx: number; cy: number; cw: number; ch: number } | null = null;
           if (box.continuation) {
             const cx = Math.max(0, Math.floor(box.continuation.x));
             const cy = Math.max(0, Math.floor(box.continuation.y));
             const ccw = Math.max(1, Math.min(canvas.width - cx, Math.ceil(box.continuation.width)));
             const cch = Math.max(1, Math.min(canvas.height - cy, Math.ceil(box.continuation.height)));
-            cw = Math.max(cw, ccw + 16);
-            ch = sh + cch + 20;
+            cw = Math.max(cw, ccw + outerPad * 2);
+            ch = sh + cch + outerPad * 2 + 4;
             contDraw = { cx, cy, cw: ccw, ch: cch };
           }
 
@@ -1130,7 +1266,7 @@ export async function renderPdfQuestionsToImageFiles(
           if (!qCtx) continue;
           qCtx.fillStyle = '#FFFFFF';
           qCtx.fillRect(0, 0, qCanvas.width, qCanvas.height);
-          qCtx.drawImage(canvas, sx, sy, sw, sh, 8, 8, sw, sh);
+          qCtx.drawImage(canvas, sx, sy, sw, sh, outerPad, outerPad, sw, sh);
           if (contDraw) {
             qCtx.drawImage(
               canvas,
@@ -1138,14 +1274,18 @@ export async function renderPdfQuestionsToImageFiles(
               contDraw.cy,
               contDraw.cw,
               contDraw.ch,
-              8,
-              sh + 12,
+              outerPad,
+              outerPad + sh + 4,
               contDraw.cw,
               contDraw.ch
             );
           }
 
-          const blob = await new Promise<Blob | null>((resolve) => qCanvas.toBlob(resolve, 'image/png', 0.95));
+          // Erase any header/column divider rule lines and tighten vertical whitespace cleanly
+          stripOuterBorderRules(qCanvas);
+          const cleanCanvas = trimVerticalWhitespace(qCanvas, 10);
+
+          const blob = await new Promise<Blob | null>((resolve) => cleanCanvas.toBlob(resolve, 'image/png', 0.96));
           if (!blob) continue;
 
           const labelNum = box.printedNumber > 0 ? box.printedNumber : nextQNumber;

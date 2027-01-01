@@ -3215,11 +3215,13 @@ export const ExamsView: React.FC = () => {
                                   </div>
                                 )}
                                 {q.questionImageUrl && (
-                                  <img
-                                    src={q.questionImageUrl}
-                                    alt={`Question ${idx + 1}`}
-                                    className="max-h-40 rounded-lg border border-[#E2E8F0]"
-                                  />
+                                  <div className="bg-white py-1">
+                                    <img
+                                      src={q.questionImageUrl}
+                                      alt={`Question ${idx + 1}`}
+                                      className="max-w-full w-auto h-auto max-h-[380px] object-contain"
+                                    />
+                                  </div>
                                 )}
                                 <p className="text-xs font-mono text-emerald-700 font-semibold">
                                   Answer Key: {q.correctAnswer}
@@ -3791,33 +3793,95 @@ export const ExamsView: React.FC = () => {
                         </div>
 
                         {bulkViewMode === 'paper' ? (
-                          <div className="max-h-[58vh] overflow-y-auto space-y-4 pr-1 bg-slate-50/70 border border-[#E2E8F0] rounded-xl p-3 sm:p-4">
+                          <div className="max-h-[60vh] overflow-y-auto bg-white border border-[#E2E8F0] rounded-xl divide-y divide-slate-200">
                             {bulkImages.map((item, idx) => (
                               <div
                                 key={item.id}
-                                className="bg-white border border-[#E2E8F0] rounded-xl shadow-sm overflow-hidden"
+                                className="px-4 sm:px-5 py-3.5 bg-white hover:bg-slate-50/40 transition-colors"
                               >
-                                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0]">
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <span className="inline-flex items-center justify-center px-2.5 py-0.5 rounded-md bg-[#0032A0] text-white text-xs font-mono font-bold">
+                                <div
+                                  onClick={() => setBulkPreviewIdx(idx)}
+                                  title="Click to zoom full size"
+                                  className="cursor-zoom-in text-left bg-white"
+                                >
+                                  <img
+                                    src={item.previewUrl}
+                                    alt={`Question ${idx + 1}`}
+                                    className="max-w-full w-auto h-auto max-h-[460px] object-contain block"
+                                  />
+                                </div>
+
+                                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-[11px] font-mono font-bold text-[#0032A0]">
                                       Q{idx + 1}
                                     </span>
-                                    <span className="text-xs font-mono text-slate-500 truncate">
-                                      {item.fileName}
-                                    </span>
+                                    {item.questionType === 'NUMERICAL' ? (
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={item.answerKey}
+                                        onChange={(e) => handleSetBulkItemAnswer(item.id, e.target.value)}
+                                        placeholder="e.g. 42 or -3.5"
+                                        className="w-28 px-2 py-1 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded focus:outline-none focus:border-[#0032A0]"
+                                      />
+                                    ) : item.questionType === 'MULTI_MCQ' ? (
+                                      <div className="flex items-center gap-1.5" title="Select all correct options">
+                                        {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                          const picked = item.answerKey.split(',').map((s) => s.trim()).includes(letter);
+                                          return (
+                                            <button
+                                              key={letter}
+                                              type="button"
+                                              onClick={() => handleToggleBulkMultiOption(item.id, letter)}
+                                              className={`min-w-[38px] h-7 px-2.5 text-xs font-mono font-bold rounded border transition-colors ${
+                                                picked
+                                                  ? 'bg-[#0032A0] text-white border-[#0032A0]'
+                                                  : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
+                                              }`}
+                                            >
+                                              ({letter.toLowerCase()})
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <div className="flex items-center gap-1.5">
+                                        {(['A', 'B', 'C', 'D'] as const).map((letter) => {
+                                          const active = item.answerKey === letter;
+                                          return (
+                                            <button
+                                              key={letter}
+                                              type="button"
+                                              onClick={() => handleSetBulkItemAnswer(item.id, letter)}
+                                              className={`min-w-[38px] h-7 px-2.5 text-xs font-mono font-bold rounded border transition-colors ${
+                                                active
+                                                  ? 'bg-[#059669] text-white border-[#059669]'
+                                                  : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
+                                              }`}
+                                            >
+                                              ({letter.toLowerCase()})
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
                                     {item.answerKey ? (
-                                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-mono font-bold">
-                                        KEY: {item.answerKey}
+                                      <span className="text-[10px] font-mono font-bold text-emerald-700">
+                                        Key: {item.answerKey}
                                       </span>
                                     ) : (
-                                      <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
-                                        Pick Answer
+                                      <span className="text-[10px] font-semibold text-amber-700">
+                                        Pick answer
                                       </span>
                                     )}
                                   </div>
 
                                   <div className="flex items-center gap-2">
-                                    <div className="flex items-center rounded-md border border-[#E2E8F0] overflow-hidden shrink-0">
+                                    <span className="text-[10px] font-mono text-slate-400 hidden sm:inline">
+                                      {item.fileName}
+                                    </span>
+                                    <div className="flex items-center rounded border border-[#E2E8F0] overflow-hidden shrink-0">
                                       {(
                                         [
                                           { mode: 'SINGLE_MCQ', short: 'Single' },
@@ -3829,7 +3893,7 @@ export const ExamsView: React.FC = () => {
                                           key={m.mode}
                                           type="button"
                                           onClick={() => handleSetBulkItemMode(item.id, m.mode)}
-                                          className={`px-2 py-1 text-[10px] font-semibold transition-colors ${
+                                          className={`px-2 py-0.5 text-[10px] font-semibold transition-colors ${
                                             item.questionType === m.mode
                                               ? 'bg-[#0F172A] text-white'
                                               : 'bg-white text-slate-500 hover:bg-slate-50'
@@ -3842,80 +3906,12 @@ export const ExamsView: React.FC = () => {
                                     <button
                                       type="button"
                                       onClick={() => handleRemoveBulkImage(item.id)}
-                                      className="p-1.5 text-red-500 hover:bg-red-50 rounded shrink-0"
+                                      className="p-1 text-red-500 hover:bg-red-50 rounded shrink-0"
                                       aria-label={`Remove ${item.fileName}`}
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
                                   </div>
-                                </div>
-
-                                <div
-                                  onClick={() => setBulkPreviewIdx(idx)}
-                                  title="Click to zoom full size"
-                                  className="p-3 sm:p-4 bg-white cursor-zoom-in flex justify-center"
-                                >
-                                  <img
-                                    src={item.previewUrl}
-                                    alt={`Question ${idx + 1}`}
-                                    className="max-w-full w-auto max-h-[420px] object-contain"
-                                  />
-                                </div>
-
-                                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-50/80 border-t border-slate-100">
-                                  <span className="text-xs font-semibold text-slate-600">
-                                    Correct Answer for Q{idx + 1}:
-                                  </span>
-                                  {item.questionType === 'NUMERICAL' ? (
-                                    <input
-                                      type="text"
-                                      inputMode="decimal"
-                                      value={item.answerKey}
-                                      onChange={(e) => handleSetBulkItemAnswer(item.id, e.target.value)}
-                                      placeholder="e.g. 42 or -3.5"
-                                      className="w-32 px-2.5 py-1.5 text-xs font-mono border border-amber-300 bg-amber-50/40 rounded-md focus:outline-none focus:border-[#0032A0]"
-                                    />
-                                  ) : item.questionType === 'MULTI_MCQ' ? (
-                                    <div className="flex items-center gap-2" title="Select all correct options">
-                                      {(['A', 'B', 'C', 'D'] as const).map((letter) => {
-                                        const picked = item.answerKey.split(',').map((s) => s.trim()).includes(letter);
-                                        return (
-                                          <button
-                                            key={letter}
-                                            type="button"
-                                            onClick={() => handleToggleBulkMultiOption(item.id, letter)}
-                                            className={`min-w-[44px] h-8 px-3 text-xs font-mono font-bold rounded-md border transition-colors ${
-                                              picked
-                                                ? 'bg-[#0032A0] text-white border-[#0032A0] shadow-sm'
-                                                : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
-                                            }`}
-                                          >
-                                            ({letter})
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  ) : (
-                                    <div className="flex items-center gap-2">
-                                      {(['A', 'B', 'C', 'D'] as const).map((letter) => {
-                                        const active = item.answerKey === letter;
-                                        return (
-                                          <button
-                                            key={letter}
-                                            type="button"
-                                            onClick={() => handleSetBulkItemAnswer(item.id, letter)}
-                                            className={`min-w-[44px] h-8 px-3 text-xs font-mono font-bold rounded-md border transition-colors ${
-                                              active
-                                                ? 'bg-[#059669] text-white border-[#059669] shadow-sm'
-                                                : 'bg-white text-slate-700 border-slate-300 hover:border-[#0032A0] hover:bg-blue-50'
-                                            }`}
-                                          >
-                                            ({letter})
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
                                 </div>
                               </div>
                             ))}
@@ -3993,12 +3989,12 @@ export const ExamsView: React.FC = () => {
 
                                   <div
                                     onClick={() => setBulkPreviewIdx(safeIdx)}
-                                    className="p-4 bg-white flex justify-center cursor-zoom-in min-h-[200px]"
+                                    className="px-5 py-5 bg-white flex justify-start cursor-zoom-in min-h-[160px]"
                                   >
                                     <img
                                       src={cur.previewUrl}
                                       alt={`Question ${safeIdx + 1}`}
-                                      className="max-w-full max-h-[48vh] object-contain"
+                                      className="max-w-full w-auto h-auto max-h-[48vh] object-contain"
                                     />
                                   </div>
 

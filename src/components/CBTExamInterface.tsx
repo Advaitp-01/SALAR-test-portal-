@@ -1050,11 +1050,11 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                       </span>
                     </div>
                   ) : (
-                    <div className="relative inline-block group max-w-full">
+                    <div className="relative inline-block group max-w-full bg-white">
                       <button
                         type="button"
                         onClick={() => setZoomImageUrl(currentQuestion.questionImageUrl || null)}
-                        className="block text-left rounded-lg border border-[#E2E8F0] overflow-hidden bg-white hover:border-[#2563EB] transition-colors"
+                        className="block text-left bg-white overflow-hidden transition-opacity hover:opacity-95"
                         title="Click to zoom diagram"
                       >
                         <img
@@ -1064,12 +1064,12 @@ export const CBTExamInterface: React.FC<CBTExamInterfaceProps> = ({
                           onError={() =>
                             setBrokenImageIds((prev) => ({ ...prev, [currentQuestion.id]: true }))
                           }
-                          className="max-h-72 max-w-full object-contain"
+                          className="max-h-[420px] max-w-full w-auto h-auto object-contain block"
                         />
                       </button>
-                      <span className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono text-slate-500">
+                      <span className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono text-slate-400">
                         <ZoomIn className="w-3 h-3" />
-                        Tap diagram to zoom
+                        Tap to zoom
                       </span>
                     </div>
                   )
