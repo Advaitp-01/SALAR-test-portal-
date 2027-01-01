@@ -240,6 +240,8 @@ export function formatPdfBytes(bytes: number): string {
 export const PDF_LEGACY_POLYFILL_HEADER = [
   'if(typeof Promise.withResolvers!=="function"){Promise.withResolvers=function(){var res,rej,promise=new Promise(function(r,j){res=r;rej=j});return{promise:promise,resolve:res,reject:rej};};}',
   'if(typeof Array.prototype.toSpliced!=="function"){Object.defineProperty(Array.prototype,"toSpliced",{value:function(){var c=this.slice();c.splice.apply(c,arguments);return c;},writable:true,configurable:true});}',
+  'if(typeof ArrayBuffer!=="undefined"&&typeof ArrayBuffer.prototype.transferToFixedLength!=="function"){Object.defineProperty(ArrayBuffer.prototype,"transferToFixedLength",{value:function(n){var len=n===undefined?this.byteLength:Math.max(0,n>>>0);var out=new ArrayBuffer(len);new Uint8Array(out).set(new Uint8Array(this,0,Math.min(len,this.byteLength)));return out;},writable:true,configurable:true});}',
+  'if(typeof ArrayBuffer!=="undefined"&&typeof ArrayBuffer.prototype.transfer!=="function"){Object.defineProperty(ArrayBuffer.prototype,"transfer",{value:function(n){return this.transferToFixedLength(n);},writable:true,configurable:true});}',
   'if(typeof URL!=="undefined"&&typeof URL.parse!=="function"){URL.parse=function(u,b){try{return new URL(u,b);}catch(_e){return null;}};};',
 ].join('');
 
@@ -257,6 +259,13 @@ interface LegacyGlobalLike {
       toSpliced?: (...args: unknown[]) => unknown[];
       slice: () => unknown[];
       splice: (...args: unknown[]) => unknown[];
+    };
+  };
+  ArrayBuffer?: {
+    new (length: number): ArrayBuffer;
+    prototype: {
+      transferToFixedLength?: (newByteLength?: number) => ArrayBuffer;
+      transfer?: (newByteLength?: number) => ArrayBuffer;
     };
   };
   URL?: {
@@ -300,6 +309,30 @@ export function installPdfLegacyPolyfills(target: LegacyGlobalLike = globalThis 
     });
     installedAny = true;
   }
+  if (target.ArrayBuffer?.prototype && typeof target.ArrayBuffer.prototype.transferToFixedLength !== 'function') {
+    const BufferCtor = target.ArrayBuffer;
+    Object.defineProperty(target.ArrayBuffer.prototype, 'transferToFixedLength', {
+      value: function transferToFixedLength(this: ArrayBuffer, newByteLength?: number) {
+        const len = newByteLength === undefined ? this.byteLength : Math.max(0, newByteLength >>> 0);
+        const out = new BufferCtor(len);
+        new Uint8Array(out).set(new Uint8Array(this, 0, Math.min(len, this.byteLength)));
+        return out;
+      },
+      writable: true,
+      configurable: true,
+    });
+    installedAny = true;
+  }
+  if (target.ArrayBuffer?.prototype && typeof target.ArrayBuffer.prototype.transfer !== 'function') {
+    Object.defineProperty(target.ArrayBuffer.prototype, 'transfer', {
+      value: function transfer(this: ArrayBuffer & { transferToFixedLength: (n?: number) => ArrayBuffer }, newByteLength?: number) {
+        return this.transferToFixedLength(newByteLength);
+      },
+      writable: true,
+      configurable: true,
+    });
+    installedAny = true;
+  }
   if (target.URL && typeof target.URL.parse !== 'function') {
     const UrlCtor = target.URL;
     Object.defineProperty(UrlCtor, 'parse', {
@@ -321,7 +354,9 @@ export function installPdfLegacyPolyfills(target: LegacyGlobalLike = globalThis 
 const hadLegacyGapAtLoad =
   typeof Promise !== 'undefined' &&
   (typeof (Promise as unknown as { withResolvers?: unknown }).withResolvers !== 'function' ||
-    typeof (Array.prototype as unknown as { toSpliced?: unknown }).toSpliced !== 'function');
+    typeof (Array.prototype as unknown as { toSpliced?: unknown }).toSpliced !== 'function' ||
+    (typeof ArrayBuffer !== 'undefined' &&
+      typeof (ArrayBuffer.prototype as unknown as { transferToFixedLength?: unknown }).transferToFixedLength !== 'function'));
 
 let cachedLegacyWorkerUrlPromise: Promise<string> | null = null;
 
@@ -473,6 +508,18 @@ export interface PdfQuestionCropBox {
   width: number;
   height: number;
   column: 0 | 1;
+  /** Optional continuation region (e.g. options (b)(c)(d) overflowing to top of next column) */
+  continuation?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
+
+export interface DetectedPdfAnswerEntry {
+  questionType: BulkQuestionMode;
+  answerKey: string;
 }
 
 interface TextLine {
@@ -488,8 +535,8 @@ const QUESTION_MARKER_PATTERNS: RegExp[] = [
   /^(?:QUESTION|QUE|Q)\.?\s*[-:]?\s*(\d{1,3})\s*(?:[.):\-]|\s|$)/i,
   // (1) or [1]
   /^[\[(]\s*(\d{1,3})\s*[\])]\s+(?=\S)/,
-  // 1. / 1) / 1: followed by space or letter (avoids decimals like 2.5 or 1.00)
-  /^(\d{1,3})\s*[.):]\s*(?=[A-Za-z([{"'“₹$√∑∫Δπθ])/,
+  // 1. / 1) / 1: followed by space or question text (including blanks "_" and math symbols)
+  /^(\d{1,3})\s*[.):]\s*(?=[A-Za-z_([{"'“₹$√∑∫Δπθ‘’\-–])/,
   // 1. or 1) standing alone at start of line (e.g. number token separated from question text)
   /^(\d{1,3})\s*[.)]$/,
 ];
@@ -502,7 +549,7 @@ function parseQuestionMarkerFromLine(text: string): number | null {
   // Never match option markers
   if (/^\(?[A-Da-d][.)]\s*/.test(trimmed)) return null;
   // Never match section headers like "Section 1" or "Part 2"
-  if (/^(?:SECTION|PART|CHAPTER|SET|PAGE|FIG|FIGURE|TABLE|EXAMPLE|SOL|SOLUTION|HINT|ANS|ANSWER)\b/i.test(trimmed)) {
+  if (/^(?:SECTION|PART|CHAPTER|SET|PAGE|FIG|FIGURE|TABLE|EXAMPLE|SOL|SOLUTION|HINT|ANS|ANSWER|DIRECTION|DIRECTIONS|CONTACT|CONTANCT|TIME|DATE|MAX|CLASS|STUDENT|SCHOOL)\b/i.test(trimmed)) {
     return null;
   }
 
@@ -511,7 +558,6 @@ function parseQuestionMarkerFromLine(text: string): number | null {
     if (!match) continue;
     const num = Number(match[1]);
     if (!Number.isInteger(num) || num < 1 || num > 300) continue;
-    // Extra guard for standalone integer followed by bare punctuation with very long non-question noise
     return num;
   }
   return null;
@@ -576,17 +622,11 @@ function groupItemsIntoLines(items: PdfTextItemBox[], yTolerance: number): TextL
     .sort((a, b) => a.yTop - b.yTop || a.xMin - b.xMin);
 }
 
-/**
- * Detects whether a PDF page uses a two-column exam layout by looking for
- * a clear vertical gutter near the horizontal center of the page.
- * Returns the X coordinate of the column split, or null for single-column pages.
- */
-export function detectPdfPageColumns(
-  items: PdfTextItemBox[],
-  pageWidth: number
-): number | null {
+function findVerticalGutter(items: PdfTextItemBox[], pageWidth: number): number | null {
   if (pageWidth <= 0 || items.length < 12) return null;
-  const nonEmpty = items.filter((it) => it.str.trim().length > 0);
+  const nonEmpty = items.filter(
+    (it) => it.str.trim().length > 0 && it.width < pageWidth * 0.48
+  );
   if (nonEmpty.length < 12) return null;
 
   const leftEdge = pageWidth * 0.36;
@@ -595,7 +635,7 @@ export function detectPdfPageColumns(
   const rightCount = nonEmpty.filter((it) => it.x + it.width * 0.5 > rightEdge).length;
   if (leftCount < 5 || rightCount < 5) return null;
 
-  const bucketCount = 30;
+  const bucketCount = 40;
   const bandStart = pageWidth * 0.38;
   const bandEnd = pageWidth * 0.62;
   const bandWidth = bandEnd - bandStart;
@@ -610,12 +650,11 @@ export function detectPdfPageColumns(
     for (let b = b0; b <= b1; b += 1) hits[b] += 1;
   }
 
-  // Find the widest run of near-zero-density buckets in the middle band
   let bestStart = -1;
   let bestLen = 0;
   let curStart = -1;
   let curLen = 0;
-  const threshold = Math.max(0, Math.floor(nonEmpty.length * 0.008));
+  const threshold = Math.max(0, Math.floor(nonEmpty.length * 0.01));
 
   for (let b = 0; b < bucketCount; b += 1) {
     if (hits[b] <= threshold) {
@@ -631,16 +670,130 @@ export function detectPdfPageColumns(
     }
   }
 
-  // Require at least ~2% of page width as a clear vertical gutter
   if (bestLen < 2) return null;
-  const gutterCenter = bandStart + ((bestStart + bestLen * 0.5) / bucketCount) * bandWidth;
-  return gutterCenter;
+  return bandStart + ((bestStart + bestLen * 0.5) / bucketCount) * bandWidth;
+}
+
+/**
+ * Detects whether a PDF page uses a two-column exam layout by looking for
+ * a clear vertical gutter near the horizontal center of the page.
+ * Automatically ignores wide full-page headers (institute title, student name
+ * lines, contact lines) on page 1 so two-column question papers split accurately.
+ */
+export function detectPdfPageColumns(
+  items: PdfTextItemBox[],
+  pageWidth: number
+): number | null {
+  if (pageWidth <= 0 || items.length < 12) return null;
+  const direct = findVerticalGutter(items, pageWidth);
+  if (direct !== null) return direct;
+
+  // Retry ignoring the top header region (common on page 1 of exam papers)
+  const maxY = Math.max(...items.map((it) => it.y + it.height));
+  for (const skipFrac of [0.18, 0.25, 0.32]) {
+    const minY = maxY * skipFrac;
+    const body = items.filter((it) => it.y >= minY);
+    const gutter = findVerticalGutter(body, pageWidth);
+    if (gutter !== null) return gutter;
+  }
+  return null;
+}
+
+/**
+ * Detects an answer-key sheet/table page (such as "1 B  2 B  3 C ... 50 C")
+ * and returns a map of questionNumber -> { questionType, answerKey }.
+ */
+export function extractAnswerKeyTableFromTextItems(
+  items: PdfTextItemBox[]
+): { isAnswerKeyPage: boolean; keys: Map<number, DetectedPdfAnswerEntry> } {
+  const keys = new Map<number, DetectedPdfAnswerEntry>();
+  const nonEmpty = items
+    .filter((it) => it && typeof it.str === 'string' && it.str.trim().length > 0)
+    .map((it) => ({
+      str: it.str.replace(/\s+/g, ' ').trim(),
+      x: it.x,
+      y: it.y,
+      width: Math.max(0, it.width || 0),
+      height: Math.max(6, it.height || 10),
+    }));
+
+  if (nonEmpty.length < 8) {
+    return { isAnswerKeyPage: false, keys };
+  }
+
+  // Pass 1: inline tokens like "10 B", "49. A", "12) C", "15-D"
+  const consumed = new Set<number>();
+  for (let i = 0; i < nonEmpty.length; i += 1) {
+    const s = nonEmpty[i].str;
+    const m = s.match(/^(\d{1,3})\s*[.):\-]?\s*[\[(]?\s*([A-Da-d])\s*[\])]?$/);
+    if (m) {
+      const qNum = Number(m[1]);
+      if (qNum >= 1 && qNum <= 300) {
+        keys.set(qNum, { questionType: 'SINGLE_MCQ', answerKey: m[2].toUpperCase() });
+        consumed.add(i);
+      }
+      continue;
+    }
+    const multi = s.match(/^(\d{1,3})\s*[.):\-]?\s*([A-Da-d](?:\s*[,+/]\s*[A-Da-d]){1,3})$/);
+    if (multi) {
+      const qNum = Number(multi[1]);
+      const norm = normalizeMultiAnswerKey(multi[2]);
+      if (qNum >= 1 && qNum <= 300 && norm) {
+        keys.set(qNum, {
+          questionType: norm.includes(',') ? 'MULTI_MCQ' : 'SINGLE_MCQ',
+          answerKey: norm,
+        });
+        consumed.add(i);
+      }
+    }
+  }
+
+  // Pass 2: split column tokens on same Y row (e.g. "1" at x=131 and "B" at x=148)
+  for (let i = 0; i < nonEmpty.length; i += 1) {
+    if (consumed.has(i)) continue;
+    const cur = nonEmpty[i];
+    const numMatch = cur.str.match(/^(\d{1,3})[.):]?$/);
+    if (!numMatch) continue;
+    const qNum = Number(numMatch[1]);
+    if (qNum < 1 || qNum > 300) continue;
+
+    let bestIdx = -1;
+    let bestDx = Infinity;
+    for (let j = 0; j < nonEmpty.length; j += 1) {
+      if (j === i || consumed.has(j)) continue;
+      const cand = nonEmpty[j];
+      const dy = Math.abs(cand.y + cand.height * 0.5 - (cur.y + cur.height * 0.5));
+      if (dy > Math.max(8, cur.height * 0.8)) continue;
+      const dx = cand.x - (cur.x + cur.width);
+      if (dx < -4 || dx > Math.max(60, cur.height * 7)) continue;
+      if (/^[(\[]?[A-Da-d][)\]]?$/.test(cand.str) && dx < bestDx) {
+        bestDx = dx;
+        bestIdx = j;
+      }
+    }
+    if (bestIdx !== -1) {
+      const letter = nonEmpty[bestIdx].str.replace(/[^A-Da-d]/g, '').toUpperCase();
+      keys.set(qNum, { questionType: 'SINGLE_MCQ', answerKey: letter });
+      consumed.add(i);
+      consumed.add(bestIdx);
+    }
+  }
+
+  // Determine whether the page itself is an Answer Key sheet (and not a question paper)
+  const longTextCount = nonEmpty.filter((it) => it.str.length >= 25).length;
+  const isAnswerKeyPage =
+    keys.size >= 5 &&
+    consumed.size >= nonEmpty.length * 0.45 &&
+    longTextCount <= 2;
+
+  return { isAnswerKeyPage, keys };
 }
 
 /**
  * Splits a PDF page's text boxes (top-left origin) into ordered one-to-one
  * question crop rectangles (Q1, Q2, Q3, ...), supporting both single-column
- * and two-column exam papers.
+ * and two-column exam papers, full-width page-1 headers, and cross-column
+ * option continuations (e.g. Q11 (a) on left column, (b)(c)(d) on right column).
  */
 export function detectQuestionCropsFromTextItems(
   items: PdfTextItemBox[],
@@ -656,13 +809,23 @@ export function detectQuestionCropsFromTextItems(
   const validItems = items.filter((it) => it && typeof it.str === 'string' && it.str.trim().length > 0);
   if (validItems.length === 0) return [];
 
+  // Never try to crop an Answer Key table page into fake questions
+  const keyCheck = extractAnswerKeyTableFromTextItems(validItems);
+  if (keyCheck.isAnswerKeyPage) return [];
+
   const avgHeight =
     validItems.reduce((sum, it) => sum + Math.max(6, Math.min(36, it.height || 10)), 0) / validItems.length;
   const yTolerance = Math.max(3, avgHeight * 0.45);
-  const padX = options?.paddingX ?? Math.max(6, pageWidth * 0.015);
-  const padY = options?.paddingY ?? Math.max(6, avgHeight * 0.65);
+  const padX = options?.paddingX ?? Math.max(6, pageWidth * 0.012);
+  const padY = options?.paddingY ?? Math.max(5, avgHeight * 0.55);
 
   const splitX = detectPdfPageColumns(validItems, pageWidth);
+
+  // Exclude wide full-page header items (titles, "Student's Name : _______", etc.) when splitting columns
+  const columnCandidateItems =
+    splitX !== null
+      ? validItems.filter((it) => it.width < pageWidth * 0.52)
+      : validItems;
 
   const columns: Array<{ col: 0 | 1; x0: number; x1: number; colItems: PdfTextItemBox[] }> =
     splitX !== null
@@ -670,41 +833,55 @@ export function detectQuestionCropsFromTextItems(
           {
             col: 0,
             x0: 0,
-            x1: splitX,
-            colItems: validItems.filter((it) => it.x + it.width * 0.35 < splitX),
+            x1: splitX - 2,
+            colItems: columnCandidateItems.filter((it) => it.x < splitX - 2 && it.x + it.width * 0.5 < splitX + 6),
           },
           {
             col: 1,
-            x0: splitX,
+            x0: splitX + 2,
             x1: pageWidth,
-            colItems: validItems.filter((it) => it.x + it.width * 0.35 >= splitX),
+            colItems: columnCandidateItems.filter((it) => it.x >= splitX - 4),
           },
         ]
-      : [{ col: 0, x0: 0, x1: pageWidth, colItems: validItems }];
+      : [{ col: 0, x0: 0, x1: pageWidth, colItems: columnCandidateItems }];
 
-  // Gather candidate marker lines per column
+  // Ignore top header region above the first genuine question number on column 0 (e.g. "Student's Name", "Contanct : 1) ___")
+  let headerCutoffY = 0;
+  if (splitX !== null) {
+    const col0Lines = groupItemsIntoLines(columns[0].colItems, yTolerance);
+    const col0Left = col0Lines.length > 0 ? Math.min(...col0Lines.map((l) => l.xMin)) : 0;
+    const firstCol0Q = col0Lines.find(
+      (ln) =>
+        ln.xMin - col0Left <= Math.max(24, splitX * 0.14) &&
+        parseQuestionMarkerFromLine(ln.text) !== null
+    );
+    if (firstCol0Q && firstCol0Q.yTop > pageHeight * 0.12) {
+      headerCutoffY = Math.max(0, firstCol0Q.yTop - padY * 2);
+    }
+  }
+
   const rawCrops: PdfQuestionCropBox[] = [];
   let runningExpected = options?.expectedStartNumber ?? null;
+  let col0LastCropIndex = -1;
 
   for (const colDef of columns) {
-    const lines = groupItemsIntoLines(colDef.colItems, yTolerance);
+    const scopedItems =
+      headerCutoffY > 0
+        ? colDef.colItems.filter((it) => it.y >= headerCutoffY)
+        : colDef.colItems;
+    const lines = groupItemsIntoLines(scopedItems, yTolerance);
     if (lines.length === 0) continue;
 
-    // Ignore very tiny header/footer lines if outside question flow
     const colXMin = Math.max(colDef.x0, Math.min(...lines.map((l) => l.xMin)) - padX);
     const colXMax = Math.min(colDef.x1, Math.max(...lines.map((l) => l.xMax)) + padX);
     const colLeftAnchor = Math.min(...lines.map((l) => l.xMin));
     const indentTolerance = Math.max(24, (colDef.x1 - colDef.x0) * 0.14);
 
-    // Filter candidate question starts
     const candidates: Array<{ lineIdx: number; num: number; yTop: number }> = [];
     for (let i = 0; i < lines.length; i += 1) {
       const ln = lines[i];
-      // Must start close to the column's left margin
       if (ln.xMin - colLeftAnchor > indentTolerance) continue;
-      // Ignore pure bottom page-number lines (last 6% of page height with only digits)
       if (ln.yTop > pageHeight * 0.94 && /^\d{1,3}$/.test(ln.text)) continue;
-
       const parsed = parseQuestionMarkerFromLine(ln.text);
       if (parsed === null) continue;
       candidates.push({ lineIdx: i, num: parsed, yTop: ln.yTop });
@@ -712,13 +889,10 @@ export function detectQuestionCropsFromTextItems(
 
     if (candidates.length === 0) continue;
 
-    // Keep strictly increasing question numbers to filter out false matches like
-    // sub-bullet "1.", "2." statements inside a question body
     const accepted: Array<{ lineIdx: number; num: number; yTop: number }> = [];
     for (const cand of candidates) {
       if (accepted.length === 0) {
         if (runningExpected !== null && cand.num < runningExpected && cand.num <= 3 && runningExpected > 4) {
-          // Probably a numbered statement inside a continued question from previous column/page
           continue;
         }
         accepted.push(cand);
@@ -728,23 +902,46 @@ export function detectQuestionCropsFromTextItems(
       if (cand.num > prev.num && cand.num - prev.num <= 5) {
         accepted.push(cand);
       } else if (cand.num === 1 && prev.num >= 5) {
-        // Ignore a stray "1." list item inside Q6+
         continue;
       }
     }
 
     if (accepted.length === 0) continue;
 
-    const lastContentY = Math.min(pageHeight, Math.max(...lines.map((l) => l.yBottom)));
+    // If column 1 begins with leftover continuation lines (e.g. "(b)(c)(d)" of Q11) above its first question number,
+    // stitch that region seamlessly onto the last crop of column 0!
+    if (colDef.col === 1 && col0LastCropIndex !== -1 && accepted[0].lineIdx > 0) {
+      const contLines = lines.slice(0, accepted[0].lineIdx);
+      const hasOptionLike = contLines.some((l) => /^\(?[a-dA-D][.)]/.test(l.text.trim()) || l.text.trim().length > 2);
+      if (hasOptionLike) {
+        const contTop = Math.max(0, contLines[0].yTop - padY * 0.6);
+        const contBottom = Math.min(pageHeight, accepted[0].yTop - padY * 0.4);
+        if (contBottom - contTop >= avgHeight * 0.9) {
+          rawCrops[col0LastCropIndex].continuation = {
+            x: Math.max(0, colXMin),
+            y: contTop,
+            width: Math.max(20, Math.min(pageWidth - Math.max(0, colXMin), colXMax - Math.max(0, colXMin))),
+            height: contBottom - contTop,
+          };
+        }
+      }
+    }
+
+    const footerLines = lines.filter((l) => !(l.yTop > pageHeight * 0.94 && /^\d{1,3}$/.test(l.text)));
+    const lastContentY = Math.min(
+      pageHeight,
+      Math.max(...(footerLines.length > 0 ? footerLines : lines).map((l) => l.yBottom))
+    );
+
     for (let idx = 0; idx < accepted.length; idx += 1) {
       const cur = accepted[idx];
       const next = accepted[idx + 1];
       const cropTop = Math.max(0, cur.yTop - padY);
-      const rawBottom = next ? Math.max(cur.yTop + avgHeight * 2, next.yTop - padY * 0.6) : lastContentY + padY;
+      const rawBottom = next ? Math.max(cur.yTop + avgHeight * 1.8, next.yTop - padY * 0.5) : lastContentY + padY;
       const cropBottom = Math.min(pageHeight, rawBottom);
       const cropHeight = cropBottom - cropTop;
 
-      if (cropHeight < avgHeight * 1.4) continue;
+      if (cropHeight < avgHeight * 1.2) continue;
 
       rawCrops.push({
         printedNumber: cur.num,
@@ -754,6 +951,7 @@ export function detectQuestionCropsFromTextItems(
         height: cropHeight,
         column: colDef.col,
       });
+      if (colDef.col === 0) col0LastCropIndex = rawCrops.length - 1;
       runningExpected = cur.num + 1;
     }
   }
@@ -765,14 +963,40 @@ export interface SplitPdfQuestionsResult {
   files: File[];
   croppedQuestionCount: number;
   fallbackWholePages: number[];
+  answerKeyPages: number[];
+  blankPagesSkipped: number[];
+  detectedAnswerKeys: Map<number, DetectedPdfAnswerEntry>;
   totalPagesProcessed: number;
+}
+
+function isCanvasMostlyBlank(canvas: HTMLCanvasElement): boolean {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
+  const sampleW = 64;
+  const sampleH = 64;
+  const tmp = document.createElement('canvas');
+  tmp.width = sampleW;
+  tmp.height = sampleH;
+  const tctx = tmp.getContext('2d');
+  if (!tctx) return false;
+  tctx.drawImage(canvas, 0, 0, sampleW, sampleH);
+  const { data } = tctx.getImageData(0, 0, sampleW, sampleH);
+  let darkPixels = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] < 245 || data[i + 1] < 245 || data[i + 2] < 245) {
+      darkPixels += 1;
+      if (darkPixels > 4) return false;
+    }
+  }
+  return true;
 }
 
 /**
  * Renders selected PDF pages and crops individual one-to-one question images
  * named Q1.png, Q2.png, Q3.png... using the PDF text layer when available.
- * Pages without detectable question markers (e.g. scanned image PDFs) are
- * kept whole so no question is ever lost.
+ * Automatically detects and parses Answer Key pages (like "1 B 2 C ... 50 C"),
+ * stitches cross-column option continuations (e.g. Q11 (b)(c)(d)), and skips
+ * completely blank trailing pages.
  */
 export async function renderPdfQuestionsToImageFiles(
   file: File,
@@ -793,6 +1017,9 @@ export async function renderPdfQuestionsToImageFiles(
   const maxWidth = options?.maxWidth ?? 1800;
   const files: File[] = [];
   const fallbackWholePages: number[] = [];
+  const answerKeyPages: number[] = [];
+  const blankPagesSkipped: number[] = [];
+  const detectedAnswerKeys = new Map<number, DetectedPdfAnswerEntry>();
   let croppedQuestionCount = 0;
   let nextQNumber = Math.max(1, options?.startNumber ?? 1);
   let lastPrintedNumber: number | undefined;
@@ -821,11 +1048,10 @@ export async function renderPdfQuestionsToImageFiles(
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport, canvas }).promise;
 
-      // Read text items and map PDF coordinates into canvas viewport pixels (top-left origin)
+      let mappedItems: PdfTextItemBox[] = [];
       let crops: PdfQuestionCropBox[] = [];
       try {
         const textContent = await page.getTextContent();
-        const mappedItems: PdfTextItemBox[] = [];
         for (const rawItem of textContent.items) {
           if (!rawItem || typeof rawItem !== 'object' || !('str' in rawItem)) continue;
           const item = rawItem as { str?: string; transform?: number[]; width?: number; height?: number };
@@ -836,9 +1062,21 @@ export async function renderPdfQuestionsToImageFiles(
           const fontHeight = Math.max(6, Math.hypot(tx[2], tx[3]) || (item.height || 10) * effectiveScale);
           const itemWidth = Math.max(0, (item.width || 0) * effectiveScale);
           const x = tx[4];
-          // tx[5] is baseline Y in canvas coords; top of glyphs sits roughly fontHeight above it
           const y = tx[5] - fontHeight * 0.85;
           mappedItems.push({ str: item.str, x, y, width: itemWidth, height: fontHeight });
+        }
+
+        // Check if this page is an Answer Key table first!
+        const keyResult = extractAnswerKeyTableFromTextItems(mappedItems);
+        if (keyResult.isAnswerKeyPage) {
+          answerKeyPages.push(pageNum);
+          keyResult.keys.forEach((entry, qNum) => detectedAnswerKeys.set(qNum, entry));
+          options?.onProgress?.(
+            i + 1,
+            pageNumbers.length,
+            `Detected ${keyResult.keys.size} answer key(s) on page ${pageNum}`
+          );
+          continue;
         }
 
         crops = detectQuestionCropsFromTextItems(mappedItems, canvas.width, canvas.height, {
@@ -848,8 +1086,14 @@ export async function renderPdfQuestionsToImageFiles(
         crops = [];
       }
 
+      // Skip completely blank pages (e.g. trailing blank Page 4)
+      if (mappedItems.length === 0 && isCanvasMostlyBlank(canvas)) {
+        blankPagesSkipped.push(pageNum);
+        options?.onProgress?.(i + 1, pageNumbers.length, `Skipped blank page ${pageNum}`);
+        continue;
+      }
+
       if (crops.length === 0) {
-        // Scanned or unstructured page: keep the full page safely
         fallbackWholePages.push(pageNum);
         const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png', 0.94));
         if (blob) {
@@ -866,20 +1110,45 @@ export async function renderPdfQuestionsToImageFiles(
           const sw = Math.max(1, Math.min(canvas.width - sx, Math.ceil(box.width)));
           const sh = Math.max(1, Math.min(canvas.height - sy, Math.ceil(box.height)));
 
+          let cw = sw + 16;
+          let ch = sh + 16;
+          let contDraw: { cx: number; cy: number; cw: number; ch: number } | null = null;
+          if (box.continuation) {
+            const cx = Math.max(0, Math.floor(box.continuation.x));
+            const cy = Math.max(0, Math.floor(box.continuation.y));
+            const ccw = Math.max(1, Math.min(canvas.width - cx, Math.ceil(box.continuation.width)));
+            const cch = Math.max(1, Math.min(canvas.height - cy, Math.ceil(box.continuation.height)));
+            cw = Math.max(cw, ccw + 16);
+            ch = sh + cch + 20;
+            contDraw = { cx, cy, cw: ccw, ch: cch };
+          }
+
           const qCanvas = document.createElement('canvas');
-          qCanvas.width = sw + 16;
-          qCanvas.height = sh + 16;
+          qCanvas.width = cw;
+          qCanvas.height = ch;
           const qCtx = qCanvas.getContext('2d');
           if (!qCtx) continue;
           qCtx.fillStyle = '#FFFFFF';
           qCtx.fillRect(0, 0, qCanvas.width, qCanvas.height);
           qCtx.drawImage(canvas, sx, sy, sw, sh, 8, 8, sw, sh);
+          if (contDraw) {
+            qCtx.drawImage(
+              canvas,
+              contDraw.cx,
+              contDraw.cy,
+              contDraw.cw,
+              contDraw.ch,
+              8,
+              sh + 12,
+              contDraw.cw,
+              contDraw.ch
+            );
+          }
 
           const blob = await new Promise<Blob | null>((resolve) => qCanvas.toBlob(resolve, 'image/png', 0.95));
           if (!blob) continue;
 
           const labelNum = box.printedNumber > 0 ? box.printedNumber : nextQNumber;
-          // Ensure unique sequential filename ordering even if a PDF restarts numbering on another section
           const finalFileName =
             files.some((f) => f.name === `Q${labelNum}.png`) ? `Q${nextQNumber}.png` : `Q${labelNum}.png`;
           files.push(
@@ -907,6 +1176,9 @@ export async function renderPdfQuestionsToImageFiles(
     files,
     croppedQuestionCount,
     fallbackWholePages,
+    answerKeyPages,
+    blankPagesSkipped,
+    detectedAnswerKeys,
     totalPagesProcessed: pageNumbers.length,
   };
 }

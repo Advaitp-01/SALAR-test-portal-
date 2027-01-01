@@ -32,6 +32,7 @@ import {
   renderPdfPagesToImageFiles,
   renderPdfQuestionsToImageFiles,
   summarizePdfQuestionDrafts,
+  type DetectedPdfAnswerEntry,
   type PdfQuestionDraft,
   type RawExtractedQuestion,
 } from '../../lib/pdfQuestionUtils';
@@ -56,7 +57,11 @@ interface PdfQuestionImportPanelProps {
   disabled?: boolean;
   onStatusChange?: (text: string) => void;
   onErrorChange?: (text: string) => void;
-  onSendImagesToBulk: (files: File[], summaryMessage?: string) => void;
+  onSendImagesToBulk: (
+    files: File[],
+    summaryMessage?: string,
+    autoAnswerKeys?: Map<number, DetectedPdfAnswerEntry>
+  ) => void;
 }
 
 function hasValidAnswerKey(q: PdfQuestionDraft): boolean {
@@ -93,6 +98,7 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [pageCount, setPageCount] = useState<number>(0);
   const [readingPages, setReadingPages] = useState(false);
+  const [pagePreviewUnavailable, setPagePreviewUnavailable] = useState(false);
   const [pageRange, setPageRange] = useState('');
   const [extracting, setExtracting] = useState(false);
   const [splitting, setSplitting] = useState(false);
@@ -155,16 +161,14 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
     onChangePdfFile(file);
     setPageRange('');
     setPageCount(0);
+    setPagePreviewUnavailable(false);
     setReadingPages(true);
     try {
       const count = await getPdfPageCount(file);
       setPageCount(count);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? `Could not read PDF pages: ${err.message}`
-          : 'Could not read PDF file. Ensure it is not password-protected or corrupted.'
-      );
+    } catch {
+      setPagePreviewUnavailable(true);
+      setStatus('Direct PDF mode ready — click "AI Extract Questions" to read this PDF directly without needing the browser PDF reader.');
     } finally {
       setReadingPages(false);
     }
@@ -178,14 +182,66 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
     setError('');
     setExtracting(true);
     try {
-      let totalPages = pageCount;
-      if (totalPages <= 0) {
-        totalPages = await getPdfPageCount(pdfFile);
-        setPageCount(totalPages);
+      const extractDirectFromRawPdf = async () => {
+        setStatus(`Uploading "${pdfFile.name}" directly for AI extraction (Q1, Q2, Q3...)...`);
+        const rawExtracted = await extractMathQuestionsWithOCR({
+          file: pdfFile,
+          defaultClass,
+          defaultExamCategory,
+          mcqOnly,
+        });
+        const normalized = normalizeExtractedPdfQuestions(
+          rawExtracted as unknown as RawExtractedQuestion[],
+          {
+            mcqOnly,
+            startNumber: drafts.length + 1,
+            idPrefix: `pdfq_direct_${Date.now()}`,
+          }
+        );
+        if (normalized.length === 0) {
+          setError('No questions could be extracted from this PDF. Ensure the PDF is readable and not password-protected.');
+          setStatus('');
+          return;
+        }
+        const nextStartIndex = drafts.length;
+        onChangeDrafts((prev) => [...prev, ...normalized]);
+        setActiveIdx(nextStartIndex);
+        setViewMode('single');
+        setEditingSingle(false);
+        setStatus(
+          `Extracted ${normalized.length} question(s) (Q${nextStartIndex + 1}–Q${nextStartIndex + normalized.length}) directly from PDF! Review Q1, Q2, Q3 below, then click Save & Sync.`
+        );
+      };
+
+      const wantAllPages = !pageRange.trim();
+      if (pagePreviewUnavailable && wantAllPages) {
+        await extractDirectFromRawPdf();
+        return;
       }
-      const pages = parsePageRangeSelection(pageRange, totalPages);
-      if (pages.length === 0) {
-        setError(`Enter a valid page range between 1 and ${totalPages}.`);
+
+      let totalPages = pageCount;
+      let pages: number[] = [];
+      let canUseBrowserRenderer = !pagePreviewUnavailable;
+
+      if (canUseBrowserRenderer) {
+        try {
+          if (totalPages <= 0) {
+            totalPages = await getPdfPageCount(pdfFile);
+            setPageCount(totalPages);
+          }
+          pages = parsePageRangeSelection(pageRange, totalPages);
+          if (pages.length === 0) {
+            setError(`Enter a valid page range between 1 and ${totalPages}.`);
+            return;
+          }
+        } catch {
+          canUseBrowserRenderer = false;
+          setPagePreviewUnavailable(true);
+        }
+      }
+
+      if (!canUseBrowserRenderer) {
+        await extractDirectFromRawPdf();
         return;
       }
 
@@ -200,12 +256,23 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
             : `pages ${batchPages[0]}–${batchPages[batchPages.length - 1]}`;
         setStatus(`Rendering ${label} of ${totalPages}...`);
 
-        const rendered = await renderPdfPagesAsDataUrls(pdfFile, batchPages, {
-          scale: 1.75,
-          maxWidth: 1500,
-          format: 'image/jpeg',
-          quality: 0.85,
-        });
+        let rendered;
+        try {
+          rendered = await renderPdfPagesAsDataUrls(pdfFile, batchPages, {
+            scale: 1.75,
+            maxWidth: 1500,
+            format: 'image/jpeg',
+            quality: 0.85,
+          });
+        } catch {
+          // If browser canvas rendering fails mid-way on an older browser, fall back seamlessly to raw PDF upload
+          if (i === 0 && collected.length === 0) {
+            setPagePreviewUnavailable(true);
+            await extractDirectFromRawPdf();
+            return;
+          }
+          throw new Error(`Could not render ${label} in this browser.`);
+        }
 
         setStatus(`Extracting Q${drafts.length + collected.length + 1}+ from ${label} (${Math.min(i + BATCH_SIZE, pages.length)}/${pages.length})...`);
         const rawExtracted = await extractMathQuestionsWithOCR({
@@ -290,15 +357,29 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
         return;
       }
 
-      const note =
-        result.croppedQuestionCount > 0
-          ? result.fallbackWholePages.length > 0
-            ? `Split ${result.croppedQuestionCount} question(s) (Q1–Q${result.croppedQuestionCount}). Page(s) ${result.fallbackWholePages.join(', ')} kept whole.`
-            : `Split ${result.croppedQuestionCount} question(s) one-to-one (Q1–Q${result.croppedQuestionCount}) from PDF! Click any thumbnail to inspect.`
-          : `No selectable question numbers found (scanned PDF). Sent ${result.files.length} full page image(s).`;
+      const parts: string[] = [];
+      if (result.croppedQuestionCount > 0) {
+        parts.push(`Split ${result.croppedQuestionCount} question(s) (Q1–Q${result.croppedQuestionCount})`);
+      } else {
+        parts.push(`Sent ${result.files.length} full page image(s)`);
+      }
+      if (result.detectedAnswerKeys.size > 0) {
+        parts.push(`auto-applied ${result.detectedAnswerKeys.size} answer key(s) from page ${result.answerKeyPages.join(', ')}`);
+      }
+      if (result.blankPagesSkipped.length > 0) {
+        parts.push(`skipped ${result.blankPagesSkipped.length} blank page(s)`);
+      }
+      if (result.fallbackWholePages.length > 0) {
+        parts.push(`page(s) ${result.fallbackWholePages.join(', ')} kept whole`);
+      }
+      const note = `${parts.join(' · ')}!`;
 
       setStatus('');
-      onSendImagesToBulk(result.files, note);
+      onSendImagesToBulk(
+        result.files,
+        note,
+        result.detectedAnswerKeys.size > 0 ? result.detectedAnswerKeys : undefined
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not split PDF into questions.');
       setStatus('');
@@ -682,7 +763,7 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#059669] hover:bg-emerald-700 text-white rounded-lg disabled:opacity-50"
               >
                 <Scissors className="w-3.5 h-3.5" />
-                {splitting && splittingMode === 'questions' ? 'Splitting Q1, Q2, Q3...' : 'Split Q1, Q2, Q3 Images'}
+                {splitting && splittingMode === 'questions' ? 'Splitting Q1, Q2, Q3...' : 'Split Q1, Q2, Q3 + Auto-Key'}
               </button>
               <button
                 type="button"
@@ -721,15 +802,28 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
         <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 space-y-2">
           <p className="font-medium leading-relaxed">{localError}</p>
           {pdfFile && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleSplitIntoQuestions()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#059669] hover:bg-emerald-700 text-white rounded-md disabled:opacity-50"
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              Split Q1, Q2, Q3 Images Instead
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleExtractWithAi()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#0032A0] hover:bg-[#00257a] text-white rounded-md disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Extract PDF Directly (No Browser Reader)
+              </button>
+              {!pagePreviewUnavailable && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSplitIntoQuestions()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#059669] hover:bg-emerald-700 text-white rounded-md disabled:opacity-50"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                  Split Q1, Q2, Q3 Images Instead
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

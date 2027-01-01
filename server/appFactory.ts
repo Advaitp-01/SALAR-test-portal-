@@ -740,9 +740,13 @@ CRITICAL RULES:
         }
       } else if (fileBase64) {
         const cleanData = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
+        const resolvedMime =
+          cleanData.startsWith('JVBERi0') || mimeType === 'application/x-pdf'
+            ? 'application/pdf'
+            : mimeType || 'image/png';
         parts.push({
           inlineData: {
-            mimeType,
+            mimeType: resolvedMime,
             data: cleanData,
           },
         });

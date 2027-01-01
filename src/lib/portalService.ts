@@ -304,7 +304,11 @@ export async function extractMathQuestionsWithOCR(params: {
   let fileBase64 = '';
   let mimeType = 'image/png';
   if (params.file && (!params.images || params.images.length === 0)) {
-    mimeType = params.file.type || 'image/png';
+    const isPdf =
+      params.file.type === 'application/pdf' ||
+      params.file.type === 'application/x-pdf' ||
+      /\.pdf$/i.test(params.file.name || '');
+    mimeType = isPdf ? 'application/pdf' : params.file.type || 'image/png';
     fileBase64 = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
@@ -326,11 +330,21 @@ export async function extractMathQuestionsWithOCR(params: {
       mcqOnly: Boolean(params.mcqOnly),
     }),
   });
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error(data.error || 'OCR extraction failed');
+  const rawBody = await resp.text();
+  let data: { error?: string; questions?: Array<Partial<Question>> } = {};
+  try {
+    data = rawBody ? (JSON.parse(rawBody) as { error?: string; questions?: Array<Partial<Question>> }) : {};
+  } catch {
+    throw new Error(
+      resp.status === 413
+        ? 'PDF file is too large for direct upload. Try entering a smaller page range or compressing the PDF.'
+        : `Server returned an unexpected response (${resp.status}). Please try again.`
+    );
   }
-  return data.questions as Array<Partial<Question>>;
+  if (!resp.ok) {
+    throw new Error(data.error || `OCR extraction failed (${resp.status})`);
+  }
+  return (data.questions || []) as Array<Partial<Question>>;
 }
 
 export interface DetectedBulkKeyResult {
