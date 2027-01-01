@@ -92,6 +92,7 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [pageCount, setPageCount] = useState<number>(0);
+  const [readingPages, setReadingPages] = useState(false);
   const [pageRange, setPageRange] = useState('');
   const [extracting, setExtracting] = useState(false);
   const [splitting, setSplitting] = useState(false);
@@ -154,6 +155,7 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
     onChangePdfFile(file);
     setPageRange('');
     setPageCount(0);
+    setReadingPages(true);
     try {
       const count = await getPdfPageCount(file);
       setPageCount(count);
@@ -163,6 +165,8 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
           ? `Could not read PDF pages: ${err.message}`
           : 'Could not read PDF file. Ensure it is not password-protected or corrupted.'
       );
+    } finally {
+      setReadingPages(false);
     }
   };
 
@@ -632,7 +636,11 @@ export const PdfQuestionImportPanel: React.FC<PdfQuestionImportPanelProps> = ({
             <p className="text-xs font-bold text-[#0F172A] break-all">{pdfFile.name}</p>
             <p className="text-[11px] font-mono text-slate-600">
               {formatPdfBytes(pdfFile.size)}
-              {pageCount > 0 ? ` · ${pageCount} page(s)` : ' · Reading pages...'} · Click to replace PDF
+              {pageCount > 0
+                ? ` · ${pageCount} page(s)`
+                : readingPages
+                ? ' · Reading pages...'
+                : ' · Ready'} · Click to replace PDF
             </p>
           </div>
         ) : (

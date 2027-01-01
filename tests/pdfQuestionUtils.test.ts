@@ -4,9 +4,11 @@ import {
   detectPdfPageColumns,
   detectQuestionCropsFromTextItems,
   formatPdfBytes,
+  installPdfLegacyPolyfills,
   isValidPdfFile,
   normalizeExtractedPdfQuestions,
   parsePageRangeSelection,
+  PDF_LEGACY_POLYFILL_HEADER,
   summarizePdfQuestionDrafts,
   validatePdfQuestionDrafts,
 } from '../src/lib/pdfQuestionUtils.ts';
@@ -161,6 +163,51 @@ describe('pdfQuestionUtils', () => {
   it('returns empty crops for scanned/empty PDF text layers so whole-page fallback runs', () => {
     assert.deepEqual(detectQuestionCropsFromTextItems([], 800, 1100), []);
     assert.deepEqual(detectPdfPageColumns([], 800), null);
+  });
+
+  it('installs Promise.withResolvers, Array.prototype.toSpliced, and URL.parse polyfills for older browsers', async () => {
+    const fakePromise = class FakePromise<T> {
+      promise: Promise<T>;
+      constructor(executor: (resolve: (v: T | PromiseLike<T>) => void, reject: (r?: unknown) => void) => void) {
+        this.promise = new Promise<T>(executor);
+      }
+      then = undefined;
+    };
+    const fakeArrayCtor = { prototype: { slice: Array.prototype.slice, splice: Array.prototype.splice } };
+    const fakeUrlCtor = class FakeUrl {
+      raw: string;
+      constructor(u: string | URL) {
+        const s = String(u);
+        if (!s.startsWith('http')) throw new Error('Invalid URL');
+        this.raw = s;
+      }
+    };
+
+    const fakeGlobal = {
+      Promise: fakePromise,
+      Array: fakeArrayCtor,
+      URL: fakeUrlCtor,
+    } as unknown as NonNullable<Parameters<typeof installPdfLegacyPolyfills>[0]>;
+
+    const installed = installPdfLegacyPolyfills(fakeGlobal);
+    assert.equal(installed, true);
+    assert.equal(typeof fakeGlobal.Promise?.withResolvers, 'function');
+    assert.equal(typeof fakeGlobal.Array?.prototype.toSpliced, 'function');
+    assert.equal(typeof fakeGlobal.URL?.parse, 'function');
+
+    const deferred = fakeGlobal.Promise!.withResolvers!<string>();
+    deferred.resolve('ok');
+    assert.equal(await (deferred.promise as unknown as { promise: Promise<string> }).promise, 'ok');
+
+    const arr = ['a', 'b', 'c'] as unknown as { toSpliced: (s: number, d: number, i?: string) => string[] };
+    Object.setPrototypeOf(arr, fakeGlobal.Array!.prototype);
+    assert.deepEqual(arr.toSpliced(1, 1, 'x'), ['a', 'x', 'c']);
+    assert.equal(fakeGlobal.URL!.parse!('not-a-url'), null);
+    assert.ok(fakeGlobal.URL!.parse!('https://example.com') !== null);
+    assert.ok(PDF_LEGACY_POLYFILL_HEADER.includes('Promise.withResolvers'));
+    assert.ok(PDF_LEGACY_POLYFILL_HEADER.includes('toSpliced'));
+    // Second call is idempotent
+    assert.equal(installPdfLegacyPolyfills(fakeGlobal), false);
   });
 });
 

@@ -237,12 +237,121 @@ export function formatPdfBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export const PDF_LEGACY_POLYFILL_HEADER = [
+  'if(typeof Promise.withResolvers!=="function"){Promise.withResolvers=function(){var res,rej,promise=new Promise(function(r,j){res=r;rej=j});return{promise:promise,resolve:res,reject:rej};};}',
+  'if(typeof Array.prototype.toSpliced!=="function"){Object.defineProperty(Array.prototype,"toSpliced",{value:function(){var c=this.slice();c.splice.apply(c,arguments);return c;},writable:true,configurable:true});}',
+  'if(typeof URL!=="undefined"&&typeof URL.parse!=="function"){URL.parse=function(u,b){try{return new URL(u,b);}catch(_e){return null;}};};',
+].join('');
+
+interface LegacyGlobalLike {
+  Promise?: {
+    new <T>(executor: (resolve: (v: T | PromiseLike<T>) => void, reject: (r?: unknown) => void) => void): Promise<T>;
+    withResolvers?: <T>() => {
+      promise: Promise<T>;
+      resolve: (value: T | PromiseLike<T>) => void;
+      reject: (reason?: unknown) => void;
+    };
+  };
+  Array?: {
+    prototype: {
+      toSpliced?: (...args: unknown[]) => unknown[];
+      slice: () => unknown[];
+      splice: (...args: unknown[]) => unknown[];
+    };
+  };
+  URL?: {
+    new (url: string | URL, base?: string | URL): URL;
+    parse?: (url: string | URL, base?: string | URL) => URL | null;
+  };
+}
+
+/**
+ * Polyfills APIs required by pdfjs-dist v6 on older browsers such as
+ * Chrome 109 on Windows 7, Safari < 17.4, and Firefox < 121.
+ */
+export function installPdfLegacyPolyfills(target: LegacyGlobalLike = globalThis as unknown as LegacyGlobalLike): boolean {
+  let installedAny = false;
+  if (target.Promise && typeof target.Promise.withResolvers !== 'function') {
+    const PromiseCtor = target.Promise;
+    Object.defineProperty(PromiseCtor, 'withResolvers', {
+      value: function withResolvers<T>() {
+        let resolve!: (value: T | PromiseLike<T>) => void;
+        let reject!: (reason?: unknown) => void;
+        const promise = new PromiseCtor<T>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      },
+      writable: true,
+      configurable: true,
+    });
+    installedAny = true;
+  }
+  if (target.Array?.prototype && typeof target.Array.prototype.toSpliced !== 'function') {
+    Object.defineProperty(target.Array.prototype, 'toSpliced', {
+      value: function toSpliced(this: unknown[], ...args: unknown[]) {
+        const copy = this.slice();
+        Array.prototype.splice.apply(copy, args as [number, number, ...unknown[]]);
+        return copy;
+      },
+      writable: true,
+      configurable: true,
+    });
+    installedAny = true;
+  }
+  if (target.URL && typeof target.URL.parse !== 'function') {
+    const UrlCtor = target.URL;
+    Object.defineProperty(UrlCtor, 'parse', {
+      value: function parse(url: string | URL, base?: string | URL) {
+        try {
+          return new UrlCtor(url, base);
+        } catch {
+          return null;
+        }
+      },
+      writable: true,
+      configurable: true,
+    });
+    installedAny = true;
+  }
+  return installedAny;
+}
+
+const hadLegacyGapAtLoad =
+  typeof Promise !== 'undefined' &&
+  (typeof (Promise as unknown as { withResolvers?: unknown }).withResolvers !== 'function' ||
+    typeof (Array.prototype as unknown as { toSpliced?: unknown }).toSpliced !== 'function');
+
+let cachedLegacyWorkerUrlPromise: Promise<string> | null = null;
+
+async function resolvePdfWorkerSrc(workerAssetUrl: string): Promise<string> {
+  if (!hadLegacyGapAtLoad) return workerAssetUrl;
+  if (!cachedLegacyWorkerUrlPromise) {
+    cachedLegacyWorkerUrlPromise = (async () => {
+      try {
+        const resp = await fetch(workerAssetUrl);
+        if (!resp.ok) return workerAssetUrl;
+        const workerCode = await resp.text();
+        const blob = new Blob([`${PDF_LEGACY_POLYFILL_HEADER}\n${workerCode}`], {
+          type: 'text/javascript',
+        });
+        return URL.createObjectURL(blob);
+      } catch {
+        return workerAssetUrl;
+      }
+    })();
+  }
+  return cachedLegacyWorkerUrlPromise;
+}
+
 async function loadPdfJsLib() {
+  installPdfLegacyPolyfills();
   const [pdfjs, workerMod] = await Promise.all([
-    import('pdfjs-dist'),
-    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    import('pdfjs-dist/legacy/build/pdf.mjs'),
+    import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'),
   ]);
-  pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+  pdfjs.GlobalWorkerOptions.workerSrc = await resolvePdfWorkerSrc(workerMod.default);
   return pdfjs;
 }
 
